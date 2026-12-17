@@ -512,6 +512,14 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
                 "text/css; charset=utf-8",
                 include_str!("../../../src/renderer/styles.css"),
             )),
+            "/ui-refactor.css" => Some((
+                "text/css; charset=utf-8",
+                include_str!("../../../src/renderer/ui-refactor.css"),
+            )),
+            "/theme-init.js" => Some((
+                "text/javascript; charset=utf-8",
+                include_str!("../../../src/renderer/theme-init.js"),
+            )),
             "/web-bridge.js" => Some((
                 "text/javascript; charset=utf-8",
                 include_str!("../../../src/renderer/web-bridge.js"),
@@ -527,6 +535,22 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
             "/virtual-list.js" => Some((
                 "text/javascript; charset=utf-8",
                 include_str!("../../../src/renderer/virtual-list.js"),
+            )),
+            "/snapshot-store.js" => Some((
+                "text/javascript; charset=utf-8",
+                include_str!("../../../src/renderer/snapshot-store.js"),
+            )),
+            "/dialog-components.js" => Some((
+                "text/javascript; charset=utf-8",
+                include_str!("../../../src/renderer/dialog-components.js"),
+            )),
+            "/transfer-center.js" => Some((
+                "text/javascript; charset=utf-8",
+                include_str!("../../../src/renderer/transfer-center.js"),
+            )),
+            "/settings-center.js" => Some((
+                "text/javascript; charset=utf-8",
+                include_str!("../../../src/renderer/settings-center.js"),
             )),
             "/feature-ai.js" => Some(("text/javascript; charset=utf-8", include_str!("../../../src/renderer/feature-ai.js"))),
             "/feature-archive.js" => Some(("text/javascript; charset=utf-8", include_str!("../../../src/renderer/feature-archive.js"))),

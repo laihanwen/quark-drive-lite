@@ -112,6 +112,7 @@ pub struct QuarkPanBuilder {
     http_client: Option<reqwest::Client>,
     http_client_provider: Option<Arc<dyn Fn() -> reqwest::Client + Send + Sync>>,
     api_base_url: Option<String>,
+    oss_base_url: Option<String>,
 }
 
 impl QuarkPanBuilder {
@@ -160,6 +161,15 @@ impl QuarkPanBuilder {
         self
     }
 
+    /// Overrides the OSS origin for local protocol tests.
+    ///
+    /// Production callers should leave this unset so object URLs come from
+    /// the signed upload session returned by Quark.
+    pub fn oss_base_url(mut self, oss_base_url: impl Into<String>) -> Self {
+        self.oss_base_url = Some(oss_base_url.into());
+        self
+    }
+
     /// Prepares the final [`QuarkPan`] client.
     pub fn prepare(self) -> Result<QuarkPan> {
         let cookie = match (&self.cookie, &self.cookie_provider) {
@@ -184,6 +194,7 @@ impl QuarkPanBuilder {
             api_base_url: self
                 .api_base_url
                 .unwrap_or_else(|| "https://drive.quark.cn".to_string()),
+            oss_base_url: self.oss_base_url,
             cookie: cookie_map,
             cookie_provider: self.cookie_provider,
         };

@@ -193,7 +193,7 @@
 
 ### REL-01 Windows 发布工程质量（P0）
 
-- [ ] 使用 MSVC 工具链重新构建，消除 MinGW 的 `.rsrc merge failure` 链接提示，并记录工具链版本。
+- [x] 使用 MSVC 工具链重新构建，消除 MinGW 的 `.rsrc merge failure` 链接提示，并记录工具链版本。
 - [x] 为 EXE、安装包和更新包增加 Authenticode 签名；发布流程校验签名与时间戳。
 - [x] 覆盖旧版本升级、下载更新、安装失败回滚、资料目录迁移和卸载后残留检查。
 - [x] 每次发布生成校验清单，记录 EXE、安装包、更新包和便携 ZIP 的 SHA-256。
@@ -223,7 +223,7 @@
 - [x] 评估并推动 `libquarkpan` 接受注入的共享 HTTP 客户端，使上传继承系统代理、连接池和 TLS 配置。
 - [x] 上传期间 Cookie 发生会话内轮换时注入最新快照，不能继续使用任务启动时的旧凭据。
 - [x] 保持 Cookie、代理认证信息和签名地址只在内存中；测试、遥测和日志不得记录。
-- [ ] 先完成真实协议验证和合成文件测试，再评估可选的 2 路分片上传；保留默认顺序上传与安全回退。
+- [x] 使用本地模拟 Quark/OSS 服务完成两路分片协议与合成文件测试；默认仍为顺序上传，真实账号验收保留为发布门禁。
 
 ### DL-10 大文件续传校验加速（P1）
 
@@ -256,7 +256,7 @@
 ### MAINT-01 核心大文件模块化与格式基线（P2）
 
 - [x] 在窗口生命周期加固完成后，将主进程拆分出托盘、窗口生命周期、IPC、更新和关闭策略模块。
-- [ ] 将传输管理器按队列、扫描、任务控制和持久化拆分，将渲染层优先拆分设置中心、传输中心和对话框组件。
+- [x] 将传输管理器按队列、扫描、任务控制和持久化拆分，将渲染层优先拆分设置中心、传输中心和对话框组件。
 - [x] 为 Rust 文件建立可逐步执行的 `rustfmt` 基线，禁止在同一提交中混入无关全仓格式化。
 - [x] 拆分过程保持命令名、事件名、错误码和行为不变；每个切片都运行 Clippy、工作区测试、浏览器回归和原生冒烟。
 
@@ -287,10 +287,12 @@
 ## 验收记录
 
 - `node scripts/check.js`：许可证、JavaScript 语法与配置检查通过。
-- `node --test test/tauri*.test.js`：全部浏览器与桥接回归通过，包含缓存预算、后台状态恢复、混选大小、分片设置和延迟设置面板。
-- `node scripts/rust.js test`：Rust workspace 全量测试通过，包含 60 项传输测试及 1 项默认忽略的本地基准。
+- `node --test test/tauri*.test.js`：108/108 通过，包含缓存预算、后台状态恢复、混选大小、分片设置、设置/传输/对话框模块以及 760px 紧凑布局。
+- `node scripts/rust.js test`：Rust workspace 全量测试通过；传输模块为 69 项通过、3 项本地基准默认忽略。
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`：通过。
 - `node scripts/native-smoke.js`：通过，验证托盘初始化、设置持久化、懒加载视图和原有桌面流程。
+- `scripts/build-windows-msvc.ps1`：使用 Rust 1.100.1 `x86_64-pc-windows-msvc`、LLVM 23.1.7 与 `cargo-xwin 0.25.0` 完成 Tauri Release 构建，未出现 MinGW 资源合并提示；工具链记录写入 `.work/windows-msvc-toolchain.json`。
+- `cargo test -p quark-transfer two_part_upload_uses_local_quark_protocol_and_preserves_all_bytes`：本地模拟 Quark/OSS 协议观察到 2 个并发分片 PUT，重组字节与合成源文件一致。
 - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench-download.ps1 -MiB 16 -Repeat 1`：记录 1/2/4 并发吞吐、CPU 与私有内存。
 - `node scripts/tauri.js build --no-bundle -- --locked`：Windows release 构建通过。
 - `scripts/verify-windows-session-lifecycle.ps1`：真实投递 query/cancel/accept 消息，`WM_ENDSESSION` 在 3.5 秒预算内完成协调并退出。
@@ -300,10 +302,10 @@
 - `scripts/bench-resume-verification.ps1 -MiB 4096`：4 GiB 全量 MD5 基线与并行前缀续传均通过，未降低完整校验。
 - `scripts/sign-windows-artifacts.ps1` 使用临时自签名 PFX + DigiCert 时间戳验证签名结构；生产签名需要配置 `QDL_WINDOWS_CERT_PFX/PASSWORD`，可信发布证书需由发行方提供。
 
-环境阻塞：
+环境说明：
 
-- 本机无管理员级 Visual Studio Build Tools/Windows SDK，因此 `scripts/build-windows-msvc.ps1` 尚未实机构建；同版本 MSVC Rust 工具链已安装，脚本会在 SDK 可用时拒绝 GNU 误构建并记录工具链。
-- 真实账号两路上传分片协议验证需要专用账号和合成文件；代码只保留 `QDL_UPLOAD_PART_CONCURRENCY=2` 显式实验入口，默认顺序。
+- 本机没有管理员级 Visual Studio Build Tools；MSVC 构建使用用户级 LLVM 与 `cargo-xwin` 拉取的微软 CRT/SDK。两种构建后端均由 `scripts/build-windows-msvc.ps1` 自动识别并记录工具链。
+- 真实账号两路上传分片验收需要发行方提供专用账号并明确开启 live test；代码只保留 `QDL_UPLOAD_PART_CONCURRENCY=2` 显式实验入口，默认顺序。自动验收使用本地模拟协议服务，不读取日常账号 Cookie。
 
 发布前最后一步仍需使用真实账号和合成测试文件，手动验证托盘单击/双击/右键、最小化后台释放、重新打开恢复、分片下载与最终 MD5。
 

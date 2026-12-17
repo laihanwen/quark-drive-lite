@@ -25,6 +25,7 @@ const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (
 #[derive(Clone)]
 pub struct ApiConfig {
     pub api_base_url: String,
+    pub oss_base_url: Option<String>,
     pub cookie: Arc<DashMap<String, String>>,
     pub cookie_provider: Option<Arc<dyn Fn() -> String + Send + Sync>>,
 }
@@ -427,10 +428,20 @@ impl ApiClient {
     }
 
     pub async fn up_part(&self, req: UpPartMethodRequest) -> Result<String> {
-        let oss_url = format!(
-            "https://{}.{}//{}?partNumber={}&uploadId={}",
-            req.bucket, req.upload_url, req.obj_key, req.part_number, req.upload_id
-        );
+        let oss_url = match self.config.oss_base_url.as_deref() {
+            Some(base) => format!(
+                "{}/{}/{}?partNumber={}&uploadId={}",
+                base.trim_end_matches('/'),
+                req.bucket,
+                req.obj_key,
+                req.part_number,
+                req.upload_id
+            ),
+            None => format!(
+                "https://{}.{}//{}?partNumber={}&uploadId={}",
+                req.bucket, req.upload_url, req.obj_key, req.part_number, req.upload_id
+            ),
+        };
         let res = self
             .request_client()
             .put(oss_url)
@@ -474,10 +485,19 @@ impl ApiClient {
         );
         let auth_res = self.auth(&req.auth_info, &auth_meta, &req.task_id).await?;
         let auth_key = auth_res.data.auth_key;
-        let commit_url = format!(
-            "https://{}.{}/{}?uploadId={}",
-            req.bucket, req.upload_url, req.obj_key, req.upload_id
-        );
+        let commit_url = match self.config.oss_base_url.as_deref() {
+            Some(base) => format!(
+                "{}/{}/{}?uploadId={}",
+                base.trim_end_matches('/'),
+                req.bucket,
+                req.obj_key,
+                req.upload_id
+            ),
+            None => format!(
+                "https://{}.{}/{}?uploadId={}",
+                req.bucket, req.upload_url, req.obj_key, req.upload_id
+            ),
+        };
         let mut headers = HeaderMap::new();
         headers.insert("Authorization", HeaderValue::from_str(&auth_key)?);
         headers.insert("Content-MD5", HeaderValue::from_str(&content_md5)?);
@@ -566,6 +586,7 @@ mod tests {
         let provider_calls = calls.clone();
         let config = ApiConfig {
             api_base_url: "http://127.0.0.1".into(),
+            oss_base_url: None,
             cookie: Arc::new(DashMap::new()),
             cookie_provider: Some(Arc::new(move || {
                 let call = provider_calls.fetch_add(1, Ordering::SeqCst) + 1;
@@ -588,6 +609,7 @@ mod tests {
     fn injected_http_client_is_accepted_without_global_configuration() {
         let config = ApiConfig {
             api_base_url: "http://127.0.0.1".into(),
+            oss_base_url: None,
             cookie: Arc::new(DashMap::new()),
             cookie_provider: Some(Arc::new(|| "__pus=test".into())),
         };
@@ -600,6 +622,7 @@ mod tests {
         let provider_calls = calls.clone();
         let config = ApiConfig {
             api_base_url: "http://127.0.0.1".into(),
+            oss_base_url: None,
             cookie: Arc::new(DashMap::new()),
             cookie_provider: Some(Arc::new(|| "__pus=test".into())),
         };

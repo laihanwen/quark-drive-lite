@@ -18,6 +18,8 @@ use tokio_util::{io::ReaderStream, sync::CancellationToken};
 const RESUME_KEY: &str = "libquarkpanResume";
 const RESUME_STATE_KEY: &str = "libquarkpanResumeState";
 const API_BASE_ENV: &str = "QDL_QUARKPAN_API_BASE_URL";
+#[cfg(debug_assertions)]
+const OSS_BASE_ENV: &str = "QDL_QUARKPAN_OSS_BASE_URL";
 
 #[derive(Debug)]
 struct FileHashes {
@@ -127,6 +129,7 @@ fn client_for_cookie<F>(
     cookie_provider: F,
     manager: &TransferManager,
     api_base: Option<&str>,
+    oss_base: Option<&str>,
 ) -> quark_core::Result<QuarkPan>
 where
     F: Fn() -> String + Send + Sync + 'static,
@@ -137,6 +140,9 @@ where
         .http_client_provider(move || client_manager.upload_client_snapshot());
     if let Some(api_base) = api_base.map(str::trim).filter(|base| !base.is_empty()) {
         builder = builder.api_base_url(api_base);
+    }
+    if let Some(oss_base) = oss_base.map(str::trim).filter(|base| !base.is_empty()) {
+        builder = builder.oss_base_url(oss_base);
     }
     builder.prepare().map_err(map_upload_error)
 }
@@ -152,6 +158,10 @@ pub(crate) async fn run_upload(
     tel: &Arc<RunTelemetry>,
 ) -> Result<()> {
     let api_base = std::env::var(API_BASE_ENV).ok();
+    #[cfg(debug_assertions)]
+    let oss_base = std::env::var(OSS_BASE_ENV).ok();
+    #[cfg(not(debug_assertions))]
+    let oss_base: Option<String> = None;
     let part_concurrency = std::env::var("QDL_UPLOAD_PART_CONCURRENCY")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
@@ -163,6 +173,7 @@ pub(crate) async fn run_upload(
         token,
         tel,
         api_base.as_deref(),
+        oss_base.as_deref(),
         part_concurrency,
     )
     .await
@@ -174,6 +185,7 @@ async fn run_upload_with_base(
     token: &CancellationToken,
     tel: &Arc<RunTelemetry>,
     api_base: Option<&str>,
+    oss_base: Option<&str>,
     part_concurrency: usize,
 ) -> Result<()> {
     let task = manager.task(id)?;
@@ -241,7 +253,12 @@ async fn run_upload_with_base(
     }
 
     let cookie_core = manager.inner.core.clone();
-    let client = client_for_cookie(move || cookie_core.cookie_header(), manager, api_base)?;
+    let client = client_for_cookie(
+        move || cookie_core.cookie_header(),
+        manager,
+        api_base,
+        oss_base,
+    )?;
     let (session, state, checkpoint, part_size, size) = if let Some(resume) = resume {
         tel.resumed
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -394,7 +411,14 @@ mod tests {
     use super::*;
     use crate::manager::{fixture, now};
     use serde_json::json;
-    use std::{io::Write as _, net::TcpListener, thread, time::Duration};
+    use std::{
+        collections::BTreeMap,
+        io::Write as _,
+        net::{TcpListener, TcpStream},
+        sync::{Arc, Mutex},
+        thread,
+        time::Duration,
+    };
 
     #[test]
     fn hashes_are_computed_in_one_pass() {
@@ -497,6 +521,7 @@ mod tests {
             &CancellationToken::new(),
             &telemetry,
             Some(&format!("http://{address}")),
+            None,
             1,
         )
         .await
@@ -508,5 +533,215 @@ mod tests {
         assert!(telemetry
             .rapid_upload
             .load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn two_part_upload_uses_local_quark_protocol_and_preserves_all_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let base = format!("http://{address}");
+        let active_parts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak_parts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let received_parts = Arc::new(Mutex::new(BTreeMap::<u32, Vec<u8>>::new()));
+        let server_active = active_parts.clone();
+        let server_peak = peak_parts.clone();
+        let server_parts = received_parts.clone();
+
+        let server = thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for _ in 0..11 {
+                let (stream, _) = listener.accept().unwrap();
+                let active = server_active.clone();
+                let peak = server_peak.clone();
+                let parts = server_parts.clone();
+                handlers.push(thread::spawn(move || {
+                    handle_protocol_request(stream, &active, &peak, &parts);
+                }));
+            }
+            for handler in handlers {
+                handler.join().unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, id) = fixture(dir.path());
+        let source = dir.path().join("parts.bin");
+        let original = b"abcdefghijkl";
+        std::fs::write(&source, original).unwrap();
+        manager
+            .update(
+                &id,
+                |task| {
+                    task.kind = "upload".into();
+                    task.name = "parts.bin".into();
+                    task.size = original.len() as u64;
+                    task.size_known = true;
+                    task.status = "running".into();
+                    task.local_path = Some(source.to_string_lossy().into_owned());
+                    task.pdir_fid = Some("parent-fid".into());
+                    task.created_at = now();
+                    task.updated_at = now();
+                },
+                true,
+            )
+            .unwrap();
+
+        let telemetry = RunTelemetry::new(1, 1, false);
+        run_upload_with_base(
+            &manager,
+            &id,
+            &CancellationToken::new(),
+            &telemetry,
+            Some(&base),
+            Some(&base),
+            2,
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(
+            peak_parts.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the mock protocol server must observe both part PUTs in flight"
+        );
+        let parts = received_parts.lock().unwrap();
+        let uploaded: Vec<u8> = parts
+            .values()
+            .flat_map(|bytes| bytes.iter().copied())
+            .collect();
+        assert_eq!(uploaded, original);
+        let task = manager.task(&id).unwrap();
+        assert_eq!(task.fid.as_deref(), Some("fid-upload"));
+    }
+
+    fn handle_protocol_request(
+        mut stream: TcpStream,
+        active_parts: &std::sync::atomic::AtomicUsize,
+        peak_parts: &std::sync::atomic::AtomicUsize,
+        received_parts: &Mutex<BTreeMap<u32, Vec<u8>>>,
+    ) {
+        use std::sync::atomic::Ordering as AtomicOrdering;
+
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 16 * 1024];
+        let header_end = loop {
+            let read = stream.read(&mut buffer).unwrap();
+            assert!(read > 0, "request ended before headers");
+            request.extend_from_slice(&buffer[..read]);
+            if let Some(offset) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                break offset + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while request.len() < header_end + content_length {
+            let read = stream.read(&mut buffer).unwrap();
+            assert!(read > 0, "request ended before body");
+            request.extend_from_slice(&buffer[..read]);
+        }
+        let body = &request[header_end..header_end + content_length];
+        let request_line = headers.lines().next().unwrap();
+        let path = request_line.split_whitespace().nth(1).unwrap();
+
+        let (status, content_type, response_body) =
+            if path.starts_with("/1/clouddrive/file/upload/pre") {
+                (
+                    "200 OK",
+                    "application/json",
+                    json!({
+                        "status": 200, "code": 0, "message": "ok", "timestamp": 0,
+                        "data": {
+                            "finish": false, "task_id": "task-1",
+                            "upload_id": "upload-1", "auth_info": "auth-info",
+                            "upload_url": "unused.invalid", "obj_key": "obj/key.bin",
+                            "fid": "fid-upload", "bucket": "bucket",
+                            "format_type": "application/octet-stream",
+                            "auth_info_expried": 0,
+                            "callback": {"callbackUrl": "", "callbackBody": ""}
+                        },
+                        "metadata": {"part_size": 4, "part_thread": 2}
+                    })
+                    .to_string(),
+                )
+            } else if path.starts_with("/1/clouddrive/file/update/hash") {
+                (
+                    "200 OK",
+                    "application/json",
+                    json!({
+                        "status": 200, "code": 0, "message": "ok", "timestamp": 0,
+                        "data": {"finish": false}, "metadata": {}
+                    })
+                    .to_string(),
+                )
+            } else if path.starts_with("/1/clouddrive/file/upload/auth") {
+                (
+                    "200 OK",
+                    "application/json",
+                    json!({
+                        "status": 200, "code": 0, "message": "ok", "timestamp": 0,
+                        "data": {"auth_key": "authorization"}, "metadata": {}
+                    })
+                    .to_string(),
+                )
+            } else if path.starts_with("/1/clouddrive/file/upload/finish") {
+                (
+                    "200 OK",
+                    "application/json",
+                    json!({
+                        "status": 200, "code": 0, "message": "ok", "timestamp": 0,
+                        "data": {}, "metadata": {}
+                    })
+                    .to_string(),
+                )
+            } else if path.contains("partNumber=") {
+                let now_active = active_parts.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                peak_parts.fetch_max(now_active, AtomicOrdering::SeqCst);
+                thread::sleep(Duration::from_millis(120));
+                let part = path
+                    .split("partNumber=")
+                    .nth(1)
+                    .and_then(|value| value.split('&').next())
+                    .unwrap()
+                    .parse::<u32>()
+                    .unwrap();
+                received_parts.lock().unwrap().insert(part, body.to_vec());
+                active_parts.fetch_sub(1, AtomicOrdering::SeqCst);
+                ("200 OK", "application/octet-stream", String::new())
+            } else {
+                assert!(
+                    path.starts_with("/bucket/obj/key.bin?uploadId="),
+                    "unexpected request path: {path}"
+                );
+                ("200 OK", "application/xml", String::new())
+            };
+
+        let extra = if path.contains("partNumber=") {
+            let part = path
+                .split("partNumber=")
+                .nth(1)
+                .and_then(|value| value.split('&').next())
+                .unwrap();
+            format!("Etag: etag-{part}\r\n")
+        } else {
+            String::new()
+        };
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+            response_body.len()
+        )
+        .unwrap();
     }
 }

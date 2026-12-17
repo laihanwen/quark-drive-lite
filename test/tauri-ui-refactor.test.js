@@ -10,6 +10,11 @@ const renderer = path.join(root, 'src', 'renderer');
 const html = fs.readFileSync(path.join(renderer, 'index.html'), 'utf8');
 const css = fs.readFileSync(path.join(renderer, 'ui-refactor.css'), 'utf8');
 const app = fs.readFileSync(path.join(renderer, 'app.js'), 'utf8');
+const dialogComponents = fs.readFileSync(path.join(renderer, 'dialog-components.js'), 'utf8');
+const transferCenter = fs.readFileSync(path.join(renderer, 'transfer-center.js'), 'utf8');
+const settingsCenter = fs.readFileSync(path.join(renderer, 'settings-center.js'), 'utf8');
+const rendererModules = [app, dialogComponents, transferCenter, settingsCenter].join('\n');
+const webMain = fs.readFileSync(path.join(root, 'crates', 'quark-web', 'src', 'main.rs'), 'utf8');
 const snapshotStore = fs.readFileSync(path.join(renderer, 'snapshot-store.js'), 'utf8');
 const preview = fs.readFileSync(path.join(renderer, 'feature-preview.js'), 'utf8');
 const nativeMain = ['main.rs', 'window_lifecycle.rs', 'ipc_and_updates.rs', 'windows_session.rs']
@@ -34,6 +39,22 @@ test('directory snapshots live in a bounded local renderer module', () => {
   assert.match(snapshotStore, /MAX_DIRECTORIES = 4/);
   assert.match(snapshotStore, /MAX_ITEMS = 300/);
   assert.doesNotMatch(snapshotStore, /https?:\/\//);
+});
+
+test('settings, transfer and dialog modules are local dependencies served by both runtimes', () => {
+  const appIndex = html.indexOf('<script src="app.js" defer></script>');
+  for (const name of ['dialog-components.js', 'transfer-center.js', 'settings-center.js']) {
+    const index = html.indexOf(`<script src="${name}" defer></script>`);
+    assert.ok(index >= 0 && index < appIndex, `${name} must load before app.js`);
+    assert.ok(webMain.includes(`"/${name}" => Some(`), `${name} must be served by quark-web`);
+  }
+  assert.ok(webMain.includes('"/snapshot-store.js" => Some('));
+  assert.ok(webMain.includes('"/ui-refactor.css" => Some('));
+  assert.ok(webMain.includes('"/theme-init.js" => Some('));
+  assert.doesNotMatch(
+    [dialogComponents, transferCenter, settingsCenter].join('\n'),
+    /\.innerHTML\s*=|fetch\s*\(|XMLHttpRequest|window\.qk\b/
+  );
 });
 
 test('light and dark semantic text tokens meet normal-text contrast', () => {
@@ -110,7 +131,7 @@ test('native transfers, notifications, account popover and docked bulk actions a
   assert.match(html, /id="account-popover"/);
   assert.doesNotMatch(html, /普通通道\/回退下载/);
   assert.match(html, /Rust 原生/);
-  assert.match(app, /settings-row-filtered/);
+  assert.match(rendererModules, /settings-row-filtered/);
   assert.doesNotMatch(css, /motrix/i);
   assert.match(css, /\.bulkbar\s*\{[^}]*position:\s*static/);
   assert.match(css, /\.settings-row-filtered,\s*\.settings-card-filtered/);
@@ -134,9 +155,9 @@ test('background WebView release, segmented downloads and lazy settings are wire
   assert.match(html, /id="set-release-webview"/);
   assert.match(html, /id="set-close-action"/);
   assert.match(html, /value="ask">每次询问/);
-  assert.match(app, /function deferUnusedSettingsPanels/);
-  assert.match(app, /function deferFeedbackView/);
-  assert.match(app, /function closeActionDialog\(/);
+  assert.match(rendererModules, /function deferUnusedSettingsPanels/);
+  assert.match(rendererModules, /function deferFeedbackView/);
+  assert.match(rendererModules, /function closeActionDialog\(/);
   assert.match(app, /API\.app\.onCloseRequested\(handleCloseRequested\)/);
   assert.match(app, /API\.app\.closeChoice\(choice\)/);
   assert.match(app, /window\.__qdlPrepareBackground = prepareBackgroundRelease/);
@@ -158,9 +179,9 @@ test('transfer center exposes a scan-friendly four-metric summary', () => {
     assert.match(app, new RegExp(`\\$\\('${id}'\\)`));
   }
 
-  assert.match(app, /el\.transferMetricActive\.textContent = String\(active\)/);
-  assert.match(app, /el\.transferMetricPaused\.textContent = String\(paused\)/);
-  assert.match(app, /el\.transferMetricFinished\.textContent = String\(finished\)/);
-  assert.match(app, /el\.transferMetricFailed\.textContent = String\(failed\)/);
+  assert.match(rendererModules, /el\.transferMetricActive\.textContent = String\(active\)/);
+  assert.match(rendererModules, /el\.transferMetricPaused\.textContent = String\(paused\)/);
+  assert.match(rendererModules, /el\.transferMetricFinished\.textContent = String\(finished\)/);
+  assert.match(rendererModules, /el\.transferMetricFailed\.textContent = String\(failed\)/);
   assert.match(html, /id="transfers-summary"[^>]*role="status"[^>]*aria-live="polite"/);
 });

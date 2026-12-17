@@ -23,6 +23,9 @@ const APP_PATH = path.join(ROOT, 'src/renderer/app.js');
 const API_PATH = path.join(ROOT, 'src/renderer/api.js');
 const VIRTUAL_PATH = path.join(ROOT, 'src/renderer/virtual-list.js');
 const SNAPSHOT_PATH = path.join(ROOT, 'src/renderer/snapshot-store.js');
+const DIALOG_PATH = path.join(ROOT, 'src/renderer/dialog-components.js');
+const TRANSFER_PATH = path.join(ROOT, 'src/renderer/transfer-center.js');
+const SETTINGS_PATH = path.join(ROOT, 'src/renderer/settings-center.js');
 const STYLES_PATH = path.join(ROOT, 'src/renderer/styles.css');
 
 const html = fs.readFileSync(HTML_PATH, 'utf8');
@@ -31,6 +34,9 @@ const aiSrc = fs.readFileSync(path.join(path.dirname(APP_PATH), 'feature-ai.js')
 const apiSrc = fs.readFileSync(API_PATH, 'utf8');
 const virtualSrc = fs.readFileSync(VIRTUAL_PATH, 'utf8');
 const snapshotSrc = fs.readFileSync(SNAPSHOT_PATH, 'utf8');
+const dialogSrc = fs.readFileSync(DIALOG_PATH, 'utf8');
+const transferSrc = fs.readFileSync(TRANSFER_PATH, 'utf8');
+const settingsSrc = fs.readFileSync(SETTINGS_PATH, 'utf8');
 const stylesSrc = fs.readFileSync(STYLES_PATH, 'utf8');
 
 /** 让所有已 resolve 的 Promise 走到 settle。 */
@@ -519,9 +525,10 @@ async function bootApp(opts = {}) {
 
   // 基础数据桥（覆盖默认的通用 Promise）
   if (bridgeMode !== 'none') {
-    qk.auth.status = () => Promise.resolve(clone(BASE_ACCOUNT));
-    qk.auth.verify = () => Promise.resolve(clone(BASE_ACCOUNT));
-    qk.auth.login = () => Promise.resolve(clone(BASE_ACCOUNT));
+    const initialAccount = Object.assign({}, BASE_ACCOUNT, opts.account || {});
+    qk.auth.status = () => Promise.resolve(clone(initialAccount));
+    qk.auth.verify = () => Promise.resolve(clone(initialAccount));
+    qk.auth.login = () => Promise.resolve(clone(initialAccount));
     qk.auth.logout = () => Promise.resolve(null);
     qk.auth.quota = () => Promise.resolve({ total: 1024, used: 10 });
     const settingsState = Object.assign({
@@ -821,6 +828,9 @@ async function bootApp(opts = {}) {
   vm.runInContext(apiSrc, sandbox, { filename: API_PATH });
   vm.runInContext(virtualSrc, sandbox, { filename: VIRTUAL_PATH });
   vm.runInContext(snapshotSrc, sandbox, { filename: SNAPSHOT_PATH });
+  vm.runInContext(dialogSrc, sandbox, { filename: DIALOG_PATH });
+  vm.runInContext(transferSrc, sandbox, { filename: TRANSFER_PATH });
+  vm.runInContext(settingsSrc, sandbox, { filename: SETTINGS_PATH });
   vm.runInContext(appSrc, sandbox, { filename: APP_PATH });
   await flush();
   await flush();
@@ -876,6 +886,8 @@ async function bootApp(opts = {}) {
   }
 
   return {
+    document: doc,
+    $(id) { return doc.getElementById(id); },
     loadedFeatureAssets,
     calls,
     doc,

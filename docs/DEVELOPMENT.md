@@ -21,11 +21,28 @@ npm run build
 
 macOS 默认构建 `.app`，Linux 默认构建 `.deb` 与 `.AppImage`，Windows 生成 NSIS 安装包。macOS Intel 正式包在 x64 runner 上原生构建。源码运行与打包产物都使用系统 WebView，不包含 Node.js/Electron。
 
+### Windows MSVC 构建
+
+显式选择 MSVC Rust 工具链后运行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows-msvc.ps1
+```
+
+脚本优先使用已安装的 Visual Studio Build Tools。没有管理员级 Visual Studio 时，也可使用用户级 LLVM 与 `cargo-xwin`：
+
+```powershell
+cargo install cargo-xwin --locked
+[Environment]::SetEnvironmentVariable('XWIN_CACHE_DIR', 'E:\rust\cache\cargo-xwin', 'User')
+```
+
+把 LLVM 的 `bin` 加入用户 `PATH`，然后运行首次 `cargo xwin build --cross-compiler clang --target x86_64-pc-windows-msvc` 以下载到用户缓存的微软 CRT/SDK。后续构建由脚本自动定位 `clang-cl`、`lld-link`、`llvm-ar`、`llvm-rc` 与 sysroot，并使用 UTF-8 资源包装器保留产品名中的中文。工具链版本、路径与目标目录写入被忽略的 `.work/windows-msvc-toolchain.json`。
+
 ## 公开模块与专有边界
 
 - `crates/quark-core`（AGPL-3.0-only）：独立账号会话、API、文件操作、云工具、设置、加密存储与离线 `hub.rs` 诊断空桩。
 - `crates/quark-transfer`（AGPL-3.0-only）：
-  - 包含持久化任务队列与状态管理（`manager.rs`）、跨平台路径处理（`protocol.rs`）、内置 Rust 下载后端（`download.rs`）和基于 `libquarkpan` 的原生上传后端（`upload.rs`）；
+  - 包含任务编排（`manager.rs` 及 `manager/{queue,scan,task_control,persistence}.rs`）、跨平台路径处理（`protocol.rs`）、内置 Rust 下载后端（`download.rs`）和基于 `libquarkpan` 的原生上传后端（`upload.rs`）；
   - 不再包含外部下载器桥接、原专有下载引擎、`engine_private/` 注入路径或 `proprietary-engine` 构建特性。
 - `crates/quark-agent`（AGPL-3.0-only）：Agent 工具层（20 个工具，含 `delete_entries`）、本机 MCP 网关、内置对话与脱敏审计日志。
 - `src-tauri`（AGPL-3.0-only）：原生窗口、登录、系统对话框、受限 IPC 命令与生命周期。

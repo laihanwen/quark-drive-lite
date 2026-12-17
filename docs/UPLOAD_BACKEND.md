@@ -55,7 +55,9 @@ local upload buffer are not counted as uploaded.
   bounded concurrent part stream, but the adapter enables at most two parts
   only with the explicit live-test environment setting
   `QDL_UPLOAD_PART_CONCURRENCY=2`; the default remains `1` until real-account
-  protocol and server-limit verification is completed.
+  server-limit verification is completed. A loopback protocol test covers two
+  simultaneous part PUTs, strict part ordering, ETag commit and byte-for-byte
+  reassembly with a synthetic file.
 - Completed parts are committed to the durable checkpoint only in contiguous
   part order. Out-of-order results remain in memory until earlier parts finish.
 - The upload endpoints are the consumer Quark API rather than a stable public
@@ -67,6 +69,8 @@ local upload buffer are not counted as uploaded.
 
 ## Development override
 
-Integration tests may set `QDL_QUARKPAN_API_BASE_URL` to a local mock server.
-Production builds leave it unset. The real OSS endpoint is returned by the
-preflight response and is not overridden by this variable.
+Integration tests may set `QDL_QUARKPAN_API_BASE_URL` and, in debug builds,
+`QDL_QUARKPAN_OSS_BASE_URL` to local mock servers. Production builds ignore the
+OSS override. Quark's preflight response then supplies the real signed OSS
+endpoint. The override is used only to exercise the same multipart protocol
+without contacting the service or reading a real account session.

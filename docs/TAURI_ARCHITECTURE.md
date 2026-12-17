@@ -2,13 +2,13 @@
 
 Quark Drive Lite 采用模块化 Rust Workspace 和无侧车原生桌面结构。核心传输实现现已全部使用公开依赖：
 
-- `src/renderer`（**AGPL-3.0-only**）：打包内置桌面前端、虚拟列表、文件工作台、云工具、悬浮窗与 `window.qk` 适配层。渲染层不包含任何账号凭据或直连网络代码。
+- `src/renderer`（**AGPL-3.0-only**）：打包内置桌面前端、虚拟列表、文件工作台、云工具、悬浮窗与 `window.qk` 适配层。设置中心（`settings-center.js`）、传输中心（`transfer-center.js`）和对话框（`dialog-components.js`）作为本地依赖注入模块先于 `app.js` 加载；渲染层不包含任何账号凭据或直连网络代码。
 - `src-tauri`（**AGPL-3.0-only**）：原生窗口管理、最小权限 IPC 白名单（`qk_call` 仅对受信任主窗口开放，悬浮窗仅限只读/置顶子集，远端登录窗口零本地权限）、登录 Cookie 采集、系统对话框、单实例锁温和退出（无崩溃弹窗）及跨平台更新安装器协调。
 - `crates/quark-core`（**AGPL-3.0-only**，官方构建注入私有 `hub.rs` 覆盖层）：与桌面壳解耦的夸克官方 HTTP/API 客户端、Cookie 轮换、QCK2 AES-256-GCM 加密会话/设置存储（含跨平台原子写入重试）、云工具接口及公开通用调优参数载体（`tuning.rs`）。
   - 公开源码构建内置离线 `hub.rs` 空桩（零远端服务器地址与外连）；
   - 官方预编译完整版通过 Release CI 注入私有 `hub.rs`（Ed25519 清单验签 + SHA-256 更新下载 + X25519/AES-256-GCM 加密零 PII 诊断与反馈，默认关闭、拒绝即零外传）。
 - `crates/quark-transfer`（**AGPL-3.0-only**）：
-  - `manager.rs` 负责持久化队列、任务生命周期、批量重排与状态事件分发；
+  - `manager.rs` 编排任务生命周期与状态事件，队列、扫描、任务控制和持久化分别位于 `manager/queue.rs`、`manager/scan.rs`、`manager/task_control.rs` 与 `manager/persistence.rs`；
   - `download.rs` 使用内置 Rust HTTP 客户端执行个人网盘下载，支持多文件并发、单文件 Range 续传、取消和重启恢复；
   - `upload.rs` 基于 `libquarkpan` 实现秒传、分片上传、取消和 checkpoint 恢复；
   - `protocol.rs` 保留跨平台路径和文件名清洗。外部下载器桥接、原专有引擎模块与 `proprietary-engine` 构建特性均已删除。
