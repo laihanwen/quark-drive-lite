@@ -97,6 +97,7 @@
     }
     const appInfo = await window.qk.app.info();
     check('Rust app info command', typeof appInfo?.version === 'string' && appInfo.version.length > 0);
+    if (window.qk.platform === 'windows') check('Windows tray initialized', appInfo?.trayAvailable === true);
     if (window.qk.platform === 'linux') {
       linuxRuntime = appInfo.linuxRuntime;
       check('Linux runtime reports an active display backend', ['X11', 'Wayland'].includes(linuxRuntime?.display));
@@ -107,9 +108,9 @@
     let consentError;
     try { await window.qk.settings.set({telemetryOptIn:true}); } catch (error) { consentError = error.code; }
     check('generic settings cannot bypass the author server consent', !!consentError && (await window.qk.settings.get()).telemetryOptIn === false);
-    const changed = await window.qk.settings.set({theme: 'dark', downloadConcurrency: 7, askDownloadDir: true});
-    check('Rust settings persist transfer concurrency', changed.theme === 'dark' && changed.downloadConcurrency === 7 && changed.askDownloadDir === true && (await window.qk.settings.get()).downloadConcurrency === 7);
-    await window.qk.settings.set({theme: settings.theme, downloadConcurrency: settings.downloadConcurrency, askDownloadDir: settings.askDownloadDir});
+    const changed = await window.qk.settings.set({theme: 'dark', downloadConcurrency: 7, downloadSegments: 4, askDownloadDir: true});
+    check('Rust settings persist transfer concurrency', changed.theme === 'dark' && changed.downloadConcurrency === 7 && changed.downloadSegments === 4 && changed.askDownloadDir === true && (await window.qk.settings.get()).downloadSegments === 4);
+    await window.qk.settings.set({theme: settings.theme, downloadConcurrency: settings.downloadConcurrency, downloadSegments: settings.downloadSegments, askDownloadDir: settings.askDownloadDir});
     const auth = await window.qk.auth.status();
     check('Rust auth status', typeof auth.loggedIn === 'boolean');
     const tasks = await window.qk.transfer.list();
@@ -123,6 +124,8 @@
       document.querySelectorAll('#view-settings [data-settings-panel]').length === 5 &&
       document.querySelectorAll('#view-settings [data-settings-panel]:not([hidden])').length === 1 &&
       !document.querySelector('#view-settings .settings-jumps') && !document.getElementById('btn-copy-qq'));
+    document.querySelector('#settings-tab-transfer').click();
+    check('background release and segmented settings are available', !!document.getElementById('set-release-webview') && !!document.getElementById('set-down-segments'));
     document.querySelector('[data-view="transfers"]').click();
     check('transfers view', !document.querySelector('#view-transfers').hidden);
     let aiDisabled;

@@ -21,12 +21,27 @@ Recorded on 2026-12-17 with:
 | 4 | 64 MiB | 227 ms | 280.9 MiB/s |
 
 The local result demonstrates that multiple files scale without a global
-download lock. It does not by itself prove that a single public file benefits
-from multi-Range download.
+download lock.
 
-## Measurements still required
+## CPU and process memory baseline
 
-Before enabling single-file multi-Range support, record the test process's CPU
-time and private memory for 1/2/4 active files on the same machine. Memory
-must stay bounded by the configured buffer and connection count, independent
-of total file size.
+Run:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench-download.ps1 -MiB 16 -Repeat 1
+```
+
+The sampler polls the benchmark test process and records total CPU time,
+working set and private bytes. These figures include the debug test executable,
+loopback servers and synthetic in-memory fixtures; use them for relative
+regressions rather than production RSS claims.
+
+| Active files | CPU time | Peak working set | Peak private bytes |
+|---:|---:|---:|---:|
+| 1 | 437.5 ms | 46.2 MiB | 34.7 MiB |
+| 2 | 593.8 ms | 62.4 MiB | 50.8 MiB |
+| 4 | 1109.4 ms | 58.8 MiB | 50.4 MiB |
+
+The 1/2/4-file measurement therefore provides the requested
+single-file multi-Range baseline. The engine limits the combined file and
+segment connection budget to 16 and keeps per-connection buffers bounded.

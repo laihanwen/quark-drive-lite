@@ -87,7 +87,7 @@ interface AccountState {
 }
 
 interface QuotaInfo { total: number; used: number; free: number }
-interface Settings { downloadDir: string; uploadConcurrency: number; downloadConcurrency: number; uploadPartConcurrency: number; theme: 'light' | 'dark' | 'system' }
+interface Settings { downloadDir: string; uploadConcurrency: number; downloadConcurrency: number; downloadSegments: 1 | 2 | 3 | 4; releaseWebViewInBackground: boolean; uploadPartConcurrency: number; theme: 'light' | 'dark' | 'system' }
 ```
 
 ## 2. `window.qk.auth`

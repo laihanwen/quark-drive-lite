@@ -516,8 +516,10 @@ pub(crate) fn settings(doc: &Value) -> Value {
             "askDownloadDir":false,
             "uploadConcurrency":3,
             "downloadConcurrency":2,
+            "downloadSegments":1,
             "backgroundMetadataTimeoutSeconds":6,
             "uploadPartConcurrency":4,
+            "releaseWebViewInBackground":false,
             "theme":"system",
             "themeExplicit":false,
             "aiBetaEnabled":false,
@@ -566,6 +568,12 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
     if let Some(ask) = p.get("askDownloadDir").and_then(Value::as_bool) {
         base["askDownloadDir"] = json!(ask);
     }
+    if let Some(release) = p
+        .get("releaseWebViewInBackground")
+        .and_then(Value::as_bool)
+    {
+        base["releaseWebViewInBackground"] = json!(release);
+    }
     for key in [
         "uploadConcurrency",
         "downloadConcurrency",
@@ -581,6 +589,16 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
         {
             base[key] = json!((value.floor().clamp(1.0, 1_000_000.0) as i64).max(1));
         }
+    }
+    if let Some(value) = p
+        .get("downloadSegments")
+        .and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
+        .filter(|v| v.is_finite())
+    {
+        base["downloadSegments"] = json!((value.floor().clamp(1.0, 4.0) as i64).max(1));
     }
     if let Some(theme @ ("light" | "dark" | "system")) = p.get("theme").and_then(Value::as_str) {
         base["theme"] = json!(theme);
@@ -909,9 +927,17 @@ mod tests {
         assert!(defaults.get("downloadParallel").is_none());
         assert_eq!(defaults["uploadConcurrency"], 3);
         assert_eq!(defaults["uploadPartConcurrency"], 4);
+        assert_eq!(defaults["downloadSegments"], 1);
+        assert_eq!(defaults["releaseWebViewInBackground"], false);
         assert!(defaults.get("downloadStrategy").is_none());
         let patched = merge_settings(defaults, json!({"downloadStrategy":"parallel"}));
         assert!(patched.get("downloadStrategy").is_none());
+        let options = merge_settings(
+            settings(&json!({})),
+            json!({"downloadSegments": 9, "releaseWebViewInBackground": true}),
+        );
+        assert_eq!(options["downloadSegments"], 4);
+        assert_eq!(options["releaseWebViewInBackground"], true);
         let mut account = json!({"userId":""});
         merge_user_info(
             &mut account,

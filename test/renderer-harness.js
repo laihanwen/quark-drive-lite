@@ -524,7 +524,7 @@ async function bootApp(opts = {}) {
     qk.auth.quota = () => Promise.resolve({ total: 1024, used: 10 });
     const settingsState = Object.assign({
     downloadDir: '/tmp/dl', askDownloadDir: false, uploadConcurrency: 2, downloadConcurrency: 2,
-    uploadPartConcurrency: 3,
+    downloadSegments: 1, releaseWebViewInBackground: false, uploadPartConcurrency: 3,
       theme: 'light', aiBetaEnabled: !!opts.aiBetaEnabled,
       serverOptIn: !!opts.serverOptIn, serverPrompted: opts.serverPrompted !== false,
       tutorialSeen: opts.tutorialSeen !== false,
@@ -884,7 +884,15 @@ async function bootApp(opts = {}) {
       listeners.chat.slice().forEach((cb) => { try { cb(ev); } catch (e) { /* 订阅者异常不影响测试 */ } });
     },
     chatListeners: () => listeners.chat.length,
-    openSettings: async () => { ui.setView('settings'); await flush(); await flush(); await flush(); },
+    openSettings: async (section) => {
+      ui.setView('settings');
+      await flush();
+      if (section) {
+        const tab = doc.querySelector('[data-settings-section="' + section + '"]');
+        if (tab) tab.click();
+      }
+      await flush(); await flush();
+    },
     openChat: async () => { ui.setView('chat'); await flush(); await flush(); await flush(); },
     enableAiBeta: async () => {
       ui.setView('features'); await flush();

@@ -6,8 +6,9 @@ loopback control port or sidecar process is required.
 ## Scheduling model
 
 `TransferManager` owns the durable task queue and chooses how many files run at
-once from `downloadConcurrency`. Each active file uses one HTTP connection.
-The backend does not split one file into parallel Range requests yet.
+once from `downloadConcurrency`. A file uses one connection by default. The
+`downloadSegments` setting can opt a new file into 2–4 parallel Range segments
+when the file is at least 16 MiB and the server proves stable Range support.
 
 Old profiles are migrated once on open: the retired `downloadParallel` and
 `downloadStrategy` fields are removed while unknown future fields are kept.
@@ -58,6 +59,18 @@ partial once before publication. A mismatch deletes the task-owned partial and
 starts again instead of publishing corrupt data. If the service omits MD5, the
 size, range and validator checks remain the fallback.
 
+Segmented tasks first issue a one-byte Range probe. A `206` range response
+selects the segment layout; `200 OK` falls back to the single-connection path
+before any data file is created. Segments are at least 4 MiB, persisted as
+start/end/written/done entries in the sidecar, and written at their own file
+offsets into a preallocated task-owned `.qdlpart`. Segment progress is
+checkpointed at least every two seconds. After every segment completes, the
+whole file is MD5-verified before publication.
+
+The manager owns a global 16-connection budget across active downloads. Range
+requests that stop being supported, return invalid boundaries or exceed a
+segment are never merged silently.
+
 ## Pause, cancel, retry and restart
 
 - Pause cancels the in-flight read immediately, flushes the partial and keeps
@@ -94,8 +107,9 @@ retries, link refreshes and wire bytes without recording URLs or credentials.
 
 ## Current limitations and verification
 
-- One file uses one connection; multi-file concurrency is the supported speed
-  control.
+- Single-connection remains the default and multi-file concurrency is the
+  primary speed control. Optional segmented mode is limited to 2–4 connections
+  per file and requires server Range support.
 - Full-file checksum verification depends on the service returning MD5 for the
   selected file; size, range and validator checks remain the fallback.
 - Rate limits apply to bytes received by the Rust process and are averaged per
@@ -104,8 +118,10 @@ retries, link refreshes and wire bytes without recording URLs or credentials.
 Protocol tests use a loopback HTTP server and synthetic tasks. They cover
 fresh downloads, collision numbering, Range resume, full-response fallback,
 expired-link refresh, `416` recovery, mid-stream cancellation and cleanup
-ownership. A real manager-worker test also drives the Core handoff path against
-the loopback service. They never contact the real service.
+ownership. Segmented tests cover probing, 2/4-way assembly, fallback,
+persisted segment resume and checksum-triggered reassembly. A real
+manager-worker test also drives the Core handoff path against the loopback
+service. They never contact the real service.
 
 Legacy Motrix checkpoint fields are ignored and never trigger an external
 process call. Existing files created by Motrix are not deleted or modified.

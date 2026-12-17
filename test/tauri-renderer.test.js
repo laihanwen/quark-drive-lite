@@ -265,7 +265,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     window.__fixtureEmit = (name, payload) => (window.__fixtureListeners[name] || []).forEach(cb => cb({payload:structuredClone(payload)}));
     window.__fixture = {
       account:{loggedIn:true,expired:false,nickname:'Fixture',userId:'fixture-user'},
-      settings:{downloadDir:'/fixture',askDownloadDir:false,uploadConcurrency:2,downloadConcurrency:2,uploadPartConcurrency:3,theme:'light',aiBetaEnabled:false,serverOptIn:hubBeforeAuth,serverPrompted:true,tutorialSeen:true},
+      settings:{downloadDir:'/fixture',askDownloadDir:false,uploadConcurrency:2,downloadConcurrency:2,downloadSegments:1,releaseWebViewInBackground:false,uploadPartConcurrency:3,theme:'light',aiBetaEnabled:false,serverOptIn:hubBeforeAuth,serverPrompted:true,tutorialSeen:true},
       tasks:[], names:{}, serial:0, customSaveDir:null, deltaTransfers: deltaTransfersOnBoot,
       hubLatest:{
         ok:true,hasUpdate:true,currentVersion:'1.0.0',latestVersion:'1.0.1',
@@ -840,6 +840,8 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await until('document.getElementById("library-tools").hidden && !document.querySelector(".lib-panel")', 'tools detached');
   });
   await t.test('closing a pending QR cancels only its own late response', async () => {
+    await evaluate('QKUI.setView("settings")');
+    await click('#settings-tab-appearance');
     await evaluate('__fixture.holdQr=true;__fixtureCalls.length=0');
     await click('#btn-qr-login-2');
     await until('!!__fixture.sendQr', 'pending QR start');
@@ -934,12 +936,15 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(await evaluate('!!document.getElementById("set-down-strategy")'), false);
     assert.equal(await evaluate('!!document.getElementById("set-down-parallel")'), false);
     assert.equal(await evaluate('document.getElementById("set-metadata-timeout").value'), '6');
-    for (const [id, value] of [['set-up-part', '5'], ['set-metadata-timeout', '0']]) {
+    assert.equal(await evaluate('document.getElementById("set-down-segments").value'), '1');
+    assert.equal(await evaluate('document.getElementById("set-release-webview").checked'), false);
+    for (const [id, value] of [['set-up-part', '5'], ['set-down-segments', '4'], ['set-metadata-timeout', '0']]) {
       await evaluate('document.getElementById(' + JSON.stringify(id) + ').value=' + JSON.stringify(value) + ';document.getElementById(' + JSON.stringify(id) + ').dispatchEvent(new Event("change",{bubbles:true}))');
     }
+    await click('#set-release-webview');
     await click('#settings-tab-appearance');
     await click('[data-theme="dark"].seg');
-    await until('__fixture.settings.uploadPartConcurrency===5 && __fixture.settings.backgroundMetadataTimeoutSeconds===0 && document.documentElement.dataset.theme==="dark"', 'settings saved');
+    await until('__fixture.settings.uploadPartConcurrency===5 && __fixture.settings.downloadSegments===4 && __fixture.settings.releaseWebViewInBackground===true && __fixture.settings.backgroundMetadataTimeoutSeconds===0 && document.documentElement.dataset.theme==="dark"', 'settings saved');
     await click('[data-theme="system"].seg');
     await until('__fixture.settings.theme==="system" && document.documentElement.dataset.themePreference==="system"', 'system theme preference saved');
     assert.equal(await evaluate('document.querySelector("#set-theme .seg.active").dataset.theme'), 'system');
@@ -950,6 +955,22 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await click('[data-theme="light"].seg');
     await until('__fixture.settings.theme==="light" && document.documentElement.dataset.themePreference==="light"', 'explicit light theme restored');
     assert.equal(await evaluate('document.querySelector("#set-theme .seg.active").dataset.theme'), 'light');
+    assert.equal(await evaluate(`(() => {
+      localStorage.setItem('qdl-background-ui-v1', JSON.stringify({
+        accountId: QKUI.state.account.userId,
+        view: 'transfers',
+        fid: 'folder-A',
+        name: '一级目录',
+        crumbs: [{fid:'0',name:'全部文件'},{fid:'folder-A',name:'一级目录'}],
+        mode: 'browse'
+      }));
+      QKUI.state.fid = '0';
+      QKUI.state.crumbs = [{fid:'0',name:'全部文件'}];
+      QKUI.state.view = 'files';
+      return QKUI.restoreBackgroundState() === true && QKUI.state.fid === 'folder-A' && QKUI.state.view === 'transfers';
+    })()`), true, 'background UI state restores current directory and view for the same account');
+    await evaluate('QKUI.state.fid="0";QKUI.state.crumbs=[{fid:"0",name:"全部文件"}];QKUI.state.history=[];QKUI.state.historyIndex=-1;QKUI.setView("files");document.getElementById("search-input").value="fixture";document.getElementById("search-input").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))');
+    await until('QKUI.state.mode==="search" && QKUI.state.items[0]?.fid==="7000" && !QKUI.state.loading', 'background restore test reset');
     await cdp('Emulation.setEmulatedMedia', { features: [] });
     if (process.env.QCK_AUDIT_SCREENSHOTS) {
       await evaluate('document.querySelectorAll(".toast-close").forEach(b=>b.click())');
@@ -1512,6 +1533,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
 
     // 5. 下载目录：设置「每次询问目录」后单次下载可指定独立路径，且不覆盖默认目录
     await evaluate('QKUI.setView("settings")');
+    await click('#settings-tab-storage');
     await click('#set-ask-dl-dir [data-ask-dl="on"]');
     await until('__fixture.settings.askDownloadDir===true', 'askDownloadDir persisted');
     await evaluate('__fixture.customSaveDir="/fixture/custom-one";QKUI.setView("files")');
@@ -1521,6 +1543,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
 
     // 6. 并发上限放宽 + 超过阈值显示提醒
     await evaluate('QKUI.setView("settings")');
+    await click('#settings-tab-transfer');
     await evaluate('const inp=document.getElementById("set-down-conc");inp.value="7";inp.dispatchEvent(new Event("input"));inp.dispatchEvent(new Event("change"))');
     await until('__fixture.settings.downloadConcurrency===7', 'download concurrency saved');
     assert.equal(await evaluate('document.getElementById("set-perf-warn").hidden'), false, 'perf threshold warning shown');
@@ -1534,6 +1557,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await until('__fixture.settings.serverOptIn===false', 'declined opt-in');
     assert.equal(await evaluate('__fixtureCalls.some(c=>c.method==="hub.checkUpdate"||c.method==="hub.sendTelemetry")'), false, 'zero server requests when declined');
 
+    await click('#settings-tab-services');
     await evaluate('const select=document.getElementById("hub-update-channel");select.value="beta";select.dispatchEvent(new Event("change",{bubbles:true}));');
     await until('__fixture.settings.updateChannel==="beta"', 'update channel can be selected offline');
     assert.equal(await evaluate('__fixtureCalls.some(c=>c.method==="hub.checkUpdate")'), false);
@@ -1713,6 +1737,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await click('#tut-btn-skip');
     await until('!document.querySelector(".dlg-tutorial") && __fixture.settings.tutorialSeen===true', 'skip all closes tutorial and persists tutorialSeen');
     await evaluate('QKUI.setView("settings")');
+    await click('#settings-tab-support');
     await click('#btn-open-tutorial');
     await until('!!document.querySelector(".overlay:not(.overlay-out) .dlg-tutorial")', 'reopened tutorial from settings');
     await click('.overlay:not(.overlay-out) #tut-btn-next');
@@ -1723,6 +1748,24 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await until('!document.querySelector(".overlay:not(.overlay-out) .dlg-tutorial")', 'completed tutorial closes cleanly');
 
     await evaluate('__fixture.cloudToolsMode=false;QKUI.setInspectorOpen(false);QKUI.setView("files")');
+  });
+
+  await t.test('renderer memory caches stay bounded and background trimming keeps only the current directory', async () => {
+    await evaluate('__fixture.cloudToolsMode=false;__fixture.folderOpsMode=false;QKUI.setView("files");QKUI.navigate("0","全部文件",undefined,{skipCache:true})');
+    await until('QKUI.state.fid==="0" && !QKUI.state.loading', 'memory test root loaded');
+    for (let index = 0; index < 12; index++) {
+      const fid = index % 2 ? 'folder-A' : '0';
+      const name = fid === '0' ? '全部文件' : '一级目录';
+      await evaluate('QKUI.navigate(' + JSON.stringify(fid) + ',' + JSON.stringify(name) + ')');
+      await until('QKUI.state.fid===' + JSON.stringify(fid) + ' && !QKUI.state.loading', 'memory test navigation');
+    }
+    const snapshot = await evaluate('QKUI.memorySnapshot()');
+    assert.ok(snapshot.dirCacheEntries <= 20, 'directory cache count stays bounded');
+    assert.ok(snapshot.dirCacheItems <= 6000, 'directory cache item budget stays bounded');
+    assert.ok(snapshot.detailCacheEntries <= 500, 'folder detail cache stays bounded');
+    const trimmed = await evaluate('QKUI.trimInactiveCaches();QKUI.memorySnapshot()');
+    assert.ok(trimmed.dirCacheEntries <= 1, 'background trim keeps at most the current directory');
+    assert.ok(trimmed.detailCacheEntries <= 1, 'background trim keeps at most current folder detail');
   });
 
   await t.test('folder delete auto-refreshes, recursive folder download preserves subdirs, and feedback history supports two-way replies', async (folderTests) => {
@@ -1869,6 +1912,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
 
     // 4. 更新横幅按钮「稍后再说」「查看更新」真实可点击 + 下载更新包后出现「立即打开安装包」
     await evaluate('QKUI.setView("settings")');
+    await click('#settings-tab-services');
     await click('#btn-hub-check');
     await until('!!document.querySelector("[data-banner=\\"hub-update\\"]") && !document.getElementById("btn-hub-download").hidden', 'update banner and download button shown');
     await click('#btn-notifications');
@@ -2164,6 +2208,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       __fixtureCalls.length = 0;
       QKUI.setView('settings');
     `);
+    await click('#settings-tab-services');
     await click('#set-hub-optin [data-hub-optin="on"]');
     await until('__fixtureCalls.some(c => c.method === "hub.sendTelemetry")', 'telemetry sent on opt-in');
     const telCall = await evaluate('__fixtureCalls.filter(c => c.method === "hub.sendTelemetry").at(-1).params');
@@ -2183,6 +2228,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       __fixture.qrPollStatus = 'waiting';
       QKUI.setView('settings');
     `);
+    await click('#settings-tab-appearance');
     await click('#btn-qr-login-2');
     await until('__fixtureCalls.some(c => c.method === "auth.qrStart")', 'auth.qrStart invoked');
     await until('!!document.querySelector(".dlg-qr .qr-modal-box img[src^=\\"data:image/svg+xml\\"]")', 'B12 offline SVG rendered in .dlg-qr .qr-modal-box while waiting');
@@ -2231,6 +2277,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       __fixtureCalls.length = 0;
       QKUI.setView('settings');
     `);
+    await click('#settings-tab-services');
     await click('#set-hub-optin [data-hub-optin="on"]');
     await until('__fixtureCalls.some(c => c.method === "hub.sendTelemetry")', 'telemetry sent with betaMetrics');
     const betaTel = await evaluate('__fixtureCalls.filter(c => c.method === "hub.sendTelemetry").at(-1).params');
@@ -2283,6 +2330,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
 
   await t.test('local diagnostics renders operation counts and filters clean calls', async () => {
     await evaluate("QKUI.setView('settings')");
+    await click('#settings-tab-support');
     await click('#btn-diagnostics');
     await until('document.querySelector(".diag-wrap tbody tr")', 'diagnostics rows');
     await click('.diag-filter input');

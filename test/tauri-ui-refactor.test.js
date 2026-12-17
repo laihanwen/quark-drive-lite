@@ -11,6 +11,7 @@ const html = fs.readFileSync(path.join(renderer, 'index.html'), 'utf8');
 const css = fs.readFileSync(path.join(renderer, 'ui-refactor.css'), 'utf8');
 const app = fs.readFileSync(path.join(renderer, 'app.js'), 'utf8');
 const preview = fs.readFileSync(path.join(renderer, 'feature-preview.js'), 'utf8');
+const nativeMain = fs.readFileSync(path.join(root, 'src-tauri', 'src', 'main.rs'), 'utf8');
 const themeInit = fs.readFileSync(path.join(renderer, 'theme-init.js'), 'utf8');
 
 test('UI refactor stylesheet stays local and loads after the legacy theme', () => {
@@ -114,6 +115,17 @@ test('native download phases and WebView memory budgets are present', () => {
   assert.match(preview, /player\.destroy\(\)/);
   assert.match(preview, /media\.removeAttribute\('src'\)/);
   assert.match(preview, /stage\.replaceChildren\(\)/);
+});
+
+test('background WebView release, segmented downloads and lazy settings are wired', () => {
+  assert.match(html, /id="set-down-segments"/);
+  assert.match(html, /id="set-release-webview"/);
+  assert.match(app, /function deferUnusedSettingsPanels/);
+  assert.match(app, /function deferFeedbackView/);
+  assert.match(app, /window\.__qdlPrepareBackground = prepareBackgroundRelease/);
+  assert.match(nativeMain, /fn setup_tray\(/);
+  assert.match(nativeMain, /fn schedule_main_release\(/);
+  assert.match(nativeMain, /window\.__qdlPrepareBackground/);
 });
 
 test('transfer center exposes a scan-friendly four-metric summary', () => {

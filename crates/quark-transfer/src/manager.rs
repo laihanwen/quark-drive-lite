@@ -749,6 +749,7 @@ type TelemetryObserver = Arc<dyn Fn(Value) + Send + Sync>;
 pub(crate) struct Inner {
     pub core: Core,
     pub(crate) download_client: reqwest::Client,
+    pub(crate) download_connection_budget: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     pub(crate) download_handoff_base: Mutex<Option<String>>,
     tasks: Mutex<Vec<Task>>,
@@ -1504,6 +1505,7 @@ impl TransferManager {
             inner: Arc::new(Inner {
                 core,
                 download_client,
+                download_connection_budget: Arc::new(tokio::sync::Semaphore::new(16)),
                 #[cfg(test)]
                 download_handoff_base: Mutex::new(None),
                 tasks: Mutex::new(tasks),

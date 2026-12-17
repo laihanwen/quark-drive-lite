@@ -695,6 +695,8 @@
       askDownloadDir: false,
       uploadConcurrency: 2,
       downloadConcurrency: 2,
+      downloadSegments: 1,
+      releaseWebViewInBackground: false,
       uploadPartConcurrency: 3,
       theme: 'system',
       aiBetaEnabled: false,

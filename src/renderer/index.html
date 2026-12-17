@@ -691,8 +691,26 @@
 
         <div class="setrow">
           <div class="setlabel">
+            <div class="setname">单文件下载分片</div>
+            <div class="sethint">默认 1 个连接；可设为 2–4 路 Range 分片。分片仅用于支持 Range 的大文件，总连接数上限为 16。</div>
+          </div>
+          <div class="setcontrol">
+            <input type="number" id="set-down-segments" class="input input-num" min="1" max="4" step="1">
+          </div>
+        </div>
+
+        <label class="setrow" for="set-release-webview">
+          <span class="setlabel">
+            <span class="setname">后台释放界面内存</span>
+            <span class="sethint">最小化或关闭到托盘约 3 秒后销毁 WebView，仅保留 Rust 下载与账号进程；点击托盘图标重新打开并恢复当前目录。</span>
+          </span>
+          <input type="checkbox" role="switch" aria-label="后台释放界面内存" id="set-release-webview">
+        </label>
+
+        <div class="setrow">
+          <div class="setlabel">
             <div class="setname">内置下载引擎</div>
-            <div class="sethint">每个文件使用单连接，多文件按上方并发数运行；暂停、网络中断和重启后会从已写入的临时文件继续。</div>
+            <div class="sethint">新任务可单连接或分片下载，多文件按上方并发数运行；暂停、网络中断和重启后会从未完成分片继续。</div>
           </div>
           <div class="setcontrol"><span class="pill active">Rust 原生</span></div>
         </div>

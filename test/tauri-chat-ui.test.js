@@ -714,6 +714,7 @@ test('退出登录清空对话历史并重置会话视图', async () => {
   await app.openChat();
   assert.equal(app.findAll('.chat-msg').length, 3);
 
+  await app.openSettings('appearance');
   await app.click('btn-logout-2');
   await app.clickOverlay('ok');
   assert.equal(app.ui.state.chat.history.length, 0);

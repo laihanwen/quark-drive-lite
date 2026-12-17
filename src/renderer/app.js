@@ -28,6 +28,7 @@
   var HUB_POLL_MS = 15 * 60 * 1000; // 开启作者服务器后每 15 分钟静默检测更新与作者新回复
   var HUB_POLL_TICK_MS = 30 * 1000;
   var DEFAULT_SORT = 'file_type:asc,updated_at:desc';
+  var BACKGROUND_UI_KEY = 'qdl-background-ui-v1';
 
   var STATUS_TEXT = {
     pending: '等待中', running: '进行中', paused: '已暂停',
@@ -71,6 +72,8 @@
       askDownloadDir: false,
       uploadConcurrency: 3,
       downloadConcurrency: 2,
+      downloadSegments: 1,
+      releaseWebViewInBackground: false,
       backgroundMetadataTimeoutSeconds: 6,
       uploadPartConcurrency: 4,
       theme: 'system',
@@ -179,6 +182,8 @@
   var systemThemeMedia = null;
   var activeSettingsSection = 'storage';
   var settingsNavReady = false;
+  var deferredSettingsPanels = new Map();
+  var deferredFeedbackNodes = null;
   var transferPage = 1;
   var TRANSFER_PAGE_SIZE = 120;
   var prevTaskStatus = new Map();  // id -> previous status (驱动下载/上传完成自动刷新)
@@ -502,6 +507,71 @@
       dirCacheItems: cachedDirItems,
       detailCacheEntries: dirDetailCache.size
     };
+  }
+
+  function saveBackgroundUiState() {
+    try {
+      localStorage.setItem(BACKGROUND_UI_KEY, JSON.stringify({
+        accountId: state.account && state.account.userId ? String(state.account.userId) : '',
+        view: ['files', 'transfers', 'settings'].includes(state.view) ? state.view : 'files',
+        fid: String(state.fid || ROOT_FID),
+        name: state.mode === 'search' ? '' : String(
+          (state.crumbs && state.crumbs.length && state.crumbs[state.crumbs.length - 1].name) || ''
+        ),
+        crumbs: Array.isArray(state.crumbs) ? state.crumbs.slice(-20) : [],
+        mode: state.mode === 'search' ? 'browse' : state.mode
+      }));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function restoreBackgroundUiState() {
+    try {
+      var raw = localStorage.getItem(BACKGROUND_UI_KEY);
+      if (!raw) return false;
+      var saved = JSON.parse(raw);
+      localStorage.removeItem(BACKGROUND_UI_KEY);
+      var accountId = state.account && state.account.userId ? String(state.account.userId) : '';
+      if (!saved || saved.accountId !== accountId || !saved.fid) return false;
+      var crumbs = Array.isArray(saved.crumbs) && saved.crumbs.length
+        ? saved.crumbs.filter(function (crumb) {
+          return crumb && crumb.fid != null && typeof crumb.name === 'string';
+        }).map(function (crumb) {
+          return { fid: String(crumb.fid), name: crumb.name };
+        })
+        : [{ fid: String(saved.fid), name: String(saved.name || '全部文件') }];
+      if (!crumbs.length || crumbs[crumbs.length - 1].fid !== String(saved.fid)) {
+        crumbs = [{ fid: ROOT_FID, name: '全部文件' }, { fid: String(saved.fid), name: String(saved.name || '当前目录') }];
+      }
+      state.fid = String(saved.fid);
+      state.crumbs = crumbs;
+      state.mode = 'browse';
+      state.keyword = '';
+      state.selected = new Set();
+      state.history = [];
+      state.historyIndex = -1;
+      pushHistoryEntry({ mode: 'browse', fid: state.fid, name: crumbs[crumbs.length - 1].name, crumbs: cloneCrumbs(state.crumbs) });
+      state.view = ['files', 'transfers', 'settings'].includes(saved.view) ? saved.view : 'files';
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function prepareBackgroundRelease() {
+    try {
+      disposeOptional('preview');
+      stopAutoRefreshLoop(true);
+      dirPrefetchQueue.length = 0;
+      if (backgroundMemoryTrimTimer) {
+        clearTimeout(backgroundMemoryTrimTimer);
+        backgroundMemoryTrimTimer = null;
+      }
+      trimInactiveCaches();
+    } catch (_) {}
+    return saveBackgroundUiState();
   }
 
   function isArchiveItem(item) {
@@ -6984,10 +7054,12 @@
     var upC = parseInt(el.upConc ? el.upConc.value : state.settings.uploadConcurrency, 10) || state.settings.uploadConcurrency;
     var upP = parseInt(el.upPart ? el.upPart.value : state.settings.uploadPartConcurrency, 10) || state.settings.uploadPartConcurrency;
     var dnC = parseInt(el.downConc ? el.downConc.value : state.settings.downloadConcurrency, 10) || state.settings.downloadConcurrency;
+    var downSegments = parseInt(el.downSegments ? el.downSegments.value : state.settings.downloadSegments, 10) || state.settings.downloadSegments;
     var highs = [];
     if (upC > 6) highs.push('同时上传数 ' + upC + '（建议 ≤ 6）');
     if (upP > 12) highs.push('上传分片并发 ' + upP + '（建议 ≤ 12）');
     if (dnC > 6) highs.push('同时下载数 ' + dnC + '（建议 ≤ 6）');
+    if (downSegments > 2) highs.push('单文件分片 ' + downSegments + '（建议 ≤ 2）');
     el.setPerfWarn.hidden = highs.length === 0;
     if (highs.length && el.setPerfWarnText) {
       el.setPerfWarnText.textContent = '已超过建议阈值：' + highs.join('、') + '。遇到网盘限速时，建议降低同时传输数。高并发可能增加内存和磁盘开销。';
@@ -7016,6 +7088,8 @@
           askDownloadDir: s.askDownloadDir === true,
           uploadConcurrency: Math.max(1, Number(s.uploadConcurrency) || 3),
           downloadConcurrency: Math.max(1, Number(s.downloadConcurrency) || 2),
+          downloadSegments: Math.max(1, Math.min(4, Number(s.downloadSegments) || 1)),
+          releaseWebViewInBackground: s.releaseWebViewInBackground === true,
           backgroundMetadataTimeoutSeconds: s.backgroundMetadataTimeoutSeconds == null ? 6 : minInt(s.backgroundMetadataTimeoutSeconds, 0, 6),
           uploadPartConcurrency: Math.max(1, Number(s.uploadPartConcurrency) || 4),
           theme: normalizeThemePreference(s.theme),
@@ -7079,6 +7153,7 @@
     }) || buttons.find(function (button) { return !button.hidden; });
     if (!target) return;
     activeSettingsSection = target.dataset.settingsSection;
+    mountSettingsPanel(activeSettingsSection);
     buttons.forEach(function (button) {
       var on = button === target;
       button.classList.toggle('active', on);
@@ -7101,8 +7176,61 @@
     panels.forEach(function (panel) {
       panel.hidden = panel.dataset.settingsPanel !== activeSettingsSection;
     });
+    if (!(el.settingsSearch && el.settingsSearch.value)) {
+      deferUnusedSettingsPanels(activeSettingsSection);
+    }
     if (!options.keepScroll && el.settingsContentPane) el.settingsContentPane.scrollTop = 0;
     if (options.focusButton) target.focus({ preventScroll: true });
+  }
+
+  function settingsPanelForSection(section) {
+    if (!el.viewSettings) return null;
+    return Array.from(el.viewSettings.querySelectorAll('[data-settings-panel]')).find(function (panel) {
+      return panel.dataset.settingsPanel === section;
+    }) || null;
+  }
+
+  function mountSettingsPanel(section) {
+    var panel = settingsPanelForSection(section);
+    if (!panel) return;
+    var nodes = deferredSettingsPanels.get(panel);
+    if (!nodes) return;
+    deferredSettingsPanels.delete(panel);
+    nodes.forEach(function (node) { panel.appendChild(node); });
+  }
+
+  function mountAllSettingsPanels() {
+    Array.from(deferredSettingsPanels.keys()).forEach(function (panel) {
+      var nodes = deferredSettingsPanels.get(panel);
+      deferredSettingsPanels.delete(panel);
+      nodes.forEach(function (node) { panel.appendChild(node); });
+    });
+  }
+
+  function deferUnusedSettingsPanels(activeSection) {
+    if (!el.viewSettings) return;
+    Array.from(el.viewSettings.querySelectorAll('[data-settings-panel]')).forEach(function (panel) {
+      if (panel.dataset.settingsPanel === 'services'
+          || panel.dataset.settingsPanel === activeSection
+          || deferredSettingsPanels.has(panel)) return;
+      var nodes = Array.from(panel.childNodes);
+      if (!nodes.length) return;
+      deferredSettingsPanels.set(panel, nodes);
+      nodes.forEach(function (node) { panel.removeChild(node); });
+    });
+  }
+
+  function deferFeedbackView() {
+    if (!el.viewFeedback || deferredFeedbackNodes) return;
+    deferredFeedbackNodes = Array.from(el.viewFeedback.childNodes);
+    deferredFeedbackNodes.forEach(function (node) { el.viewFeedback.removeChild(node); });
+  }
+
+  function mountFeedbackView() {
+    if (!el.viewFeedback || !deferredFeedbackNodes) return;
+    var nodes = deferredFeedbackNodes;
+    deferredFeedbackNodes = null;
+    nodes.forEach(function (node) { el.viewFeedback.appendChild(node); });
   }
 
   function updateSettingsNavArrows() {
@@ -7139,7 +7267,11 @@
     var needle = String(query || '').trim().toLowerCase();
     var visibleCategories = 0;
     var matchedRows = 0;
-    if (!needle) clearSettingsSearchFilters();
+    if (needle) mountAllSettingsPanels();
+    if (!needle) {
+      clearSettingsSearchFilters();
+      deferUnusedSettingsPanels(activeSettingsSection);
+    }
     settingsNavButtons().forEach(function (button) {
       var panel = $(button.getAttribute('aria-controls'));
       if (!panel) return;
@@ -7190,6 +7322,7 @@
   function initSettingsNavigation() {
     if (settingsNavReady || !el.settingsNavList) return;
     settingsNavReady = true;
+    mountAllSettingsPanels();
     settingsNavButtons().forEach(function (button) {
       var panel = $(button.getAttribute('aria-controls'));
       if (!panel) return;
@@ -7223,6 +7356,8 @@
     applyAskDownloadDir(state.settings.askDownloadDir);
     el.upConc.value = state.settings.uploadConcurrency;
     el.downConc.value = state.settings.downloadConcurrency;
+    if (el.downSegments) el.downSegments.value = state.settings.downloadSegments;
+    if (el.releaseWebView) el.releaseWebView.checked = !!state.settings.releaseWebViewInBackground;
     if (el.upPart) el.upPart.value = state.settings.uploadPartConcurrency;
     if (el.metadataTimeout) el.metadataTimeout.value = state.settings.backgroundMetadataTimeoutSeconds;
     updatePerfWarning();
@@ -7316,12 +7451,12 @@
         }
       });
     }
-    var channel = $('hub-update-channel');
+    var channel = el.hubUpdateChannel || $('hub-update-channel');
     if (channel) {
       channel.value = state.settings.updateChannel || (required ? 'beta' : 'stable');
       channel.disabled = state.hub.checking || state.hub.downloading || !!state.hub.installing;
     }
-    var targeted = $('hub-ann-targeting');
+    var targeted = el.hubAnnTargeting || $('hub-ann-targeting');
     if (targeted) {
       targeted.checked = state.settings.announcementTargeting;
       targeted.disabled = !on;
@@ -7333,7 +7468,6 @@
       recipient.textContent = id ? '本设备公告编号：' + id : '';
     }
     if (el.btnHubCheck) el.btnHubCheck.disabled = !hubBridgeReady() || !on || state.hub.checking;
-    if ($('btn-diagnostics')) $('btn-diagnostics').addEventListener('click', openHubLogPreviewModal);
     if (el.btnHubLogs) el.btnHubLogs.disabled = !hubBridgeReady();
     if (el.hubCryptoText && state.hub.config && state.hub.config.cryptoSummary) {
       el.hubCryptoText.textContent = '链路安全：' + state.hub.config.cryptoSummary + ' · 节点：' + (state.hub.config.region || '海外节点');
@@ -8011,6 +8145,7 @@
       toast('info', '请先在「功能管理」开启 AI 实验室');
       view = 'features';
     }
+    if (view === 'feedback') mountFeedbackView();
     state.view = view;
     Array.prototype.forEach.call(el.nav.querySelectorAll('.nav-item'), function (b) {
       b.classList.toggle('active', b.dataset.view === view);
@@ -8773,6 +8908,20 @@
       updatePerfWarning();
       saveSettings({ downloadConcurrency: v });
     });
+    if (el.downSegments) {
+      el.downSegments.addEventListener('input', updatePerfWarning);
+      el.downSegments.addEventListener('change', function () {
+        var v = Math.max(1, Math.min(4, minInt(el.downSegments.value, 1, 1)));
+        el.downSegments.value = v;
+        updatePerfWarning();
+        saveSettings({ downloadSegments: v });
+      });
+    }
+    if (el.releaseWebView) {
+      el.releaseWebView.addEventListener('change', function () {
+        saveSettings({ releaseWebViewInBackground: el.releaseWebView.checked });
+      });
+    }
     if (el.metadataTimeout) el.metadataTimeout.addEventListener('change', function () {
       saveSettings({ backgroundMetadataTimeoutSeconds: minInt(el.metadataTimeout.value, 0, 6) });
     });
@@ -8784,7 +8933,7 @@
         setHubOptIn(b.dataset.hubOptin === 'on');
       });
     }
-    var channel = $('hub-update-channel');
+    var channel = el.hubUpdateChannel || $('hub-update-channel');
     if (channel) channel.addEventListener('change', async function () {
       var selected = channel.value;
       var pendingCheck = currentHubCheck();
@@ -8797,7 +8946,7 @@
       renderHubUpdateResult(null);
       if (state.settings.serverOptIn) await checkHubUpdate({ silent: false });
     });
-    var targeted = $('hub-ann-targeting');
+    var targeted = el.hubAnnTargeting || $('hub-ann-targeting');
     if (targeted) targeted.addEventListener('change', async function () {
       if (!await saveSettings({ announcementTargeting: targeted.checked })) return;
       await initHubOnBoot();
@@ -8817,6 +8966,7 @@
     var cancelProfile = $('btn-profile-cancel');
     if (cancelProfile) cancelProfile.addEventListener('click', function () { changeProfileLocation(true); });
     if (el.btnHubCheck) el.btnHubCheck.addEventListener('click', function () { checkHubUpdate({ silent: false }); });
+    if (el.btnDiagnostics) el.btnDiagnostics.addEventListener('click', openHubLogPreviewModal);
     if (el.btnHubLogs) el.btnHubLogs.addEventListener('click', openHubLogPreviewModal);
     if (el.btnHubDownload) el.btnHubDownload.addEventListener('click', function () { downloadHubUpdate(false); });
     if (el.btnHubUpdateAll) el.btnHubUpdateAll.addEventListener('click', function () { downloadHubUpdate(true); });
@@ -9328,6 +9478,8 @@
     el.setAskDlDir = $('set-ask-dl-dir');
     el.upConc = $('set-up-conc');
     el.downConc = $('set-down-conc');
+    el.downSegments = $('set-down-segments');
+    el.releaseWebView = $('set-release-webview');
     el.upPart = $('set-up-part');
     el.metadataTimeout = $('set-metadata-timeout');
     el.btnQrLogin2 = $('btn-qr-login-2');
@@ -9341,6 +9493,9 @@
     el.hubStatusBadge = $('hub-status-badge');
     el.hubConsentNote = $('hub-consent-note');
     el.hubCryptoText = $('hub-crypto-text');
+    el.hubUpdateChannel = $('hub-update-channel');
+    el.hubAnnTargeting = $('hub-ann-targeting');
+    el.btnDiagnostics = $('btn-diagnostics');
     el.setHubOptIn = $('set-hub-optin');
     el.hubUpdateSummary = $('hub-update-summary');
     el.btnHubCheck = $('btn-hub-check');
@@ -9466,6 +9621,8 @@
       });
     }
     bindEvents();
+    deferUnusedSettingsPanels('storage');
+    deferFeedbackView();
     setupDragDrop();
     if (typeof API.dialog.onDragEnter === 'function') {
       unsubs.push(API.dialog.onDragEnter(function () { showDropMask(); }));
@@ -9570,6 +9727,10 @@
       bootPhases.firstUsableMs = Math.round(performance.now());
     }
     await settingsTask;
+    if (loggedIn && restoreBackgroundUiState()) {
+      setView(state.view);
+      renderCrumbs();
+    }
     // Confirm an installed replacement after the local account and settings have
     // loaded. First cloud-folder access and onboarding run after this handshake.
     if (API.has('hub', 'uiReady')) {
@@ -9611,6 +9772,7 @@
   }
 
   // 便于在浏览器控制台做自检（例如 QKUI.state）
+  window.__qdlPrepareBackground = prepareBackgroundRelease;
   window.QKUI = {
     state: state,
     toast: toast,
@@ -9636,6 +9798,9 @@
     checkClipboardForShareLink: checkClipboardForShareLink,
     loadRecycle: loadRecycle,
     getRowCount: function () { return rowMap.size; },
+    memorySnapshot: uiMemorySnapshot,
+    trimInactiveCaches: trimInactiveCaches,
+    restoreBackgroundState: restoreBackgroundUiState,
     version: (state.appInfo && state.appInfo.version) || ''
   };
 })();

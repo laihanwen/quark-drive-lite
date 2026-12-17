@@ -8,6 +8,7 @@
 
 use crate::manager::{err, io_err, Result, RunTelemetry, TransferManager};
 use crate::protocol::safe_name;
+use futures_util::future::join_all;
 use md5::{Digest, Md5};
 use quark_core::DownloadHandoff;
 use reqwest::{
@@ -19,6 +20,7 @@ use serde_json::{json, Value};
 use std::{
     future::Future,
     path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
 use tokio::io::AsyncWriteExt;
@@ -34,6 +36,16 @@ const WRITE_BUFFER_BYTES: usize = 512 * 1024;
 const MIN_RATE_BUFFER_BYTES: usize = 4 * 1024;
 const CHECKSUM_BUFFER_BYTES: usize = 1024 * 1024;
 const BUFFER_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+const MIN_SEGMENTED_SIZE: u64 = 16 * 1024 * 1024;
+const MIN_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+struct SegmentState {
+    start: u64,
+    end: u64,
+    written: u64,
+    done: bool,
+}
 
 #[derive(Clone, Debug)]
 struct ResumeState {
@@ -44,6 +56,7 @@ struct ResumeState {
     last_modified: Option<String>,
     md5: Option<String>,
     resume_from: u64,
+    segments: Vec<SegmentState>,
     publishing: bool,
 }
 
@@ -72,9 +85,9 @@ impl RateLimiter {
         }
     }
 
-    async fn wait(&mut self, bytes: u64, token: &CancellationToken) -> std::result::Result<(), ()> {
+    fn reserve_delay(&mut self, bytes: u64) -> Duration {
         if self.bytes_per_second == 0 {
-            return Ok(());
+            return Duration::ZERO;
         }
         self.bytes = self.bytes.saturating_add(bytes);
         let target_nanos = (u128::from(self.bytes) * 1_000_000_000u128)
@@ -84,12 +97,20 @@ impl RateLimiter {
         let target = Duration::from_nanos(target_nanos);
         let elapsed = self.started.elapsed();
         if target <= elapsed {
+            return Duration::ZERO;
+        }
+        target - elapsed
+    }
+
+    async fn wait(&mut self, bytes: u64, token: &CancellationToken) -> std::result::Result<(), ()> {
+        let delay = self.reserve_delay(bytes);
+        if delay.is_zero() {
             return Ok(());
         }
         tokio::select! {
             biased;
             _ = token.cancelled() => Err(()),
-            _ = tokio::time::sleep(target - elapsed) => Ok(()),
+            _ = tokio::time::sleep(delay) => Ok(()),
         }
     }
 }
@@ -194,6 +215,28 @@ fn state_from_task(task: &crate::manager::Task) -> Option<ResumeState> {
             .filter(|value| value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
             .map(str::to_ascii_lowercase),
         resume_from: value.get("resumeFrom").and_then(Value::as_u64).unwrap_or(0),
+        segments: value
+            .get("segments")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let start = item.get("start")?.as_u64()?;
+                        let end = item.get("end")?.as_u64()?;
+                        let written = item.get("written")?.as_u64()?;
+                        let done = item.get("done")?.as_bool()?;
+                        (end >= start && written <= end.saturating_sub(start).saturating_add(1))
+                            .then_some(SegmentState {
+                                start,
+                                end,
+                                written,
+                                done,
+                            })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         publishing: value
             .get("publishing")
             .and_then(Value::as_bool)
@@ -221,6 +264,22 @@ fn checkpoint_value(task: &crate::manager::Task, state: &ResumeState) -> Value {
     }
     if let Some(md5) = state.md5.as_deref() {
         inner["md5"] = json!(md5);
+    }
+    if !state.segments.is_empty() {
+        inner["segments"] = Value::Array(
+            state
+                .segments
+                .iter()
+                .map(|segment| {
+                    json!({
+                        "start": segment.start,
+                        "end": segment.end,
+                        "written": segment.written,
+                        "done": segment.done,
+                    })
+                })
+                .collect(),
+        );
     }
     json!({ CHECKPOINT_KEY: inner })
 }
@@ -384,12 +443,18 @@ fn same_origin(left: &Url, right: &Url) -> bool {
         && left.port_or_known_default() == right.port_or_known_default()
 }
 
+#[derive(Clone, Copy)]
+struct RequestRange {
+    start: u64,
+    end: Option<u64>,
+}
+
 fn request_builder(
     client: &Client,
     url: &Url,
     origin: &Url,
     headers: &[(HeaderName, HeaderValue)],
-    offset: u64,
+    range: Option<RequestRange>,
     if_range: Option<&str>,
 ) -> Result<reqwest::RequestBuilder> {
     let mut request = client.get(url.clone());
@@ -400,8 +465,12 @@ fn request_builder(
         }
         request = request.header(name, value.clone());
     }
-    if offset > 0 {
-        request = request.header(header::RANGE, format!("bytes={offset}-"));
+    if let Some(range) = range {
+        let value = match range.end {
+            Some(end) => format!("bytes={}-{end}", range.start),
+            None => format!("bytes={}-", range.start),
+        };
+        request = request.header(header::RANGE, value);
         if let Some(value) = if_range {
             let value = HeaderValue::from_str(value)
                 .map_err(|_| err("DOWNLOAD_HANDSHAKE", "下载校验标识无效"))?;
@@ -532,7 +601,7 @@ async fn send_with_redirects(
     client: &Client,
     handoff: &DownloadHandoff,
     headers: &[(HeaderName, HeaderValue)],
-    offset: u64,
+    range: Option<RequestRange>,
     if_range: Option<&str>,
     token: &CancellationToken,
 ) -> FetchResult {
@@ -548,7 +617,7 @@ async fn send_with_redirects(
     };
     let origin = current.clone();
     for redirect in 0..=MAX_REDIRECTS {
-        let request = match request_builder(client, &current, &origin, headers, offset, if_range) {
+        let request = match request_builder(client, &current, &origin, headers, range, if_range) {
             Ok(request) => request,
             Err(error) => return FetchResult::Retry(error),
         };
@@ -612,10 +681,14 @@ async fn stream_once(
     }
 
     let headers = request_headers(&handoff.headers)?;
-    let if_range = if_range_value(state);
+    let range = (offset > 0).then_some(RequestRange {
+        start: offset,
+        end: None,
+    });
+    let if_range = range.and_then(|_| if_range_value(state));
     let request_started = Instant::now();
     let fetched =
-        send_with_redirects(client, handoff, &headers, offset, if_range, context.token).await;
+        send_with_redirects(client, handoff, &headers, range, if_range, context.token).await;
     context
         .tel
         .add_download_request_time(request_started.elapsed());
@@ -945,6 +1018,809 @@ async fn stream_once(
     Ok(Step::Complete)
 }
 
+#[derive(Clone)]
+struct SegmentShared {
+    part: PathBuf,
+    total: u64,
+    progress: Arc<StdMutex<Vec<SegmentState>>>,
+    limiter: Arc<tokio::sync::Mutex<RateLimiter>>,
+}
+
+struct SegmentWorkerContext<'a> {
+    manager: &'a TransferManager,
+    client: &'a Client,
+    task: &'a crate::manager::Task,
+    tel: &'a std::sync::Arc<RunTelemetry>,
+    if_range: Option<&'a str>,
+    shared: Arc<SegmentShared>,
+}
+
+enum SegmentStep {
+    Complete,
+    Retry {
+        error: quark_core::Error,
+        retry_after: Option<Duration>,
+    },
+    Cancelled,
+    Unsupported,
+}
+
+fn update_segment_progress(shared: &SegmentShared, index: usize, written: u64, done: bool) -> u64 {
+    let mut progress = shared.progress.lock().unwrap();
+    if let Some(segment) = progress.get_mut(index) {
+        segment.written = written;
+        segment.done = done;
+    }
+    progress
+        .iter()
+        .fold(0u64, |total, segment| total.saturating_add(segment.written))
+}
+
+async fn flush_segment_buffer(
+    file: &mut tokio::fs::File,
+    buffer: &mut Vec<u8>,
+    limit: usize,
+    context: &SegmentWorkerContext<'_>,
+    index: usize,
+    written: &mut u64,
+    token: &CancellationToken,
+) -> Result<bool> {
+    if buffer.is_empty() {
+        return Ok(true);
+    }
+    let length = buffer.len().min(limit.max(1));
+    let started = Instant::now();
+    file.write_all(&buffer[..length]).await.map_err(io_err)?;
+    context.tel.add_download_write_time(started.elapsed());
+    context.tel.add_wire_bytes(length as u64);
+    *written = written.saturating_add(length as u64);
+    buffer.drain(..length);
+    let total_written = update_segment_progress(&context.shared, index, *written, false);
+    context.manager.progress_with_telemetry(
+        &context.task.id,
+        total_written,
+        context.shared.total,
+        Some(context.tel),
+    )?;
+    let delay = {
+        let mut limiter = context.shared.limiter.lock().await;
+        limiter.reserve_delay(length as u64)
+    };
+    if delay.is_zero() {
+        return Ok(true);
+    }
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => Ok(false),
+        _ = tokio::time::sleep(delay) => Ok(true),
+    }
+}
+
+async fn download_segment_once(
+    context: &SegmentWorkerContext<'_>,
+    index: usize,
+    handoff: &DownloadHandoff,
+    token: &CancellationToken,
+) -> Result<SegmentStep> {
+    let segment = context.shared.progress.lock().unwrap()[index].clone();
+    let requested_start = segment.start.saturating_add(segment.written);
+    if requested_start > segment.end {
+        update_segment_progress(&context.shared, index, segment.written, true);
+        return Ok(SegmentStep::Complete);
+    }
+    let _permit = tokio::select! {
+        biased;
+        _ = token.cancelled() => return Ok(SegmentStep::Cancelled),
+        permit = context.manager.inner.download_connection_budget.clone().acquire_owned() => {
+            permit.map_err(|_| err("NETWORK", "下载连接预算已关闭"))?
+        }
+    };
+    let headers = request_headers(&handoff.headers)?;
+    let request_started = Instant::now();
+    let fetched = send_with_redirects(
+        context.client,
+        handoff,
+        &headers,
+        Some(RequestRange {
+            start: requested_start,
+            end: Some(segment.end),
+        }),
+        context.if_range,
+        token,
+    )
+    .await;
+    context
+        .tel
+        .add_download_request_time(request_started.elapsed());
+    let response = match fetched {
+        FetchResult::Response(response) => response,
+        FetchResult::Retry(error) => {
+            return Ok(SegmentStep::Retry {
+                error,
+                retry_after: None,
+            })
+        }
+        FetchResult::Cancelled => return Ok(SegmentStep::Cancelled),
+    };
+    context.tel.record_download_protocol(response.version());
+    let status = response.status();
+    if status == StatusCode::OK {
+        return Ok(SegmentStep::Unsupported);
+    }
+    if status == StatusCode::UNAUTHORIZED
+        || status == StatusCode::FORBIDDEN
+        || status == StatusCode::NOT_FOUND
+        || status == StatusCode::GONE
+    {
+        return Ok(SegmentStep::Retry {
+            error: http_error(status.as_u16(), "分片下载地址已失效，请稍后重试"),
+            retry_after: None,
+        });
+    }
+    if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        let retry_after = parse_retry_after(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+        );
+        return Ok(SegmentStep::Retry {
+            error: http_error(status.as_u16(), "分片下载服务器暂时不可用，请稍后重试"),
+            retry_after,
+        });
+    }
+    if status != StatusCode::PARTIAL_CONTENT {
+        return Err(http_error(
+            status.as_u16(),
+            &format!("分片下载返回异常状态（{}）", status.as_u16()),
+        ));
+    }
+    let (response_start, response_end, response_total) = response
+        .headers()
+        .get(header::CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_content_range)
+        .ok_or_else(|| err("DOWNLOAD_RESPONSE", "分片下载缺少有效范围响应"))?;
+    if response_start == requested_start && response_end > segment.end {
+        return Ok(SegmentStep::Unsupported);
+    }
+    if response_start != requested_start || response_total != Some(context.shared.total) {
+        return Ok(SegmentStep::Retry {
+            error: err("DOWNLOAD_RESPONSE", "分片范围与本地进度不一致"),
+            retry_after: None,
+        });
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length != response_end - response_start + 1)
+    {
+        return Err(err("DOWNLOAD_RESPONSE", "分片响应长度无效"));
+    }
+    let mut response = response;
+    let mut file = open_partial(&context.shared.part).await?;
+    use tokio::io::AsyncSeekExt;
+    file.seek(std::io::SeekFrom::Start(requested_start))
+        .await
+        .map_err(io_err)?;
+    let mut written = segment.written;
+    let buffer_limit = if context.task.rate_limit_bps == 0 {
+        WRITE_BUFFER_BYTES
+    } else {
+        usize::try_from(context.task.rate_limit_bps / 4)
+            .unwrap_or(WRITE_BUFFER_BYTES)
+            .clamp(MIN_RATE_BUFFER_BYTES, WRITE_BUFFER_BYTES)
+    };
+    let segment_length = segment.end - segment.start + 1;
+    let mut buffer = Vec::with_capacity(buffer_limit + 16 * 1024);
+
+    loop {
+        if token.is_cancelled() {
+            flush_segment_buffer(
+                &mut file,
+                &mut buffer,
+                usize::MAX,
+                context,
+                index,
+                &mut written,
+                token,
+            )
+            .await?;
+            return Ok(SegmentStep::Cancelled);
+        }
+        let next = {
+            let next_chunk = response.chunk();
+            tokio::pin!(next_chunk);
+            loop {
+                let wait = if buffer.is_empty() {
+                    IDLE_READ_TIMEOUT
+                } else {
+                    BUFFER_FLUSH_INTERVAL
+                };
+                let started = Instant::now();
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {
+                        flush_segment_buffer(
+                            &mut file,
+                            &mut buffer,
+                            usize::MAX,
+                            context,
+                            index,
+                            &mut written,
+                            token,
+                        ).await?;
+                        return Ok(SegmentStep::Cancelled);
+                    }
+                    result = &mut next_chunk => {
+                        context.tel.add_download_read_time(started.elapsed());
+                        break result;
+                    }
+                    _ = tokio::time::sleep(wait) => {
+                        context.tel.add_download_read_time(started.elapsed());
+                        if !buffer.is_empty() {
+                            if !flush_segment_buffer(
+                                &mut file,
+                                &mut buffer,
+                                usize::MAX,
+                                context,
+                                index,
+                                &mut written,
+                                token,
+                            ).await? {
+                                return Ok(SegmentStep::Cancelled);
+                            }
+                            continue;
+                        }
+                        return Ok(SegmentStep::Retry {
+                            error: err("TIMEOUT", "分片下载接收超时"),
+                            retry_after: None,
+                        });
+                    }
+                }
+            }
+        };
+        let chunk = match next {
+            Err(_) => {
+                flush_segment_buffer(
+                    &mut file,
+                    &mut buffer,
+                    usize::MAX,
+                    context,
+                    index,
+                    &mut written,
+                    token,
+                )
+                .await?;
+                return Ok(SegmentStep::Retry {
+                    error: err("NETWORK", "分片下载连接中断"),
+                    retry_after: None,
+                });
+            }
+            Ok(None) => break,
+            Ok(Some(chunk)) => chunk,
+        };
+        context.tel.observe_download_first_byte();
+        if written
+            .saturating_add(buffer.len() as u64)
+            .saturating_add(chunk.len() as u64)
+            > segment_length
+        {
+            buffer.clear();
+            return Err(err("DOWNLOAD_RESPONSE", "分片服务器发送了超出范围的数据"));
+        }
+        buffer.extend_from_slice(&chunk);
+        while buffer.len() >= buffer_limit {
+            if !flush_segment_buffer(
+                &mut file,
+                &mut buffer,
+                buffer_limit,
+                context,
+                index,
+                &mut written,
+                token,
+            )
+            .await?
+            {
+                return Ok(SegmentStep::Cancelled);
+            }
+        }
+    }
+    flush_segment_buffer(
+        &mut file,
+        &mut buffer,
+        usize::MAX,
+        context,
+        index,
+        &mut written,
+        token,
+    )
+    .await?;
+    file.flush().await.map_err(io_err)?;
+    if written == segment_length {
+        let total_written = update_segment_progress(&context.shared, index, written, true);
+        context.manager.progress_with_telemetry(
+            &context.task.id,
+            total_written,
+            context.shared.total,
+            Some(context.tel),
+        )?;
+        Ok(SegmentStep::Complete)
+    } else {
+        Ok(SegmentStep::Retry {
+            error: err("NETWORK", "分片连接提前结束"),
+            retry_after: None,
+        })
+    }
+}
+
+enum RangeProbe {
+    Supported(u64),
+    Unsupported,
+    Retry { error: quark_core::Error },
+    Cancelled,
+}
+
+async fn probe_segment_support(
+    client: &Client,
+    handoff: &DownloadHandoff,
+    token: &CancellationToken,
+    tel: &std::sync::Arc<RunTelemetry>,
+) -> Result<RangeProbe> {
+    let headers = request_headers(&handoff.headers)?;
+    let started = Instant::now();
+    let fetched = send_with_redirects(
+        client,
+        handoff,
+        &headers,
+        Some(RequestRange {
+            start: 0,
+            end: Some(0),
+        }),
+        None,
+        token,
+    )
+    .await;
+    tel.add_download_request_time(started.elapsed());
+    let response = match fetched {
+        FetchResult::Response(response) => response,
+        FetchResult::Retry(error) => return Ok(RangeProbe::Retry { error }),
+        FetchResult::Cancelled => return Ok(RangeProbe::Cancelled),
+    };
+    if response.status() == StatusCode::OK {
+        return Ok(RangeProbe::Unsupported);
+    }
+    if response.status() == StatusCode::UNAUTHORIZED
+        || response.status() == StatusCode::FORBIDDEN
+        || response.status() == StatusCode::NOT_FOUND
+        || response.status() == StatusCode::GONE
+    {
+        return Ok(RangeProbe::Retry {
+            error: http_error(response.status().as_u16(), "分片探测链接已失效"),
+        });
+    }
+    if response.status() == StatusCode::TOO_MANY_REQUESTS || response.status().is_server_error() {
+        return Ok(RangeProbe::Retry {
+            error: http_error(response.status().as_u16(), "分片探测暂时失败"),
+        });
+    }
+    if response.status() != StatusCode::PARTIAL_CONTENT {
+        return Err(http_error(
+            response.status().as_u16(),
+            "下载服务器不支持分片探测",
+        ));
+    }
+    let (start, end, total) = response
+        .headers()
+        .get(header::CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_content_range)
+        .ok_or_else(|| err("DOWNLOAD_RESPONSE", "下载服务器返回了无效分片探测信息"))?;
+    let Some(total) = total else {
+        return Ok(RangeProbe::Unsupported);
+    };
+    if start != 0 || end != 0 || total < MIN_SEGMENTED_SIZE {
+        return Ok(RangeProbe::Unsupported);
+    }
+    Ok(RangeProbe::Supported(total))
+}
+
+fn make_segments(total: u64, count: usize) -> Vec<SegmentState> {
+    if count <= 1 || total < MIN_SEGMENTED_SIZE {
+        return Vec::new();
+    }
+    let count = count
+        .min(4)
+        .min((total / MIN_SEGMENT_BYTES).max(1) as usize);
+    if count <= 1 {
+        return Vec::new();
+    }
+    let chunk = total.div_ceil(count as u64);
+    let mut segments = Vec::with_capacity(count);
+    let mut start = 0u64;
+    while start < total && segments.len() < count {
+        let end = (start + chunk - 1).min(total - 1);
+        segments.push(SegmentState {
+            start,
+            end,
+            written: 0,
+            done: false,
+        });
+        start = end + 1;
+    }
+    segments
+}
+
+async fn request_handoff<F, Fut>(
+    provider: &mut F,
+    token: &CancellationToken,
+    tel: &std::sync::Arc<RunTelemetry>,
+) -> Result<Option<DownloadHandoff>>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<DownloadHandoff>>,
+{
+    let started = Instant::now();
+    let result = tokio::select! {
+        biased;
+        _ = token.cancelled() => return Ok(None),
+        result = provider() => result,
+    };
+    tel.add_link_ms(started.elapsed().as_millis() as u64);
+    result.map(Some)
+}
+
+struct SegmentedRunContext<'a> {
+    manager: &'a TransferManager,
+    id: &'a str,
+    token: &'a CancellationToken,
+    tel: &'a std::sync::Arc<RunTelemetry>,
+    task: &'a crate::manager::Task,
+    save_dir: &'a Path,
+    part: &'a Path,
+    configured_segments: usize,
+}
+
+async fn try_run_segmented_download<F, Fut>(
+    run: &SegmentedRunContext<'_>,
+    state: &mut ResumeState,
+    mut handoff_provider: F,
+) -> Result<bool>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<DownloadHandoff>>,
+{
+    let SegmentedRunContext {
+        manager,
+        id,
+        token,
+        tel,
+        task,
+        save_dir,
+        part,
+        configured_segments,
+    } = *run;
+    let client = manager.inner.download_client.clone();
+    let completed_total = state.total.filter(|total| {
+        !state.segments.is_empty()
+            && state
+                .segments
+                .last()
+                .is_some_and(|segment| segment.end + 1 == *total)
+            && state
+                .segments
+                .iter()
+                .all(|segment| segment.done && segment.written == segment.end - segment.start + 1)
+    });
+    if let Some(total) = completed_total {
+        if let Some(md5) = state.md5.clone() {
+            manager.set_download_phase(id, "verifying")?;
+            if !verify_partial_md5(part.to_path_buf(), md5, token.clone()).await? {
+                state.segments.iter_mut().for_each(|segment| {
+                    segment.written = 0;
+                    segment.done = false;
+                });
+                if let Ok(file) = open_partial(part).await {
+                    let _ = file.set_len(total).await;
+                }
+                persist_state(manager, task, state)?;
+            } else {
+                manager.check_session()?;
+                publish_completed(manager, task, state, save_dir, part, total, tel).await?;
+                return Ok(true);
+            }
+        } else {
+            manager.check_session()?;
+            publish_completed(manager, task, state, save_dir, part, total, tel).await?;
+            return Ok(true);
+        }
+    }
+    manager.set_download_phase(id, "fetching")?;
+    let Some(initial_handoff) = request_handoff(&mut handoff_provider, token, tel).await? else {
+        return Err(err("ABORTED", "下载已暂停"));
+    };
+    let probe = probe_segment_support(&client, &initial_handoff, token, tel).await?;
+    let total = match probe {
+        RangeProbe::Supported(total) => total,
+        RangeProbe::Unsupported if state.segments.is_empty() => return Ok(false),
+        RangeProbe::Unsupported => {
+            return Err(err(
+                "DOWNLOAD_RANGE_UNSUPPORTED",
+                "下载服务器不再支持 Range 分片",
+            ))
+        }
+        RangeProbe::Cancelled => return Err(err("ABORTED", "下载已暂停")),
+        RangeProbe::Retry { .. } if state.segments.is_empty() => return Ok(false),
+        RangeProbe::Retry { error } => return Err(error),
+    };
+
+    let mut source_changed = state.total.is_some_and(|saved| saved != total);
+    if let Some(md5) = initial_handoff.md5.as_deref() {
+        if state
+            .md5
+            .as_deref()
+            .is_some_and(|saved| !saved.eq_ignore_ascii_case(md5))
+        {
+            source_changed = true;
+        }
+        state.md5 = Some(md5.to_ascii_lowercase());
+    }
+    if state.segments.is_empty() || source_changed {
+        let segments = make_segments(total, configured_segments);
+        if segments.is_empty() {
+            return Ok(false);
+        }
+        state.segments = segments;
+        state.total = Some(total);
+        state.resume_from = 0;
+        state.etag = None;
+        state.last_modified = None;
+    }
+    if state
+        .segments
+        .last()
+        .is_none_or(|segment| segment.end + 1 != total)
+        || state.segments.iter().any(|segment| {
+            segment.start > segment.end
+                || segment.end >= total
+                || segment.written > segment.end - segment.start + 1
+        })
+        || state
+            .segments
+            .windows(2)
+            .any(|pair| pair[0].end + 1 != pair[1].start)
+    {
+        state.segments = make_segments(total, configured_segments);
+        if state.segments.is_empty() {
+            return Err(err("DOWNLOAD_RESPONSE", "无法建立有效的下载分片"));
+        }
+        state.total = Some(total);
+    }
+    if state.segments.is_empty() {
+        return Ok(false);
+    }
+    if state.segments.iter().all(|segment| segment.written == 0) {
+        ensure_disk_capacity(save_dir, total, 0)?;
+    }
+    manager.update(
+        id,
+        |task| {
+            task.size = total;
+            task.size_known = true;
+        },
+        false,
+    )?;
+    let mut file = open_partial(part).await?;
+    file.set_len(total).await.map_err(io_err)?;
+    file.flush().await.map_err(io_err)?;
+    drop(file);
+    manager.set_download_phase(id, "downloading")?;
+    persist_state(manager, task, state)?;
+
+    let if_range = if_range_value(state).map(str::to_owned);
+    let mut initial_handoff = Some(initial_handoff);
+    let mut attempts = 0usize;
+    let mut retry_after = None;
+    let mut last_error = None;
+    let segment_limiter = Arc::new(tokio::sync::Mutex::new(RateLimiter::new(
+        task.rate_limit_bps,
+    )));
+
+    'segmented_attempts: loop {
+        loop {
+            if token.is_cancelled() {
+                return Err(err("ABORTED", "下载已暂停"));
+            }
+            let incomplete: Vec<usize> = state
+                .segments
+                .iter()
+                .enumerate()
+                .filter(|(_, segment)| !segment.done)
+                .map(|(index, _)| index)
+                .collect();
+            if incomplete.is_empty() {
+                break;
+            }
+            if attempts >= MAX_TRANSFER_ATTEMPTS {
+                return Err(
+                    last_error.unwrap_or_else(|| err("NETWORK", "分片下载多次重试后仍然失败"))
+                );
+            }
+            if attempts > 0 {
+                let delay = retry_delay(attempts, retry_after.take());
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return Err(err("ABORTED", "下载已暂停")),
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+
+            let mut handoffs = Vec::with_capacity(incomplete.len());
+            let mut handoff_failure = None;
+            for index in incomplete {
+                let handoff = if let Some(handoff) = initial_handoff.take() {
+                    handoff
+                } else {
+                    match request_handoff(&mut handoff_provider, token, tel).await {
+                        Ok(Some(handoff)) => handoff,
+                        Ok(None) => return Err(err("ABORTED", "下载已暂停")),
+                        Err(error) => {
+                            handoff_failure = Some(error);
+                            break;
+                        }
+                    }
+                };
+                handoffs.push((index, handoff));
+            }
+            if let Some(error) = handoff_failure {
+                if !handoff_retryable(&error) || attempts + 1 >= MAX_TRANSFER_ATTEMPTS {
+                    return Err(error);
+                }
+                last_error = Some(error);
+                attempts += 1;
+                tel.inc_retry();
+                manager.note_download_retry(id)?;
+                continue;
+            }
+
+            let shared_progress = Arc::new(StdMutex::new(state.segments.clone()));
+            let shared = Arc::new(SegmentShared {
+                part: part.to_path_buf(),
+                total,
+                progress: shared_progress,
+                limiter: segment_limiter.clone(),
+            });
+            let context = SegmentWorkerContext {
+                manager,
+                client: &client,
+                task,
+                tel,
+                if_range: if_range.as_deref(),
+                shared: shared.clone(),
+            };
+            let child = token.child_token();
+            let futures = handoffs.into_iter().map(|(index, handoff)| {
+                let context = &context;
+                let child = &child;
+                async move { download_segment_once(context, index, &handoff, child).await }
+            });
+            let all = join_all(futures);
+            tokio::pin!(all);
+            let results = loop {
+                tokio::select! {
+                    biased;
+                    results = &mut all => break results,
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                        state.segments = shared.progress.lock().unwrap().clone();
+                        persist_state(manager, task, state)?;
+                    }
+                }
+            };
+            state.segments = shared.progress.lock().unwrap().clone();
+            persist_state(manager, task, state)?;
+
+            let mut fatal_error = None;
+            let mut round_retry = None;
+            let mut round_retry_after = None;
+            let mut unsupported = false;
+            let mut cancelled = false;
+            for result in results {
+                match result {
+                    Ok(SegmentStep::Complete) => {}
+                    Ok(SegmentStep::Retry { error, retry_after }) => {
+                        if round_retry.is_none() {
+                            round_retry = Some(error);
+                            round_retry_after = retry_after;
+                        }
+                    }
+                    Ok(SegmentStep::Cancelled) => cancelled = true,
+                    Ok(SegmentStep::Unsupported) => unsupported = true,
+                    Err(error) => {
+                        if fatal_error.is_none() {
+                            fatal_error = Some(error);
+                        }
+                    }
+                }
+            }
+            if let Some(error) = fatal_error {
+                return Err(error);
+            }
+            if cancelled || token.is_cancelled() {
+                return Err(err("ABORTED", "下载已暂停"));
+            }
+            if unsupported {
+                let no_progress = state
+                    .segments
+                    .iter()
+                    .all(|segment| segment.written == 0 && !segment.done);
+                if no_progress {
+                    let _ = tokio::fs::remove_file(part).await;
+                    state.segments.clear();
+                    state.total = None;
+                    persist_state(manager, task, state)?;
+                    return Ok(false);
+                }
+                return Err(err(
+                    "DOWNLOAD_RANGE_UNSUPPORTED",
+                    "下载服务器不再支持 Range 分片，请保留进度后重试",
+                ));
+            }
+            if let Some(error) = round_retry {
+                attempts += 1;
+                tel.inc_retry();
+                if matches!(error.http_status, Some(401 | 403 | 404 | 410)) {
+                    tel.inc_link_refresh();
+                }
+                last_error = Some(error);
+                retry_after = round_retry_after;
+                manager.note_download_retry(id)?;
+                continue;
+            }
+        }
+
+        if state.total != Some(total)
+            || state
+                .segments
+                .iter()
+                .any(|segment| !segment.done || segment.written != segment.end - segment.start + 1)
+        {
+            return Err(err("DOWNLOAD_RESPONSE", "分片下载进度未完整写入"));
+        }
+        if state.md5.is_some() {
+            manager.set_download_phase(id, "verifying")?;
+            if !verify_partial_md5(
+                part.to_path_buf(),
+                state.md5.clone().unwrap_or_default(),
+                token.clone(),
+            )
+            .await?
+            {
+                state.segments.iter_mut().for_each(|segment| {
+                    segment.written = 0;
+                    segment.done = false;
+                });
+                let file = open_partial(part).await?;
+                file.set_len(total).await.map_err(io_err)?;
+                persist_state(manager, task, state)?;
+                attempts += 1;
+                tel.inc_retry();
+                manager.note_download_retry(id)?;
+                last_error = Some(err(
+                    "CHECKSUM_MISMATCH",
+                    "分片下载文件校验失败，正在重新下载",
+                ));
+                if attempts >= MAX_TRANSFER_ATTEMPTS {
+                    return Err(last_error.unwrap());
+                }
+                continue 'segmented_attempts;
+            }
+        }
+        break 'segmented_attempts;
+    }
+    manager.check_session()?;
+    publish_completed(manager, task, state, save_dir, part, total, tel).await?;
+    Ok(true)
+}
+
 enum PublishResult {
     Published,
     Collision,
@@ -1140,6 +2016,7 @@ where
                     last_modified: None,
                     md5: None,
                     resume_from: 0,
+                    segments: Vec::new(),
                     publishing: false,
                 }
             } else {
@@ -1156,6 +2033,7 @@ where
                 last_modified: None,
                 md5: None,
                 resume_from: 0,
+                segments: Vec::new(),
                 publishing: false,
             }
         }
@@ -1164,7 +2042,46 @@ where
     state.part_file = part_file_for(&task.id);
     persist_state(manager, &task, &state)?;
 
+    let configured_segments = manager
+        .inner
+        .core
+        .settings()
+        .get("downloadSegments")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .clamp(1, 4) as usize;
+    let existing_part_bytes = part_size(&part).await.unwrap_or(0);
+    let wants_segmented =
+        !state.segments.is_empty() || (configured_segments > 1 && existing_part_bytes == 0);
+    if wants_segmented {
+        let segment_count = if state.segments.is_empty() {
+            configured_segments
+        } else {
+            state.segments.len()
+        };
+        let run = SegmentedRunContext {
+            manager,
+            id,
+            token,
+            tel,
+            task: &task,
+            save_dir: &save_dir,
+            part: &part,
+            configured_segments: segment_count,
+        };
+        if try_run_segmented_download(&run, &mut state, &mut handoff_provider).await? {
+            return Ok(());
+        }
+    }
+
     let client = manager.inner.download_client.clone();
+    let _connection_permit = tokio::select! {
+        biased;
+        _ = token.cancelled() => return Err(err("ABORTED", "下载已暂停")),
+        permit = manager.inner.download_connection_budget.clone().acquire_owned() => {
+            permit.map_err(|_| err("NETWORK", "下载连接预算已关闭"))?
+        }
+    };
     let mut limiter = RateLimiter::new(task.rate_limit_bps);
     let mut attempts = 0usize;
     let mut last_error = None;
@@ -1578,17 +2495,17 @@ mod tests {
                         head.push_str("\r\n");
                     }
                     head.push_str("\r\n");
-                    stream.write_all(head.as_bytes()).await.unwrap();
+                    let _ = stream.write_all(head.as_bytes()).await;
                     if let Some((at, duration)) = reply.pause_after {
                         let at = at.min(reply.body.len());
-                        stream.write_all(&reply.body[..at]).await.unwrap();
-                        stream.flush().await.unwrap();
+                        let _ = stream.write_all(&reply.body[..at]).await;
+                        let _ = stream.flush().await;
                         tokio::time::sleep(duration).await;
                         if at < reply.body.len() {
                             let _ = stream.write_all(&reply.body[at..]).await;
                         }
                     } else {
-                        stream.write_all(&reply.body).await.unwrap();
+                        let _ = stream.write_all(&reply.body).await;
                     }
                     let _ = stream.shutdown().await;
                 }
@@ -1644,6 +2561,30 @@ mod tests {
         let mut hasher = Md5::new();
         hasher.update(bytes);
         hex::encode(hasher.finalize())
+    }
+
+    fn request_range(request: &str) -> Option<(u64, u64)> {
+        request.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if !name.eq_ignore_ascii_case("range") {
+                return None;
+            }
+            let value = value.trim().strip_prefix("bytes=")?;
+            let (start, end) = value.split_once('-')?;
+            Some((start.parse().ok()?, end.parse().ok()?))
+        })
+    }
+
+    fn ranged_reply(body: &Arc<Vec<u8>>, request: &str) -> Reply {
+        let (start, end) = request_range(request).expect("range header");
+        let start = start as usize;
+        let end = end as usize;
+        Reply::ok(body[start..=end].to_vec())
+            .with_status(206)
+            .header(
+                "Content-Range",
+                &format!("bytes {start}-{end}/{}", body.len()),
+            )
     }
 
     #[test]
@@ -1762,16 +2703,50 @@ mod tests {
             json!({}),
         );
         let tel = RunTelemetry::new(1, 1, false);
-        let error = run_download_with_handoff(
-            &manager,
-            &id,
-            &CancellationToken::new(),
-            &tel,
-            || async { Err(err("INVALID_ARG", "handoff should not run")) },
-        )
-        .await
-        .unwrap_err();
+        let error =
+            run_download_with_handoff(&manager, &id, &CancellationToken::new(), &tel, || async {
+                Err(err("INVALID_ARG", "handoff should not run"))
+            })
+            .await
+            .unwrap_err();
         assert_eq!(error.code, "LOCAL_IO");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_read_only_directory_reports_a_local_permission_error() {
+        struct ReadOnlyAclGuard(PathBuf);
+        impl Drop for ReadOnlyAclGuard {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("icacls")
+                    .arg(&self.0)
+                    .args(["/remove:d", "*S-1-1-0"])
+                    .output();
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let save_dir = temp.path().join("readonly-downloads");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let output = std::process::Command::new("icacls")
+            .arg(&save_dir)
+            .args(["/deny", "*S-1-1-0:(OI)(CI)(WD,AD)"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "failed to apply test ACL: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _guard = ReadOnlyAclGuard(save_dir.clone());
+        let server = MockServer::start(1, |_, _| Reply::ok(b"blocked".to_vec())).await;
+        let (manager, id) = crate::manager::fixture(temp.path());
+        prepare_task(&manager, &id, &save_dir, "readonly.bin", json!({}));
+        let error = download(&manager, &id, CancellationToken::new(), server.url.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "LOCAL_IO");
+        server.finish().await;
     }
 
     #[tokio::test]
@@ -2184,6 +3159,232 @@ mod tests {
         server.finish().await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn segmented_download_uses_ranges_and_verifies_the_assembled_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let save_dir = temp.path().join("downloads");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let body = Arc::new(
+            (0..16 * 1024 * 1024)
+                .map(|index| (index % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let content = body.clone();
+        let server = MockServer::start(5, move |_, request| ranged_reply(&content, request)).await;
+        let (manager, id) = crate::manager::fixture(temp.path());
+        manager
+            .inner
+            .core
+            .call("settings.set", json!({"downloadSegments": 4}))
+            .await
+            .unwrap();
+        prepare_task(&manager, &id, &save_dir, "segmented.bin", json!({}));
+        let url = server.url.clone();
+        let size = body.len() as u64;
+        let md5 = md5_hex(body.as_slice());
+        let tel = RunTelemetry::new(1, 4, false);
+        run_download_with_handoff(&manager, &id, &CancellationToken::new(), &tel, move || {
+            let url = url.clone();
+            let md5 = md5.clone();
+            async move {
+                Ok(DownloadHandoff {
+                    url,
+                    headers: Vec::new(),
+                    size: Some(size),
+                    md5: Some(md5),
+                })
+            }
+        })
+        .await
+        .unwrap();
+
+        let task = manager.task(&id).unwrap();
+        assert_eq!(std::fs::read(task.local_path.unwrap()).unwrap(), *body);
+        {
+            let requests = server.requests.lock().unwrap();
+            assert_eq!(requests.len(), 5, "one probe and four segment requests");
+            assert!(requests
+                .iter()
+                .skip(1)
+                .all(|request| request_range(request).is_some()));
+        }
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn segmented_download_falls_back_when_range_is_not_supported() {
+        let temp = tempfile::tempdir().unwrap();
+        let save_dir = temp.path().join("downloads");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let body = vec![b'f'; 16 * 1024 * 1024];
+        let content = body.clone();
+        let server = MockServer::start(2, move |_, _| Reply::ok(content.clone())).await;
+        let (manager, id) = crate::manager::fixture(temp.path());
+        manager
+            .inner
+            .core
+            .call("settings.set", json!({"downloadSegments": 4}))
+            .await
+            .unwrap();
+        prepare_task(&manager, &id, &save_dir, "fallback.bin", json!({}));
+        let url = server.url.clone();
+        let size = body.len() as u64;
+        let tel = RunTelemetry::new(1, 4, false);
+        run_download_with_handoff(&manager, &id, &CancellationToken::new(), &tel, move || {
+            let url = url.clone();
+            async move {
+                Ok(DownloadHandoff {
+                    url,
+                    headers: Vec::new(),
+                    size: Some(size),
+                    md5: None,
+                })
+            }
+        })
+        .await
+        .unwrap();
+
+        let task = manager.task(&id).unwrap();
+        let bytes = std::fs::read(task.local_path.unwrap()).unwrap();
+        assert_eq!(bytes.len(), body.len());
+        assert!(bytes.iter().all(|byte| *byte == b'f'));
+        server.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn segmented_download_resumes_from_persisted_segment_lengths() {
+        let temp = tempfile::tempdir().unwrap();
+        let save_dir = temp.path().join("downloads");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let body = Arc::new(
+            (0..16 * 1024 * 1024)
+                .map(|index| ((index * 7) % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let content = body.clone();
+        let server = MockServer::start(5, move |_, request| ranged_reply(&content, request)).await;
+        let (manager, id) = crate::manager::fixture(temp.path());
+        manager
+            .inner
+            .core
+            .call("settings.set", json!({"downloadSegments": 4}))
+            .await
+            .unwrap();
+        let mut segments = make_segments(body.len() as u64, 4);
+        let resumed_bytes = 1024 * 1024u64;
+        segments[0].written = resumed_bytes;
+        let encoded_segments = Value::Array(
+            segments
+                .iter()
+                .map(|segment| {
+                    json!({
+                        "start": segment.start,
+                        "end": segment.end,
+                        "written": segment.written,
+                        "done": segment.done
+                    })
+                })
+                .collect(),
+        );
+        let mut checkpoint = resume_checkpoint(&id, "resume-segments.bin", Some(body.len() as u64));
+        checkpoint[CHECKPOINT_KEY]["segments"] = encoded_segments;
+        prepare_task(&manager, &id, &save_dir, "resume-segments.bin", checkpoint);
+        let part = save_dir.join(part_file_for(&id));
+        let mut existing = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&part)
+            .unwrap();
+        existing.set_len(body.len() as u64).unwrap();
+        use std::io::{Seek, SeekFrom, Write};
+        existing.seek(SeekFrom::Start(0)).unwrap();
+        existing.write_all(&body[..resumed_bytes as usize]).unwrap();
+        existing.flush().unwrap();
+        drop(existing);
+        let url = server.url.clone();
+        let size = body.len() as u64;
+        let tel = RunTelemetry::new(1, 4, false);
+        run_download_with_handoff(&manager, &id, &CancellationToken::new(), &tel, move || {
+            let url = url.clone();
+            async move {
+                Ok(DownloadHandoff {
+                    url,
+                    headers: Vec::new(),
+                    size: Some(size),
+                    md5: None,
+                })
+            }
+        })
+        .await
+        .unwrap();
+
+        let task = manager.task(&id).unwrap();
+        assert_eq!(std::fs::read(task.local_path.unwrap()).unwrap(), *body);
+        {
+            let requests = server.requests.lock().unwrap();
+            assert!(requests
+                .iter()
+                .skip(1)
+                .filter_map(|request| request_range(request))
+                .any(|(start, _)| start == resumed_bytes));
+        }
+        server.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn segmented_checksum_failure_reassembles_from_a_clean_slate() {
+        let temp = tempfile::tempdir().unwrap();
+        let save_dir = temp.path().join("downloads");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let body = Arc::new(
+            (0..16 * 1024 * 1024)
+                .map(|index| ((index * 13) % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let content = body.clone();
+        let server = MockServer::start(9, move |index, request| {
+            let mut reply = ranged_reply(&content, request);
+            if (1..=4).contains(&index) {
+                reply.body[0] ^= 0xff;
+            }
+            reply
+        })
+        .await;
+        let (manager, id) = crate::manager::fixture(temp.path());
+        manager
+            .inner
+            .core
+            .call("settings.set", json!({"downloadSegments": 4}))
+            .await
+            .unwrap();
+        prepare_task(&manager, &id, &save_dir, "checksum-segments.bin", json!({}));
+        let url = server.url.clone();
+        let size = body.len() as u64;
+        let md5 = md5_hex(body.as_slice());
+        let tel = RunTelemetry::new(1, 4, false);
+        run_download_with_handoff(&manager, &id, &CancellationToken::new(), &tel, move || {
+            let url = url.clone();
+            let md5 = md5.clone();
+            async move {
+                Ok(DownloadHandoff {
+                    url,
+                    headers: Vec::new(),
+                    size: Some(size),
+                    md5: Some(md5),
+                })
+            }
+        })
+        .await
+        .unwrap();
+
+        let task = manager.task(&id).unwrap();
+        assert_eq!(std::fs::read(task.local_path.unwrap()).unwrap(), *body);
+        assert_eq!(server.requests.lock().unwrap().len(), 9);
+        server.finish().await;
+    }
+
     #[tokio::test]
     async fn cross_origin_redirect_does_not_forward_the_cookie_snapshot() {
         let target = MockServer::start(1, |_, request| {
@@ -2304,11 +3505,11 @@ mod tests {
         file.finish().await;
     }
 
-    async fn benchmark_concurrency(concurrency: usize) -> (Duration, u64) {
+    async fn benchmark_concurrency(concurrency: usize, body_mib: usize) -> (Duration, u64) {
         let temp = tempfile::tempdir().unwrap();
         let save_dir = temp.path().join("downloads");
         std::fs::create_dir_all(&save_dir).unwrap();
-        let body = vec![b'x'; 16 * 1024 * 1024];
+        let body = vec![b'x'; body_mib * 1024 * 1024];
         let body_size = body.len() as u64;
         let md5 = md5_hex(&body);
         let mut files = Vec::new();
@@ -2400,13 +3601,31 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "local performance baseline; run explicitly with --ignored"]
     async fn benchmark_local_download_concurrency() {
-        for concurrency in [1usize, 2, 4] {
-            let (elapsed, bytes) = benchmark_concurrency(concurrency).await;
-            let mib_s = bytes as f64 / 1024.0 / 1024.0 / elapsed.as_secs_f64();
-            eprintln!(
-                "download-bench concurrency={concurrency} bytes={bytes} elapsedMs={} throughputMiB/s={mib_s:.1}",
-                elapsed.as_millis()
-            );
+        let body_mib = std::env::var("QDL_BENCH_MIB")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(16)
+            .clamp(1, 1024);
+        let repeat = std::env::var("QDL_BENCH_REPEAT")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 20);
+        let selected = std::env::var("QDL_BENCH_CONCURRENCY")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok());
+        let levels: Vec<usize> = selected
+            .map(|value| vec![value.clamp(1, 8)])
+            .unwrap_or_else(|| vec![1, 2, 4]);
+        for concurrency in levels {
+            for run in 0..repeat {
+                let (elapsed, bytes) = benchmark_concurrency(concurrency, body_mib).await;
+                let mib_s = bytes as f64 / 1024.0 / 1024.0 / elapsed.as_secs_f64();
+                eprintln!(
+                    "download-bench run={run} concurrency={concurrency} bytes={bytes} elapsedMs={} throughputMiB/s={mib_s:.1}",
+                    elapsed.as_millis()
+                );
+            }
         }
     }
 
