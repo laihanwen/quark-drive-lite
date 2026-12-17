@@ -41,8 +41,8 @@ local upload buffer are not counted as uploaded.
 
 ## Current limitations
 
-- `libquarkpan 0.4.0` uploads parts sequentially; `downloadParallel` and upload
-  concurrency tuning do not parallelize one file's parts.
+- `libquarkpan 0.4.0` uploads parts sequentially; upload concurrency tuning does
+  not parallelize one file's parts.
 - The library constructs its own HTTP client. It does not directly inherit the
   Core client's proxy configuration or session-cookie rotation. The adapter
   passes the current Cookie snapshot when a task starts and rechecks the account

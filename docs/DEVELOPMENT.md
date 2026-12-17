@@ -25,8 +25,8 @@ macOS 默认构建 `.app`，Linux 默认构建 `.deb` 与 `.AppImage`，Windows 
 
 - `crates/quark-core`（AGPL-3.0-only）：独立账号会话、API、文件操作、云工具、设置、加密存储与离线 `hub.rs` 诊断空桩。
 - `crates/quark-transfer`（AGPL-3.0-only）：
-  - 包含持久化任务队列与状态管理（`manager.rs`）、跨平台路径处理（`protocol.rs`）、Motrix 下载后端（`motrix.rs`）和基于 `libquarkpan` 的原生上传后端（`upload.rs`）；
-  - 不再包含原专有下载引擎、`engine_private/` 注入路径或 `proprietary-engine` 构建特性。
+  - 包含持久化任务队列与状态管理（`manager.rs`）、跨平台路径处理（`protocol.rs`）、内置 Rust 下载后端（`download.rs`）和基于 `libquarkpan` 的原生上传后端（`upload.rs`）；
+  - 不再包含外部下载器桥接、原专有下载引擎、`engine_private/` 注入路径或 `proprietary-engine` 构建特性。
 - `crates/quark-agent`（AGPL-3.0-only）：Agent 工具层（20 个工具，含 `delete_entries`）、本机 MCP 网关、内置对话与脱敏审计日志。
 - `src-tauri`（AGPL-3.0-only）：原生窗口、登录、系统对话框、受限 IPC 命令与生命周期。
 - `src/renderer`（AGPL-3.0-only）：桌面前端界面、Tauri bridge、虚拟列表与悬浮窗。

@@ -64,8 +64,6 @@
       askDownloadDir: false,
       uploadConcurrency: 3,
       downloadConcurrency: 2,
-      downloadParallel: 16,
-      downloadStrategy: 'auto',
       backgroundMetadataTimeoutSeconds: 6,
       uploadPartConcurrency: 4,
       theme: 'system',
@@ -115,8 +113,6 @@
     transferQuery: '',
     transfersDirty: false,
     transferSummary: null,
-    motrixStatus: null,
-    motrixChecking: false,
     shareMetrics: {
       shareParseOk: 0,
       shareParseErr: 0,
@@ -677,7 +673,7 @@
       return '该分享限制免转存直接下载，请点击「保存到网盘…」后再下载';
     }
     if (code === 'SHARE_DIRECT_UNSUPPORTED') {
-      return '分享直下已移除，请先保存到网盘后再通过 Motrix 下载';
+      return '分享直下已移除，请先保存到网盘后再下载';
     }
     if (code === 'COMMIT_UNCERTAIN') {
       return '上次上传结果未确认，请先检查云盘目录是否已有该文件，再决定是否重新上传';
@@ -5813,82 +5809,6 @@
     }, delay);
   }
 
-  function renderMotrixStatus() {
-    var status = state.motrixStatus;
-    var checking = !!state.motrixChecking;
-    var available = !!(status && status.available === true);
-    var label = checking ? '检测中' : (available ? '已连接' : '未连接');
-    var pillClass = checking ? 'checking' : (available ? 'ready' : 'unavailable');
-    if (el.motrixStatusPill) {
-      el.motrixStatusPill.className = 'motrix-status-pill ' + pillClass;
-      if (el.motrixStatusLabel) el.motrixStatusLabel.textContent = label;
-    }
-    if (el.motrixStatusHint) {
-      el.motrixStatusHint.textContent = checking
-        ? '正在检测本机 Motrix 桥接状态…'
-        : (status && status.message
-          ? status.message
-          : (available ? 'Motrix 2 已连接，可以接收下载任务。' : '无法读取 Motrix 连接状态。'));
-    }
-    if (el.motrixStatusMeta) {
-      var metaParts = [];
-      if (status && status.version) metaParts.push('Motrix ' + status.version);
-      if (status && status.endpoint) metaParts.push(String(status.endpoint).replace(/^https?:\/\//, ''));
-      if (!checking && status && status.checkedAt) {
-        try { metaParts.push('检测于 ' + new Date(Number(status.checkedAt)).toLocaleTimeString('zh-CN', { hour12: false })); } catch (_) {}
-      }
-      el.motrixStatusMeta.hidden = metaParts.length === 0;
-      el.motrixStatusMeta.textContent = metaParts.join(' · ');
-    }
-    if (el.btnMotrixCheck) el.btnMotrixCheck.disabled = checking;
-    if (el.btnTransferMotrixCheck) el.btnTransferMotrixCheck.disabled = checking;
-    if (el.transferMotrixAlert) {
-      var showAlert = !checking && status && !available;
-      el.transferMotrixAlert.hidden = !showAlert;
-      if (showAlert && el.transferMotrixAlertText) {
-        var reason = String(status.message || '无法连接本机 Motrix 2。').replace(/[。.!！]+$/, '');
-        el.transferMotrixAlertText.textContent = reason + '。启动 Motrix 后点击“重新检测”。';
-      }
-    }
-  }
-
-  async function refreshMotrixStatus(options) {
-    options = options || {};
-    if (state.motrixChecking) return state.motrixStatus;
-    var checked = state.motrixStatus && Number(state.motrixStatus.checkedAt);
-    if (options.staleMs && checked && Date.now() - checked < options.staleMs) return state.motrixStatus;
-    if (!API.has('transfer', 'motrixStatus')) {
-      state.motrixStatus = {
-        available: false,
-        code: 'NOT_SUPPORTED',
-        message: '当前后端不支持 Motrix 状态检测，请确认已启动 Motrix 2。',
-        checkedAt: Date.now()
-      };
-      renderMotrixStatus();
-      return state.motrixStatus;
-    }
-    state.motrixChecking = true;
-    renderMotrixStatus();
-    try {
-      var status = await API.transfer.motrixStatus();
-      state.motrixStatus = status && typeof status === 'object'
-        ? status
-        : { available: false, code: 'NO_STATUS', message: '未读取到 Motrix 连接状态。', checkedAt: Date.now() };
-    } catch (error) {
-      var normalized = API.normalizeError(error, '无法检测本机 Motrix');
-      state.motrixStatus = {
-        available: false,
-        code: normalized.code,
-        message: normalized.message,
-        checkedAt: Date.now()
-      };
-    } finally {
-      state.motrixChecking = false;
-      renderMotrixStatus();
-    }
-    return state.motrixStatus;
-  }
-
   function renderTransfers(forceDom) {
     if (transferRenderTimer) {
       clearTimeout(transferRenderTimer);
@@ -6944,15 +6864,13 @@
     var upC = parseInt(el.upConc ? el.upConc.value : state.settings.uploadConcurrency, 10) || state.settings.uploadConcurrency;
     var upP = parseInt(el.upPart ? el.upPart.value : state.settings.uploadPartConcurrency, 10) || state.settings.uploadPartConcurrency;
     var dnC = parseInt(el.downConc ? el.downConc.value : state.settings.downloadConcurrency, 10) || state.settings.downloadConcurrency;
-    var dnP = parseInt(el.downParallel ? el.downParallel.value : state.settings.downloadParallel, 10) || state.settings.downloadParallel;
     var highs = [];
     if (upC > 6) highs.push('同时上传数 ' + upC + '（建议 ≤ 6）');
     if (upP > 12) highs.push('上传分片并发 ' + upP + '（建议 ≤ 12）');
     if (dnC > 6) highs.push('同时下载数 ' + dnC + '（建议 ≤ 6）');
-    if (state.settings.downloadStrategy === 'parallel' && dnP > 32) highs.push('单文件下载连接 ' + dnP + '（建议 ≤ 32）');
     el.setPerfWarn.hidden = highs.length === 0;
     if (highs.length && el.setPerfWarnText) {
-      el.setPerfWarnText.textContent = '已超过建议阈值：' + highs.join('、') + '。遇到网盘限速时，建议先用「自动」策略或从 4–8 路试起。高并发可能增加内存和磁盘开销。';
+      el.setPerfWarnText.textContent = '已超过建议阈值：' + highs.join('、') + '。遇到网盘限速时，建议降低同时传输数。高并发可能增加内存和磁盘开销。';
     }
   }
 
@@ -6978,9 +6896,7 @@
           askDownloadDir: s.askDownloadDir === true,
           uploadConcurrency: Math.max(1, Number(s.uploadConcurrency) || 3),
           downloadConcurrency: Math.max(1, Number(s.downloadConcurrency) || 2),
-          downloadParallel: Math.max(1, Number(s.downloadParallel) || 16),
           backgroundMetadataTimeoutSeconds: s.backgroundMetadataTimeoutSeconds == null ? 6 : minInt(s.backgroundMetadataTimeoutSeconds, 0, 6),
-          downloadStrategy: ['auto', 'sequential', 'parallel'].indexOf(s.downloadStrategy) >= 0 ? s.downloadStrategy : 'auto',
           uploadPartConcurrency: Math.max(1, Number(s.uploadPartConcurrency) || 4),
           theme: normalizeThemePreference(s.theme),
           aiBetaEnabled: s.aiBetaEnabled === true,
@@ -7188,10 +7104,6 @@
     el.upConc.value = state.settings.uploadConcurrency;
     el.downConc.value = state.settings.downloadConcurrency;
     if (el.upPart) el.upPart.value = state.settings.uploadPartConcurrency;
-    if (el.downParallel) el.downParallel.value = state.settings.downloadParallel;
-    if (el.downStrategy) el.downStrategy.value = state.settings.downloadStrategy;
-    var manualParallel = $('manual-download-parallel');
-    if (manualParallel) manualParallel.hidden = state.settings.downloadStrategy !== 'parallel';
     if (el.metadataTimeout) el.metadataTimeout.value = state.settings.backgroundMetadataTimeoutSeconds;
     updatePerfWarning();
     applyTheme(state.settings.theme);
@@ -7988,9 +7900,6 @@
     if (el.viewFeedback) el.viewFeedback.hidden = view !== 'feedback';
     closeCrumbMenu();
     setTopbarForView();
-    if ((view === 'transfers' || view === 'settings') && API.injected) {
-      refreshMotrixStatus({ staleMs: 30000 });
-    }
     if (view === 'files') {
       lastRenderKey = '';
       refreshCachedRowHeight();
@@ -8665,14 +8574,6 @@
         changeTransferFilter(b.dataset.tfilter);
       });
     }
-    if (el.btnMotrixCheck) el.btnMotrixCheck.addEventListener('click', function () { refreshMotrixStatus(); });
-    if (el.btnTransferMotrixCheck) el.btnTransferMotrixCheck.addEventListener('click', function () { refreshMotrixStatus(); });
-    if (el.btnTransferMotrixSettings) {
-      el.btnTransferMotrixSettings.addEventListener('click', function () {
-        setView('settings');
-        openSettingsSection('transfer');
-      });
-    }
     if (el.btnPauseAll) el.btnPauseAll.addEventListener('click', function () { onTransferBatch('pauseAll'); });
     if (el.btnResumeAll) el.btnResumeAll.addEventListener('click', function () { onTransferBatch('resumeAll'); });
     if (el.btnRetryFailed) el.btnRetryFailed.addEventListener('click', function () { onTransferBatch('retryFailed'); });
@@ -8745,20 +8646,8 @@
       updatePerfWarning();
       saveSettings({ downloadConcurrency: v });
     });
-    if (el.downParallel) {
-      el.downParallel.addEventListener('input', updatePerfWarning);
-      el.downParallel.addEventListener('change', function () {
-        var v = minInt(el.downParallel.value, 1, 16);
-        el.downParallel.value = v;
-        updatePerfWarning();
-        saveSettings({ downloadParallel: v });
-      });
-    }
     if (el.metadataTimeout) el.metadataTimeout.addEventListener('change', function () {
       saveSettings({ backgroundMetadataTimeoutSeconds: minInt(el.metadataTimeout.value, 0, 6) });
-    });
-    if (el.downStrategy) el.downStrategy.addEventListener('change', function () {
-      saveSettings({ downloadStrategy: el.downStrategy.value });
     });
     if (el.btnQrLogin2) el.btnQrLogin2.addEventListener('click', doQrLogin);
     if (el.setHubOptIn) {
@@ -9283,15 +9172,6 @@
     el.transferFilters = $('transfer-filters');
     el.transferSpeedStrip = $('transfer-speed-strip');
     el.transferSpeedText = $('transfer-speed-text');
-    el.motrixStatusPill = $('motrix-status-pill');
-    el.motrixStatusLabel = $('motrix-status-label');
-    el.motrixStatusHint = $('motrix-status-hint');
-    el.motrixStatusMeta = $('motrix-status-meta');
-    el.btnMotrixCheck = $('btn-motrix-check');
-    el.transferMotrixAlert = $('transfer-motrix-alert');
-    el.transferMotrixAlertText = $('transfer-motrix-alert-text');
-    el.btnTransferMotrixCheck = $('btn-transfer-motrix-check');
-    el.btnTransferMotrixSettings = $('btn-transfer-motrix-settings');
     el.btnPauseAll = $('btn-pause-all');
     el.btnResumeAll = $('btn-resume-all');
     el.btnRetryFailed = $('btn-retry-failed');
@@ -9313,9 +9193,7 @@
     el.upConc = $('set-up-conc');
     el.downConc = $('set-down-conc');
     el.upPart = $('set-up-part');
-    el.downParallel = $('set-down-parallel');
     el.metadataTimeout = $('set-metadata-timeout');
-    el.downStrategy = $('set-down-strategy');
     el.btnQrLogin2 = $('btn-qr-login-2');
     el.setPerfWarn = $('set-perf-warn');
     el.setPerfWarnText = $('set-perf-warn-text');
@@ -9493,7 +9371,6 @@
       renderAccount();
       renderTransfers(true);
       renderSettings();
-      refreshMotrixStatus();
       renderStatusBar();
       return;
     }
@@ -9507,7 +9384,6 @@
     subscribeChannels();
     applyTheme(state.settings.theme);
     applyAiBeta(state.settings.aiBetaEnabled);
-    refreshMotrixStatus();
     updateSortIndicators();
     updateFilterPills();
     pushHistoryEntry({ mode: 'browse', fid: ROOT_FID, name: '全部文件', crumbs: cloneCrumbs(state.crumbs) });

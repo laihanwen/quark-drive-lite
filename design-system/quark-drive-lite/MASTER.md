@@ -111,7 +111,7 @@
 ### Transfer Center
 
 - Header includes compact status metrics: active, paused, completed and failed.
-- Show Motrix availability, endpoint/version metadata and a direct recovery action; unavailable status is repeated in the transfer view before users attempt a download.
+- Present transfer concurrency, resumability and the native Rust engine as built-in settings; do not surface an external downloader dependency.
 - Queue is a single bordered list with rows separated by 1px borders.
 - Status uses icon + text + semantic color, never color alone.
 - Progress changes width only; hover and buttons never shift layout.

@@ -1,0 +1,85 @@
+# Native Rust download backend
+
+Personal-drive downloads run inside the Rust process. No external downloader,
+loopback control port or sidecar process is required.
+
+## Scheduling model
+
+`TransferManager` owns the durable task queue and chooses how many files run at
+once from `downloadConcurrency`. Each active file uses one HTTP connection.
+The backend does not split one file into parallel Range requests yet.
+
+The old `downloadParallel` and `downloadStrategy` profile fields remain accepted
+for backward-compatible settings files, but the native backend ignores them.
+
+## Transfer flow
+
+`crates/quark-transfer/src/download.rs` implements one task as follows:
+
+1. Ask `quark-core` for a fresh signed URL and its matching request-header
+   snapshot.
+2. Keep the partial data in a task-owned file beside the destination, named
+   `.qdl-<stable-task-hash>.qdlpart`.
+3. Persist the selected final name and response validators in the
+   `nativeDownload` checkpoint sidecar.
+4. Resume with `Range` and, when available, `If-Range`.
+5. Validate `Content-Range`, `Content-Length`, file size and ETag consistency.
+6. Publish with a no-overwrite operation and record the final path.
+
+HTTP `206 Partial Content` resumes the saved offset. If a server answers a
+resume request with `200 OK`, the backend truncates the partial and writes the
+complete response from byte zero. A `416` response discards the unusable
+partial and starts a clean request. Expired URLs (`401`, `403`, `404`, `410`)
+and transient network/server failures request a new signed URL with bounded
+retries.
+
+The final name is sanitized with the shared Windows-safe filename rules.
+Collisions use `name (1).ext`, `name (2).ext` and so on. Publication never
+overwrites an existing file: Windows uses a same-directory rename, while
+Unix-like systems create the destination with a hard link before removing the
+partial.
+
+## Pause, cancel, retry and restart
+
+- Pause cancels the in-flight read immediately, flushes the partial and keeps
+  the checkpoint. Resume continues from the partial length.
+- A user cancellation removes only the `.qdlpart` owned by that task and clears
+  its checkpoint. The final file is never deleted.
+- A transient error or interrupted connection keeps the partial and resumes
+  after the bounded retry delay.
+- On application restart, interrupted tasks return to paused state. The
+  manager restores the sidecar checkpoint and the next resume continues the
+  native transfer.
+- A completed transfer is detached from its account/share context by the
+  existing manager workflow. A changed login session cannot continue another
+  account's checkpoint.
+
+## Security boundaries
+
+Signed URLs and Cookie headers are held only in memory. They are not written to
+the task queue, checkpoint, telemetry or logs. Redirect handling is manual and
+bounded to five hops; Cookie headers are removed when a redirect crosses an
+origin. Handoff headers are allow-listed to Cookie, Referer and User-Agent, and
+responses are requested with `Accept-Encoding: identity` so byte counts match
+the wire body.
+
+The backend never uses a checkpoint path as an arbitrary delete target. Cleanup
+reconstructs the deterministic part filename for the task id and requires a
+plain path component inside the task's download directory.
+
+## Current limitations and verification
+
+- One file uses one connection; multi-file concurrency is the supported speed
+  control.
+- The server-provided size, range and validator are checked, but a separate
+  full-file checksum is not yet available from the download handshake.
+- Rate limits apply to bytes received by the Rust process and are averaged per
+  task.
+
+Protocol tests use a loopback HTTP server and synthetic tasks. They cover
+fresh downloads, collision numbering, Range resume, full-response fallback,
+expired-link refresh, `416` recovery, mid-stream cancellation and cleanup
+ownership. They never contact the real service.
+
+Legacy Motrix checkpoint fields are ignored and never trigger an external
+process call. Existing files created by Motrix are not deleted or modified.

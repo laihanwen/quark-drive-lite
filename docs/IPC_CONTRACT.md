@@ -128,22 +128,21 @@ interface Settings { downloadDir: string; uploadConcurrency: number; downloadCon
 |---|---|---|
 | `list()` | `() => Promise<TransferTask[]>` | 当前全部传输任务快照 |
 | `upload(p)` | `({ localPaths: string[], pdirFid: string, _expectedSessionGeneration?: number }) => Promise<string[]>` | 入队上传，返回任务 id 数组 |
-| `download(p)` | `({ fids: string[], localDir: string, _expectedSessionGeneration?: number, names?: string[], sizes?: number[], relDirs?: (string \| string[])[], share?: {...} }) => Promise<string[]>` | 入队个人网盘下载并交给本机 Motrix；`share` 参数会以 `SHARE_DIRECT_UNSUPPORTED` 拒绝，返回任务 id 数组 |
+| `download(p)` | `({ fids: string[], localDir: string, _expectedSessionGeneration?: number, names?: string[], sizes?: number[], relDirs?: (string \| string[])[], share?: {...} }) => Promise<string[]>` | 入队个人网盘下载并交给内置 Rust 引擎；`share` 参数会以 `SHARE_DIRECT_UNSUPPORTED` 拒绝，返回任务 id 数组 |
 | `pause(id)` | `(id: string) => Promise<void>` | 暂停并等待旧执行器退出 |
 | `resume(id)` | `(id: string) => Promise<void>` | 当前进程内继续，下载续用临时文件、上传续用已完成分片 |
 | `retry(id)` | `(id: string) => Promise<void>` | 失败重试 |
 | `cancel(id)` | `(id: string) => Promise<void>` | 取消并清理临时文件 |
 | `clear(ids)` | `(ids: string[]) => Promise<void>` | 从列表移除已结束任务 |
-| `motrixStatus()` | `() => Promise<{ available, state, code, message, endpoint, version, checkedAt }>` | 检测本机 Motrix 2 桥接；只返回本地状态，不返回访问令牌 |
 | `onUpdate(cb)` | `(cb: (tasks: TransferTask[]) => void) => () => void` | 全量推送（节流 ≤ 4 次/秒） |
 | `on('qk:chat-event')` | 对话进度事件（round/assistant_note/tool_start/tool_end/done/error） | Agent 内置对话（0.3.0-alpha，见下方新章节） |
 
 **行为要求**
 - 上传和下载通过 `_expectedSessionGeneration` 传入发起操作时的会话代数。会话过期的请求以 `ABORTED` 结束。兼容旧调用时，后端会在入口固定当前代数。
-- 个人网盘下载固定交给本机 Motrix 2，并会把临时直链和必要请求头交给 Motrix。上传由基于 `libquarkpan` 的原生 Rust 后端执行。详见 `docs/MOTRIX_BACKEND.md` 和 `docs/UPLOAD_BACKEND.md`。
+- 个人网盘下载由内置 Rust 引擎执行，签名地址和请求头只保存在内存中；上传由基于 `libquarkpan` 的原生 Rust 后端执行。详见 `docs/DOWNLOAD_BACKEND.md` 和 `docs/UPLOAD_BACKEND.md`。
 - 上传/下载均在主进程异步执行，`upload()`/`download()` 立即返回，**不得阻塞 UI**。
-- 下载断点、Range 续传和部分文件由 Motrix/Aria2 管理；上传断点由 `libquarkpan` 会话与项目 checkpoint 管理。
-- 下载瞬时错误最多重试 3 次，链接失效重取；上传在分片级重试，整次预登记不自动重放。未登录、容量不足和无效参数不自动重试。
+- 下载断点、Range 续传和任务自有临时文件由内置引擎管理；上传断点由 `libquarkpan` 会话与项目 checkpoint 管理。
+- 下载瞬时错误和链接失效使用有界重试并重新取链；上传在分片级重试，整次预登记不自动重放。未登录、容量不足和无效参数不自动重试。
 - 上传支持绑定前缀哈希的受控并行 PUT，并在协议不支持时按顺序回退。任务队列持久保存，重启后暂停；须显式恢复。
 - 并发数由设置控制，默认下载 2、上传 2。
 

@@ -89,16 +89,15 @@ test('settings center uses one-panel navigation and omits the QQ group row', () 
   assert.match(css, /\.topbar-tools \.search-kbd\s*\{\s*display:\s*none/);
 });
 
-test('Motrix health, notifications, account popover and docked bulk actions are wired', () => {
-  assert.match(html, /id="motrix-status-pill"/);
-  assert.match(html, /id="transfer-motrix-alert"/);
+test('native transfers, notifications, account popover and docked bulk actions are wired', () => {
+  assert.doesNotMatch(html, /motrix|MDXP/i);
   assert.match(html, /id="btn-notifications"/);
   assert.match(html, /id="notif-popover"/);
   assert.match(html, /id="account-popover"/);
   assert.doesNotMatch(html, /普通通道\/回退下载/);
-  assert.match(app, /API\.has\('transfer', 'motrixStatus'\)/);
+  assert.match(html, /Rust 原生/);
   assert.match(app, /settings-row-filtered/);
-  assert.match(css, /\.motrix-alert\s*\{/);
+  assert.doesNotMatch(css, /motrix/i);
   assert.match(css, /\.bulkbar\s*\{[^}]*position:\s*static/);
   assert.match(css, /\.settings-row-filtered,\s*\.settings-card-filtered/);
 });

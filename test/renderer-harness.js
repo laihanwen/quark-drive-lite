@@ -524,7 +524,7 @@ async function bootApp(opts = {}) {
     qk.auth.quota = () => Promise.resolve({ total: 1024, used: 10 });
     const settingsState = Object.assign({
     downloadDir: '/tmp/dl', askDownloadDir: false, uploadConcurrency: 2, downloadConcurrency: 2,
-    downloadParallel: 16, downloadStrategy: 'auto', uploadPartConcurrency: 3,
+    uploadPartConcurrency: 3,
       theme: 'light', aiBetaEnabled: !!opts.aiBetaEnabled,
       serverOptIn: !!opts.serverOptIn, serverPrompted: opts.serverPrompted !== false,
       tutorialSeen: opts.tutorialSeen !== false,

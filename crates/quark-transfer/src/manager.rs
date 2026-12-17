@@ -744,7 +744,6 @@ pub(crate) struct Inner {
     persist_seq: AtomicU64,
     persisted_seq: AtomicU64,
     pending_sidecar_cleanups: Mutex<Vec<(u64, String)>>,
-    download_cleanups: Mutex<HashMap<String, usize>>,
     fresh_upload_dirs: Mutex<HashMap<(u64, String), HashSet<String>>>,
     next_prep_id: AtomicU64,
     upload_prep: Mutex<UploadPrepState>,
@@ -762,24 +761,6 @@ pub(crate) struct Inner {
 pub struct TransferManager {
     pub(crate) inner: Arc<Inner>,
     expected_generation: Option<u64>,
-}
-struct DownloadCleanupRegistration {
-    manager: TransferManager,
-    id: String,
-}
-impl Drop for DownloadCleanupRegistration {
-    fn drop(&mut self) {
-        {
-            let mut cleanups = self.manager.inner.download_cleanups.lock().unwrap();
-            if let Some(count) = cleanups.get_mut(&self.id) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    cleanups.remove(&self.id);
-                }
-            }
-        }
-        self.manager.notify_scheduler();
-    }
 }
 
 pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -1424,45 +1405,16 @@ fn compute_transfer_summary(tasks: &[Task]) -> Value {
 }
 
 async fn cleanup_download_backend(task: &Task) -> Result<()> {
-    crate::motrix::cleanup_download(task).await
+    crate::download::cleanup_download(task).await
 }
 
-/// Clear transient download state while retaining the backend selected when the
-/// task entered the queue. A canceled task can be retried later, and its retry
-/// must not silently switch backends when application settings have changed.
+/// Clear transient download state after the task-owned partial file has been
+/// removed. A canceled task can then start a clean transfer when retried.
 fn reset_download_checkpoint(task: &mut Task) {
     task.checkpoint = json!({});
 }
 
 impl TransferManager {
-    fn queue_download_cleanup(&self, task: Task) {
-        if !crate::motrix::is_motrix_task(&task)
-            || task
-                .checkpoint
-                .get("motrixTaskId")
-                .and_then(Value::as_str)
-                .is_none_or(str::is_empty)
-        {
-            return;
-        }
-        let id = task.id.clone();
-        *self
-            .inner
-            .download_cleanups
-            .lock()
-            .unwrap()
-            .entry(id.clone())
-            .or_default() += 1;
-        let registration = DownloadCleanupRegistration {
-            manager: self.clone(),
-            id: id.clone(),
-        };
-        tokio::spawn(async move {
-            let _registration = registration;
-            let _ = cleanup_download_backend(&task).await;
-        });
-    }
-
     pub fn open(core: Core) -> Result<Self> {
         let path = core.profile_dir().join("transfer-tasks.json");
         let checkpoint_dir = core.profile_dir().join("transfer-checkpoints");
@@ -1543,7 +1495,6 @@ impl TransferManager {
                 persist_seq: AtomicU64::new(initial_seq),
                 persisted_seq: AtomicU64::new(0),
                 pending_sidecar_cleanups: Mutex::new(Vec::new()),
-                download_cleanups: Mutex::new(HashMap::new()),
                 fresh_upload_dirs: Mutex::new(HashMap::new()),
                 next_prep_id: AtomicU64::new(0),
                 upload_prep: Mutex::new(UploadPrepState::default()),
@@ -1663,7 +1614,7 @@ impl TransferManager {
         task_matches_account(task, key.as_deref(), uid.as_deref())
     }
     pub fn engine_kind(&self) -> &'static str {
-        "motrix+libquarkpan"
+        "native+libquarkpan"
     }
     pub fn set_observer(&self, observer: Arc<dyn Fn(Value) + Send + Sync>) {
         if let Ok(mut guard) = self.inner.observer.lock() {
@@ -2212,7 +2163,9 @@ impl TransferManager {
             }
             t.size = total;
             t.transferred = bytes;
-            t.eta = if t.speed > 0 {
+            t.eta = if total == 0 {
+                -1
+            } else if t.speed > 0 {
                 // `checked_div` keeps the guard and the division in one expression, which
                 // is also what makes the intent obvious to a reader.
                 total
@@ -2232,7 +2185,10 @@ impl TransferManager {
         }
         let now_ms = now();
         let prev = self.inner.last_progress_notify.load(Ordering::Relaxed);
-        if bytes == 0 || bytes >= total || now_ms.saturating_sub(prev) >= 80 {
+        if bytes == 0
+            || (total > 0 && bytes >= total)
+            || now_ms.saturating_sub(prev) >= 80
+        {
             self.inner.last_progress_notify.store(now_ms, Ordering::Relaxed);
             self.inner.changed.notify_waiters();
         }
@@ -2304,14 +2260,6 @@ impl TransferManager {
             .values()
             .filter(|worker| worker.kind == "download" && worker.is_large_download)
             .count();
-        let cleanup_ids: HashSet<String> = self
-            .inner
-            .download_cleanups
-            .lock()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
         let queue_depth = tasks.len();
         let upload_base_limit = settings["uploadConcurrency"].as_u64().unwrap_or(2).max(1) as usize;
         let upload_small_limit = small_upload_concurrency_limit(upload_base_limit);
@@ -2335,9 +2283,6 @@ impl TransferManager {
                 account_changes = true;
             }
             if active.contains_key(&task.id) {
-                continue;
-            }
-            if cleanup_ids.contains(&task.id) {
                 continue;
             }
             let (limit, is_large_upload, is_large_download) = if task.kind == "upload" {
@@ -2418,7 +2363,7 @@ impl TransferManager {
                 let result = if kind == "upload" {
                     crate::upload::run_upload(&manager, &id, &token, &tel).await
                 } else {
-                    crate::motrix::run_download(&manager, &id, &token, &tel).await
+                    crate::download::run_download(&manager, &id, &token, &tel).await
                 };
                 let state_for_disk = manager.clone();
                 let task_to_save = id.clone();
@@ -2564,7 +2509,6 @@ impl TransferManager {
             "transfer.list" => Ok(self.snapshot()),
             "transfer.sync" => Ok(self.snapshot_since(params["after"].as_u64())),
             "transfer.activity" => Ok(self.activity()),
-            "transfer.motrixStatus" => Ok(crate::motrix::status().await),
             "transfer.upload" | "transfer.download" => {
                 let expected_gen = match params.get("_expectedSessionGeneration") {
                     Some(value) => value.as_u64().ok_or_else(|| err("INVALID_ARG", "账号会话参数无效"))?,
@@ -2850,7 +2794,7 @@ impl TransferManager {
                     if share_base.is_some() {
                         return Err(err(
                             "SHARE_DIRECT_UNSUPPORTED",
-                            "分享直下已移除，请先转存到网盘后再通过 Motrix 下载",
+                            "分享直下已移除，请先转存到网盘后再下载",
                         ));
                     }
                     for (index, item) in items.iter().enumerate() {
@@ -3211,12 +3155,7 @@ impl TransferManager {
         if task.status != "canceled" {
             return Ok(());
         }
-        let motrix_cleanup = if kind == "download" && crate::motrix::is_motrix_task(&task) {
-            Some(task.clone())
-        } else {
-            None
-        };
-        if kind == "download" && motrix_cleanup.is_none() {
+        if kind == "download" {
             cleanup_download_backend(&task).await?;
         }
         let manager = self.clone();
@@ -3227,12 +3166,6 @@ impl TransferManager {
         .await
         .map_err(|_| err("LOCAL_IO", "保存已取消任务状态失败"))??;
         self.remove_checkpoint_sidecar(id);
-        if let Some(task) = motrix_cleanup {
-            // Motrix task removal can wait on Aria2 and deleting a large partial
-            // file. Run it off the control path; the scheduler will not dispatch
-            // this task again until its old remote task has finished cleaning up.
-            self.queue_download_cleanup(task);
-        }
         drop(control);
         Ok(())
     }
@@ -4970,7 +4903,7 @@ async fn bulk_write_failure_keeps_paused_and_failed_records() {
 }
 
 #[tokio::test]
-async fn downloads_always_use_motrix_and_share_direct_is_rejected() {
+async fn downloads_use_native_backend_and_share_direct_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let core = Core::open_no_proxy(dir.path().join("profile")).unwrap();
     core.replace_cookies(json!([{
@@ -4997,7 +4930,7 @@ async fn downloads_always_use_motrix_and_share_direct_is_rejected() {
     let personal = manager.task(ids[0].as_str().unwrap()).unwrap();
     assert_eq!(personal.checkpoint, json!({}));
     assert!(personal.self_delivery.is_none());
-    assert!(crate::motrix::is_motrix_task(&personal));
+    assert_eq!(manager.engine_kind(), "native+libquarkpan");
 
     let error = manager
         .call(
@@ -5017,7 +4950,7 @@ async fn downloads_always_use_motrix_and_share_direct_is_rejected() {
 }
 
 #[tokio::test]
-async fn canceled_download_retains_motrix_routing_when_retried() {
+async fn canceled_download_starts_clean_when_retried() {
     let dir = tempfile::tempdir().unwrap();
     let core = Core::open_no_proxy(dir.path().join("profile")).unwrap();
     core.replace_cookies(json!([{
@@ -5050,6 +4983,7 @@ async fn canceled_download_retains_motrix_routing_when_retried() {
     let canceled = manager.task(&id).unwrap();
     assert_eq!(canceled.status, "canceled");
     assert_eq!(canceled.checkpoint, json!({}));
+    assert!(canceled.local_path.is_none());
 
     manager
         .call("transfer.retry", json!({"id": id}))
@@ -5058,44 +4992,6 @@ async fn canceled_download_retains_motrix_routing_when_retried() {
     let retried = manager.task(&id).unwrap();
     assert_eq!(retried.status, "pending");
     assert_eq!(retried.checkpoint, json!({}));
-    assert!(crate::motrix::is_motrix_task(&retried));
-}
-
-#[tokio::test]
-async fn pending_motrix_cleanup_keeps_retry_pending_until_cleanup_finishes() {
-    let dir = tempfile::tempdir().unwrap();
-    let core = Core::open_no_proxy(dir.path().join("profile")).unwrap();
-    core.replace_cookies(json!([{
-        "name": "fixture",
-        "value": "synthetic",
-        "domain": "quark.cn"
-    }]))
-    .unwrap();
-    let manager = TransferManager::open(core).unwrap();
-    let ids = manager
-        .call(
-            "transfer.download",
-            json!({
-                "fids": ["personal"],
-                "localDir": dir.path(),
-                "names": ["personal.bin"],
-                "sizes": [12]
-            }),
-        )
-        .await
-        .unwrap();
-    let id = ids[0].as_str().unwrap().to_owned();
-    manager
-        .inner
-        .download_cleanups
-        .lock()
-        .unwrap()
-        .insert(id.clone(), 1);
-
-    manager.pump();
-    assert_eq!(manager.task(&id).unwrap().status, "pending");
-
-    manager.inner.download_cleanups.lock().unwrap().remove(&id);
-    manager.pump();
-    assert_eq!(manager.task(&id).unwrap().status, "running");
+    assert_eq!(retried.transferred, 0);
+    assert!(!retried.size_known);
 }

@@ -20,9 +20,8 @@ test('Tauri bridge preserves the renderer contract and named scalar parameters',
   await qk.fs.info('file-id');
   await qk.fs.crumbs('dir-id');
   await qk.transfer.pause('task-id');
-  await qk.transfer.motrixStatus();
   await qk.transfer.clear(['a', 'b']);
-  await qk.settings.set({ downloadParallel: 6 });
+  await qk.settings.set({ downloadConcurrency: 6 });
   await qk.dialog.openPath('/fixture/file');
   await qk.dialog.saveDir('/fixture');
   await qk.auth.login();
@@ -31,9 +30,8 @@ test('Tauri bridge preserves the renderer contract and named scalar parameters',
     ['qk_call', { method: 'fs.info', params: { fid: 'file-id' } }],
     ['qk_call', { method: 'fs.crumbs', params: { fid: 'dir-id' } }],
     ['qk_call', { method: 'transfer.pause', params: { id: 'task-id' } }],
-    ['qk_call', { method: 'transfer.motrixStatus', params: {} }],
     ['qk_call', { method: 'transfer.clear', params: { ids: ['a', 'b'] } }],
-    ['qk_call', { method: 'settings.set', params: { downloadParallel: 6 } }],
+    ['qk_call', { method: 'settings.set', params: { downloadConcurrency: 6 } }],
     ['qk_call', { method: 'dialog.openPath', params: { path: '/fixture/file' } }],
     ['qk_call', { method: 'dialog.saveDir', params: { defaultPath: '/fixture' } }],
     ['qk_call', { method: 'auth.login', params: {} }],
@@ -267,8 +265,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     window.__fixtureEmit = (name, payload) => (window.__fixtureListeners[name] || []).forEach(cb => cb({payload:structuredClone(payload)}));
     window.__fixture = {
       account:{loggedIn:true,expired:false,nickname:'Fixture',userId:'fixture-user'},
-      settings:{downloadDir:'/fixture',askDownloadDir:false,uploadConcurrency:2,downloadConcurrency:2,downloadParallel:16,downloadStrategy:'auto',uploadPartConcurrency:3,theme:'light',aiBetaEnabled:false,serverOptIn:hubBeforeAuth,serverPrompted:true,tutorialSeen:true},
-      motrixStatus:{available:true,state:'ready',code:'',message:'Motrix 2 已连接，可以接收下载任务',endpoint:'http://127.0.0.1:16802',version:'2.0.0',checkedAt:Date.now()},
+      settings:{downloadDir:'/fixture',askDownloadDir:false,uploadConcurrency:2,downloadConcurrency:2,uploadPartConcurrency:3,theme:'light',aiBetaEnabled:false,serverOptIn:hubBeforeAuth,serverPrompted:true,tutorialSeen:true},
       tasks:[], names:{}, serial:0, customSaveDir:null, deltaTransfers: deltaTransfersOnBoot,
       hubLatest:{
         ok:true,hasUpdate:true,currentVersion:'1.0.0',latestVersion:'1.0.1',
@@ -637,7 +634,6 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
             if (fixture.transferSummary) res.summary = snapshot(fixture.transferSummary);
             return res;
           }
-          case 'transfer.motrixStatus': return snapshot(fixture.motrixStatus);
           case 'transfer.activity': return fixture.activity || { running: 0, pending: 0, done: 0, total: 0, transferred: 0, downloadSpeed: 0, uploadSpeed: 0 };
           case 'transfer.list': {
             if (fixture.holdTransfers) return new Promise(resolve => fixture.releaseTransfers=resolve);
@@ -930,21 +926,20 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(await evaluate('__fixtureCalls.filter(c=>c.method==="fs.search").at(-1).params.sort'), 'file_type:asc,updated_at:desc');
   });
 
-  await t.test('settings persist upload PUT concurrency, download strategy, connection limit and theme', async () => {
+  await t.test('settings persist upload PUT concurrency, transfer concurrency and theme', async () => {
     await click('[data-view="settings"]');
     await click('#settings-tab-transfer');
     assert.equal(await evaluate('document.getElementById("settings-panel-transfer").hidden'), false);
     assert.equal(await evaluate('document.getElementById("set-up-part").value'), '3');
-    assert.equal(await evaluate('document.getElementById("set-down-strategy").value'), 'auto');
-    assert.equal(await evaluate('document.getElementById("manual-download-parallel").hidden'), true);
+    assert.equal(await evaluate('!!document.getElementById("set-down-strategy")'), false);
+    assert.equal(await evaluate('!!document.getElementById("set-down-parallel")'), false);
     assert.equal(await evaluate('document.getElementById("set-metadata-timeout").value'), '6');
-    for (const [id, value] of [['set-up-part', '5'], ['set-down-parallel', '12'], ['set-down-strategy', 'parallel'], ['set-metadata-timeout', '0']]) {
+    for (const [id, value] of [['set-up-part', '5'], ['set-metadata-timeout', '0']]) {
       await evaluate('document.getElementById(' + JSON.stringify(id) + ').value=' + JSON.stringify(value) + ';document.getElementById(' + JSON.stringify(id) + ').dispatchEvent(new Event("change",{bubbles:true}))');
     }
-    await until('!document.getElementById("manual-download-parallel").hidden', 'manual limits only in parallel mode');
     await click('#settings-tab-appearance');
     await click('[data-theme="dark"].seg');
-    await until('__fixture.settings.uploadPartConcurrency===5 && __fixture.settings.downloadParallel===12 && __fixture.settings.downloadStrategy==="parallel" && __fixture.settings.backgroundMetadataTimeoutSeconds===0 && document.documentElement.dataset.theme==="dark"', 'settings saved');
+    await until('__fixture.settings.uploadPartConcurrency===5 && __fixture.settings.backgroundMetadataTimeoutSeconds===0 && document.documentElement.dataset.theme==="dark"', 'settings saved');
     await click('[data-theme="system"].seg');
     await until('__fixture.settings.theme==="system" && document.documentElement.dataset.themePreference==="system"', 'system theme preference saved');
     assert.equal(await evaluate('document.querySelector("#set-theme .seg.active").dataset.theme'), 'system');
@@ -1058,29 +1053,13 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     }
   });
 
-  await t.test('Motrix status reports ready and unavailable states with recovery actions', async () => {
-    await evaluate('__fixture.motrixStatus={available:false,state:"unavailable",code:"MOTRIX_NOT_FOUND",message:"未发现正在运行的 Motrix 2",endpoint:null,version:null,checkedAt:Date.now()};QKUI.setView("settings")');
+  await t.test('transfer center and settings do not depend on an external download engine', async () => {
+    await click('[data-view="settings"]');
     await click('#settings-tab-transfer');
-    await click('#btn-motrix-check');
-    await until('document.getElementById("motrix-status-label").textContent==="未连接"', 'Motrix unavailable state rendered');
-    assert.match(await evaluate('document.getElementById("motrix-status-hint").textContent'), /未发现正在运行/);
+    assert.equal(await evaluate('!!document.getElementById("motrix-status-pill")'), false);
+    assert.equal(await evaluate('!!document.getElementById("set-down-parallel")'), false);
     await click('[data-view="transfers"]');
-    await until('!document.getElementById("transfer-motrix-alert").hidden', 'transfer center exposes Motrix recovery alert');
-    assert.match(await evaluate('document.getElementById("transfer-motrix-alert-text").textContent'), /启动 Motrix/);
-    if (process.env.QCK_AUDIT_SCREENSHOTS) {
-      await new Promise(r => setTimeout(r, 160));
-      fs.mkdirSync(process.env.QCK_AUDIT_SCREENSHOTS, { recursive: true });
-      const shot = await cdp('Page.captureScreenshot', { format: 'png' });
-      fs.writeFileSync(path.join(process.env.QCK_AUDIT_SCREENSHOTS, 'motrix-unavailable.png'), Buffer.from(shot.data, 'base64'));
-    }
-    await click('#btn-transfer-motrix-settings');
-    assert.equal(await evaluate('QKUI.state.view==="settings" && document.getElementById("settings-tab-transfer").classList.contains("active")'), true);
-    await evaluate('__fixture.motrixStatus={available:true,state:"ready",code:"",message:"Motrix 2 已连接，可以接收下载任务",endpoint:"http://127.0.0.1:16802",version:"2.0.0",checkedAt:Date.now()}');
-    await click('#btn-motrix-check');
-    await until('document.getElementById("motrix-status-label").textContent==="已连接"', 'Motrix ready state rendered');
-    assert.match(await evaluate('document.getElementById("motrix-status-meta").textContent'), /Motrix 2\.0\.0.*127\.0\.0\.1:16802/);
-    await click('[data-view="transfers"]');
-    assert.equal(await evaluate('document.getElementById("transfer-motrix-alert").hidden'), true);
+    assert.equal(await evaluate('!!document.getElementById("transfer-motrix-alert")'), false);
     await click('[data-view="files"]');
   });
 
@@ -1542,8 +1521,8 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
 
     // 6. 并发上限放宽 + 超过阈值显示提醒
     await evaluate('QKUI.setView("settings")');
-    await evaluate('const inp=document.getElementById("set-down-parallel");inp.value="48";inp.dispatchEvent(new Event("input"));inp.dispatchEvent(new Event("change"))');
-    await until('__fixture.settings.downloadParallel===48', 'uncapped downloadParallel saved');
+    await evaluate('const inp=document.getElementById("set-down-conc");inp.value="7";inp.dispatchEvent(new Event("input"));inp.dispatchEvent(new Event("change"))');
+    await until('__fixture.settings.downloadConcurrency===7', 'download concurrency saved');
     assert.equal(await evaluate('document.getElementById("set-perf-warn").hidden'), false, 'perf threshold warning shown');
     await capture('settings-relaxed-and-hub');
 

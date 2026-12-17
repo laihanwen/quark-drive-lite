@@ -369,16 +369,6 @@
         </div>
       </div>
 
-      <div class="motrix-alert" id="transfer-motrix-alert" role="status" hidden>
-        <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-warn"></use></svg>
-        <div class="motrix-alert-copy">
-          <strong>本机 Motrix 2 尚未连接</strong>
-          <span id="transfer-motrix-alert-text">下载任务暂时无法提交，请先启动 Motrix 再重新检测。</span>
-        </div>
-        <button type="button" class="btn btn-sm" id="btn-transfer-motrix-check">重新检测</button>
-        <button type="button" class="btn btn-sm btn-ghost" id="btn-transfer-motrix-settings">查看设置</button>
-      </div>
-
       <div class="transfer-bar" id="transfer-bar">
         <div class="filter-pills" id="transfer-filters" role="tablist" aria-label="筛选传输状态">
           <button type="button" class="pill active" data-tfilter="all" role="tab" aria-selected="true">全部</button>
@@ -577,7 +567,7 @@
             </button>
             <button type="button" class="settings-nav-button" id="settings-tab-transfer" data-settings-section="transfer" role="tab" aria-controls="settings-panel-transfer" aria-selected="false" tabindex="-1">
               <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-transfer"></use></svg>
-              <span><strong>下载与传输</strong><small>并发、策略与 Motrix</small></span>
+              <span><strong>下载与传输</strong><small>并发、校验与恢复</small></span>
             </button>
             <button type="button" class="settings-nav-button" id="settings-tab-appearance" data-settings-section="appearance" role="tab" aria-controls="settings-panel-appearance" aria-selected="false" tabindex="-1">
               <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-settings"></use></svg>
@@ -663,7 +653,7 @@
             <header class="settings-panel-head">
               <div>
                 <h2>下载与传输</h2>
-                <p>调整并发、Motrix 调度策略和后台刷新行为。</p>
+                <p>调整多文件并发、断点续传和后台刷新行为。</p>
               </div>
             </header>
             <div class="settings-card-stack">
@@ -699,43 +689,12 @@
           </div>
         </div>
 
-        <div class="setrow settings-motrix-row">
-          <div class="setlabel">
-            <div class="setname">Motrix 2 下载后端</div>
-            <div class="sethint" id="motrix-status-hint">正在检测本机 Motrix 桥接状态…</div>
-            <div class="sethint motrix-status-meta" id="motrix-status-meta" hidden></div>
-          </div>
-          <div class="setcontrol">
-            <span class="motrix-status-pill checking" id="motrix-status-pill" role="status">
-              <i aria-hidden="true"></i>
-              <span id="motrix-status-label">检测中</span>
-            </span>
-            <button type="button" class="btn btn-sm" id="btn-motrix-check">重新检测</button>
-          </div>
-        </div>
-
         <div class="setrow">
           <div class="setlabel">
-            <div class="setname">下载策略</div>
-            <div class="sethint">控制 Motrix 单个下载任务的连接数；顺序下载使用单连接。</div>
+            <div class="setname">内置下载引擎</div>
+            <div class="sethint">每个文件使用单连接，多文件按上方并发数运行；暂停、网络中断和重启后会从已写入的临时文件继续。</div>
           </div>
-          <div class="setcontrol">
-            <select id="set-down-strategy" class="input" aria-label="下载策略">
-              <option value="auto">自动</option>
-              <option value="sequential">顺序下载</option>
-              <option value="parallel">并行下载</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="setrow" id="manual-download-parallel">
-          <div class="setlabel">
-            <div class="setname">单文件下载连接上限</div>
-            <div class="sethint">Motrix 单文件并发连接数（上限 64，建议 1–32，默认 16；新任务及恢复任务生效）。</div>
-          </div>
-          <div class="setcontrol">
-            <input type="number" id="set-down-parallel" class="input input-num" min="1" max="64" step="1">
-          </div>
+          <div class="setcontrol"><span class="pill active">Rust 原生</span></div>
         </div>
 
         <div class="setrow">

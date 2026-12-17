@@ -477,11 +477,10 @@ mod tests {
 
         let task = manager.task(&id).unwrap();
         assert_eq!(task.fid.as_deref(), Some("fid-rapid"));
-        assert_eq!(
+        assert!(
             telemetry
                 .rapid_upload
-                .load(std::sync::atomic::Ordering::Relaxed),
-            true
+                .load(std::sync::atomic::Ordering::Relaxed)
         );
     }
 }

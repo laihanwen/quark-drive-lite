@@ -22,7 +22,6 @@
     'fs.move': 1, 'fs.copy': 1, 'fs.remove': 1, 'fs.taskStatus': 1,
     'transfer.list': 1, 'transfer.upload': 1, 'transfer.download': 1, 'transfer.pause': 1,
     'transfer.resume': 1, 'transfer.retry': 1, 'transfer.cancel': 1, 'transfer.clear': 1, 'transfer.onUpdate': 1,
-    'transfer.motrixStatus': 1,
     'dialog.pickDirs': 1, 'dialog.pickFiles': 1, 'dialog.saveDir': 1, 'dialog.confirm': 1,
     'dialog.openPath': 1, 'dialog.showInFolder': 1,
     'settings.get': 1, 'settings.set': 1,
@@ -334,7 +333,6 @@
       remove: expose('transfer', 'remove'),
       sync: expose('transfer', 'sync'),
       activity: expose('transfer', 'activity', { silent: true, fallback: null }),
-      motrixStatus: expose('transfer', 'motrixStatus', { silent: true, fallback: null }),
       onRevision: function (cb) { return subscribe([['transfer', 'onRevision']], cb); },
       onAccessReset: function (cb) { return subscribe([['transfer', 'onAccessReset']], cb); },
       pauseAll: expose('transfer', 'pauseAll', { silent: true, fallback: null }),
@@ -534,7 +532,6 @@
       remove: expose('transfer', 'remove'),
       sync: expose('transfer', 'sync'),
       activity: expose('transfer', 'activity', { silent: true, fallback: null }),
-      motrixStatus: expose('transfer', 'motrixStatus', { silent: true, fallback: null }),
       onRevision: function (cb) { return subscribe([['transfer', 'onRevision']], cb); },
       onAccessReset: function (cb) { return subscribe([['transfer', 'onAccessReset']], cb); },
       pauseAll: expose('transfer', 'pauseAll', { silent: true, fallback: null }),
@@ -698,8 +695,6 @@
       askDownloadDir: false,
       uploadConcurrency: 2,
       downloadConcurrency: 2,
-      downloadParallel: 16,
-      downloadStrategy: 'auto',
       uploadPartConcurrency: 3,
       theme: 'system',
       aiBetaEnabled: false,
@@ -1106,12 +1101,6 @@
       },
 
       transfer: {
-        motrixStatus: function () {
-          return Promise.resolve({
-            available: true, state: 'ready', code: '', message: 'Motrix 2 已连接，可以接收下载任务',
-            endpoint: 'http://127.0.0.1:16802', version: '2.0.0', checkedAt: Date.now()
-          });
-        },
         list: function () { return Promise.resolve(transfers.map(function (t) { return JSON.parse(JSON.stringify(t)); })); },
         upload: function (p) {
           p = p || {};

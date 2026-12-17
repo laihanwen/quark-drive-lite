@@ -77,7 +77,7 @@
   ['list', 'recover', 'remove'].forEach(function (name) { api.recycle[name] = method('recycle.' + name); });
   ['parse', 'token', 'detail', 'save'].forEach(function (name) { api.share[name] = method('share.' + name); });
   api.clipboard.readText = method('clipboard.readText');
-  ['list', 'sync', 'activity', 'motrixStatus', 'upload', 'download'].forEach(function (name) { api.transfer[name] = method('transfer.' + name); });
+  ['list', 'sync', 'activity', 'upload', 'download'].forEach(function (name) { api.transfer[name] = method('transfer.' + name); });
   ['pause', 'resume', 'retry', 'cancel', 'openItem'].forEach(function (name) {
     api.transfer[name] = method('transfer.' + name, 'id');
   });

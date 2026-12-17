@@ -2240,14 +2240,14 @@ pub fn device_model() -> String {
             };
             #[cfg(target_os = "windows")]
             {
-                return format!(
+                format!(
                     "Windows 10 {}",
                     if cfg!(target_pointer_width = "64") {
                         "64-bit"
                     } else {
                         "32-bit"
                     }
-                );
+                )
             }
             #[cfg(not(target_os = "windows"))]
             {

@@ -607,8 +607,6 @@ window.QDLFeatureFactories.author = function (context, signal) {
         appMetrics: {
           theme: state.settings.theme === 'dark' ? 'dark' : 'light',
           viewMode: state.settings.viewMode === 'grid' ? 'grid' : 'list',
-          downloadStrategy: state.settings.downloadStrategy || 'auto',
-          downloadParallel: Number(state.settings.downloadParallel) || 16,
           downloadConcurrency: Number(state.settings.downloadConcurrency) || 2,
           uploadPartConcurrency: Number(state.settings.uploadPartConcurrency) || 4,
           qrLoginAttempts: state.betaMetrics.qrLoginAttempts,

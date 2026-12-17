@@ -107,16 +107,13 @@
     let consentError;
     try { await window.qk.settings.set({telemetryOptIn:true}); } catch (error) { consentError = error.code; }
     check('generic settings cannot bypass the author server consent', !!consentError && (await window.qk.settings.get()).telemetryOptIn === false);
-    const changed = await window.qk.settings.set({theme: 'dark', downloadParallel: 48, askDownloadDir: true});
-    check('Rust settings persist relaxed limits', changed.theme === 'dark' && changed.downloadParallel === 48 && changed.askDownloadDir === true && (await window.qk.settings.get()).downloadParallel === 48);
-    await window.qk.settings.set({theme: settings.theme, downloadParallel: settings.downloadParallel, askDownloadDir: settings.askDownloadDir});
+    const changed = await window.qk.settings.set({theme: 'dark', downloadConcurrency: 7, askDownloadDir: true});
+    check('Rust settings persist transfer concurrency', changed.theme === 'dark' && changed.downloadConcurrency === 7 && changed.askDownloadDir === true && (await window.qk.settings.get()).downloadConcurrency === 7);
+    await window.qk.settings.set({theme: settings.theme, downloadConcurrency: settings.downloadConcurrency, askDownloadDir: settings.askDownloadDir});
     const auth = await window.qk.auth.status();
     check('Rust auth status', typeof auth.loggedIn === 'boolean');
     const tasks = await window.qk.transfer.list();
     check('Rust persisted tasks', Array.isArray(tasks));
-    const motrix = await window.qk.transfer.motrixStatus();
-    check('Motrix status command reports a safe structured result', motrix && typeof motrix.available === 'boolean' &&
-      typeof motrix.message === 'string' && typeof motrix.checkedAt === 'number' && !('token' in motrix));
     let code; try { await window.qk.fs.list({pdirFid:'0'}); } catch (e) { code = e.code; }
     check('NEED_LOGIN error bridge', auth.loggedIn || code === 'NEED_LOGIN');
     document.querySelector('[data-view="settings"]').click();

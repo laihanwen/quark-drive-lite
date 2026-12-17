@@ -7,7 +7,7 @@
 本项目采用 **Open Core** 架构（详见 [`LICENSING.md`](LICENSING.md)）：
 
 - **本公开仓库（`AGPL-3.0-only`）**包含：完整前端 UI（`src/renderer`）、Tauri 桌面壳与 IPC 桥接（`src-tauri`）、网盘核心与云工具（`crates/quark-core`）、传输任务队列与公开引擎适配层（`crates/quark-transfer`）、AI 实验室与 MCP / Agent 子系统（`crates/quark-agent`）、测试及脚本。
-- 传输层使用公开实现：下载交给本机 Motrix 2，上传使用 `libquarkpan`。官方私有服务器接入和运营组件仍不在本公开仓库中维护。
+- 传输层使用公开实现：下载由内置 Rust HTTP 引擎执行，上传使用 `libquarkpan`。官方私有服务器接入和运营组件仍不在本公开仓库中维护。
 
 ## 2. 贡献者许可协议（CLA）
 
@@ -32,7 +32,7 @@ npm test               # 前端契约、AI 门控与无头 Chrome DOM 回归
 npm run verify:native  # 原生 WebView 端到端冒烟验证（可选，需桌面环境）
 ```
 
-> 说明：公开源码构建使用 Motrix 下载、`libquarkpan` 上传与离线 `hub.rs` 空桩，**无需任何私有源码或作者服务器**即可完成编译、下载/上传功能与自动化测试。
+> 说明：公开源码构建使用内置 Rust 下载、`libquarkpan` 上传与离线 `hub.rs` 空桩，**无需任何私有源码、外部下载器或作者服务器**即可完成编译、下载/上传功能与自动化测试。
 
 ## 4. 提交规范与安全红线
 

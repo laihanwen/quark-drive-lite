@@ -9,9 +9,9 @@ Quark Drive Lite 采用模块化 Rust Workspace 和无侧车原生桌面结构�
   - 官方预编译完整版通过 Release CI 注入私有 `hub.rs`（Ed25519 清单验签 + SHA-256 更新下载 + X25519/AES-256-GCM 加密零 PII 诊断与反馈，默认关闭、拒绝即零外传）。
 - `crates/quark-transfer`（**AGPL-3.0-only**）：
   - `manager.rs` 负责持久化队列、任务生命周期、批量重排与状态事件分发；
-  - `motrix.rs` 通过本机 MDXP 把个人网盘下载交给 Motrix 2，是唯一下载执行器；
+  - `download.rs` 使用内置 Rust HTTP 客户端执行个人网盘下载，支持多文件并发、单文件 Range 续传、取消和重启恢复；
   - `upload.rs` 基于 `libquarkpan` 实现秒传、分片上传、取消和 checkpoint 恢复；
-  - `protocol.rs` 保留跨平台路径和文件名清洗。原专有引擎模块与 `proprietary-engine` 构建特性已删除。
+  - `protocol.rs` 保留跨平台路径和文件名清洗。外部下载器桥接、原专有引擎模块与 `proprietary-engine` 构建特性均已删除。
 - `crates/quark-agent`（**AGPL-3.0-only**）：目录白名单策略、20 个网盘与传输工具（通过 `TransferManager::call` 公开契约调用，与专有引擎实现完全解耦）、内容绑定计划、加密配置、审计日志、内置对话及本地鉴权 MCP 网关（Unix socket / Windows named pipe，默认关闭）。
 
 - `crates/quark-app`（**AGPL-3.0-only**）：桌面与 Web 共用的应用层，依赖 Core、Agent 和 Transfer 的公开接口。负责可选功能的配置、运行状态、启停和任务准入。
