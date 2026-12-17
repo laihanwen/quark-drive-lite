@@ -20,9 +20,10 @@ Not supported by this backend:
 - automatic replacement of an expired Quark URL inside an existing Motrix
   task.
 
-Tasks without Motrix mode, uploaded files and share downloads continue to use
-the configured built-in engine. A task's backend is fixed when it is admitted
-to the queue.
+Uploads use the native `libquarkpan` backend described in
+`UPLOAD_BACKEND.md`. At this stage, tasks without Motrix mode and share
+downloads still use the legacy transfer engine. A task's download backend is
+fixed when it is admitted to the queue.
 
 ## Requirements
 

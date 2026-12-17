@@ -2571,7 +2571,7 @@ impl TransferManager {
                     done,
                 };
                 let result = if kind == "upload" {
-                    crate::engine::run_upload(&manager, &id, &token, &tel).await
+                    crate::upload::run_upload(&manager, &id, &token, &tel).await
                 } else if manager
                     .task(&id)
                     .is_ok_and(|task| crate::motrix::is_motrix_task(&task))
@@ -3755,7 +3755,7 @@ fn checkpoint_u128(v: &Value) -> Option<u128> {
         .map(u128::from)
         .or_else(|| serde_json::from_value::<u128>(v.clone()).ok())
 }
-fn current_file_stamp(path: &str) -> Option<(u64, u128, Option<String>)> {
+pub(crate) fn current_file_stamp(path: &str) -> Option<(u64, u128, Option<String>)> {
     let metadata = std::fs::metadata(path).ok()?;
     if !metadata.is_file() {
         return None;
@@ -3775,7 +3775,10 @@ fn current_file_stamp(path: &str) -> Option<(u64, u128, Option<String>)> {
     let identity = None;
     Some((metadata.len(), modified, identity))
 }
-fn is_upload_checkpoint_fresh(task: &Task, current: Option<&(u64, u128, Option<String>)>) -> bool {
+pub(crate) fn is_upload_checkpoint_fresh(
+    task: &Task,
+    current: Option<&(u64, u128, Option<String>)>,
+) -> bool {
     if task.error_code.as_deref() == Some("CONFLICT") {
         return false;
     }

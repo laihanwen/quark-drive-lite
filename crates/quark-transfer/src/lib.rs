@@ -7,6 +7,7 @@
 mod manager;
 mod motrix;
 mod protocol;
+mod upload;
 
 #[cfg(feature = "proprietary-engine")]
 #[path = "engine_private/mod.rs"]

@@ -15,13 +15,14 @@ Quark Drive Lite 使用并依赖下列第三方开源软件与对照材料。所
 
 ## 2. 弱文件级 Copyleft（MPL-2.0）与多许可选择说明
 
-本项目 Rust 依赖树（共 547 个锁定外部 Crate）中**不包含任何 GPL / AGPL / SSPL 强传染性第三方依赖**。以下 5 个未修改的 `MPL-2.0` Crate 通过上游官方源码库原样链接，并依据 MPL-2.0 第 3.2 条附完整源码地址：
+本项目 Rust 依赖树（共 565 个锁定外部 Crate）中包含强 Copyleft 外部依赖，请检查下方清单：以下 6 个未修改的 `MPL-2.0` Crate 通过上游官方源码库原样链接，并依据 MPL-2.0 第 3.2 条附完整源码地址：
 
 | Crate | 版本 | 许可证 | 上游源码仓库 |
 |---|---|---|---|
 | `cssparser` | `0.37.0` | `MPL-2.0` | https://github.com/servo/rust-cssparser |
 | `cssparser-macros` | `0.7.1` | `MPL-2.0` | https://github.com/servo/rust-cssparser |
 | `dtoa-short` | `0.3.5` | `MPL-2.0` | https://github.com/upsuper/dtoa-short |
+| `htmlescape` | `0.3.1` | `Apache-2.0 / MIT / MPL-2.0` | https://github.com/veddan/rust-htmlescape |
 | `option-ext` | `0.2.0` | `MPL-2.0` | https://github.com/soc/option-ext.git |
 | `selectors` | `0.38.0` | `MPL-2.0` | https://github.com/servo/stylo |
 
@@ -53,7 +54,7 @@ Quark Drive Lite 使用并依赖下列第三方开源软件与对照材料。所
 | `@tauri-apps/cli-win32-x64-msvc` | `2.12.3` | `Apache-2.0 OR MIT` | devDependency |
 | `hls.js` | `1.7.5` | `Apache-2.0` | devDependency |
 
-## 4. 全部锁定 Rust 外部依赖清单（共 547 项）
+## 4. 全部锁定 Rust 外部依赖清单（共 565 项）
 
 由 `node scripts/sync-third-party-licenses.mjs` 基于 `cargo metadata --format-version 1 --locked` 与 `package-lock.json` 自动生成：
 
@@ -129,6 +130,7 @@ Quark Drive Lite 使用并依赖下列第三方开源软件与对照材料。所
 | `cpufeatures` | `0.3.1` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/utils |
 | `crc32fast` | `1.5.6` | `MIT OR Apache-2.0` | https://github.com/srijs/rust-crc32fast |
 | `crossbeam-channel` | `0.5.17` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam |
+| `crossbeam-epoch` | `0.9.21` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-utils` | `0.8.23` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam |
 | `crypto-common` | `0.1.7` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
 | `cssparser` | `0.37.0` | `MPL-2.0` | https://github.com/servo/rust-cssparser |
@@ -138,6 +140,7 @@ Quark Drive Lite 使用并依赖下列第三方开源软件与对照材料。所
 | `darling` | `0.24.1` | `MIT` | https://github.com/TedDriggs/darling |
 | `darling_core` | `0.24.1` | `MIT` | https://github.com/TedDriggs/darling |
 | `darling_macro` | `0.24.1` | `MIT` | https://github.com/TedDriggs/darling |
+| `dashmap` | `7.0.0-rc2` | `MIT` | https://github.com/xacrimon/dashmap |
 | `dbus` | `0.9.12` | `Apache-2.0/MIT` | https://github.com/diwic/dbus-rs |
 | `defmt` | `1.1.1` | `MIT OR Apache-2.0` | https://github.com/knurling-rs/defmt |
 | `defmt-macros` | `1.1.1` | `MIT OR Apache-2.0` | https://github.com/knurling-rs/defmt |
@@ -178,8 +181,10 @@ Quark Drive Lite 使用并依赖下列第三方开源软件与对照材料。所
 | `flate2` | `1.1.11` | `MIT OR Apache-2.0` | https://github.com/rust-lang/flate2-rs |
 | `fnv` | `1.0.7` | `Apache-2.0 / MIT` | https://github.com/servo/rust-fnv |
 | `foldhash` | `0.2.0` | `Zlib` | https://github.com/orlp/foldhash |
+| `foreign-types` | `0.3.2` | `MIT/Apache-2.0` | https://github.com/sfackler/foreign-types |
 | `foreign-types` | `0.5.0` | `MIT/Apache-2.0` | https://github.com/sfackler/foreign-types |
 | `foreign-types-macros` | `0.2.4` | `MIT/Apache-2.0` | https://github.com/sfackler/foreign-types |
+| `foreign-types-shared` | `0.1.1` | `MIT/Apache-2.0` | https://github.com/sfackler/foreign-types |
 | `foreign-types-shared` | `0.3.1` | `MIT/Apache-2.0` | https://github.com/sfackler/foreign-types |
 | `form_urlencoded` | `1.2.3` | `MIT OR Apache-2.0` | https://github.com/servo/rust-url |
 | `fs2` | `0.4.3` | `MIT/Apache-2.0` | https://github.com/danburkert/fs2-rs |
@@ -215,6 +220,7 @@ Quark Drive Lite 使用并依赖下列第三方开源软件与对照材料。所
 | `gtk-sys` | `0.18.2` | `MIT` | https://github.com/gtk-rs/gtk3-rs |
 | `gtk3-macros` | `0.18.2` | `MIT` | https://github.com/gtk-rs/gtk3-rs |
 | `hashbrown` | `0.12.3` | `MIT OR Apache-2.0` | https://github.com/rust-lang/hashbrown |
+| `hashbrown` | `0.15.5` | `MIT OR Apache-2.0` | https://github.com/rust-lang/hashbrown |
 | `hashbrown` | `0.17.2` | `MIT OR Apache-2.0` | https://github.com/rust-lang/hashbrown |
 | `heck` | `0.4.1` | `MIT OR Apache-2.0` | https://github.com/withoutboats/heck |
 | `heck` | `0.5.0` | `MIT OR Apache-2.0` | https://github.com/withoutboats/heck |
@@ -222,6 +228,7 @@ Quark Drive Lite 使用并依赖下列第三方开源软件与对照材料。所
 | `hex` | `0.4.3` | `MIT OR Apache-2.0` | https://github.com/KokaKiwi/rust-hex |
 | `html-escape` | `0.2.15` | `MIT` | https://github.com/magiclen/html-escape |
 | `html5ever` | `0.39.0` | `MIT OR Apache-2.0` | https://github.com/servo/html5ever |
+| `htmlescape` | `0.3.1` | `Apache-2.0 / MIT / MPL-2.0` | https://github.com/veddan/rust-htmlescape |
 | `http` | `1.6.0` | `MIT OR Apache-2.0` | https://github.com/hyperium/http |
 | `http-body` | `1.1.0` | `MIT` | https://github.com/hyperium/http-body |
 | `http-body-util` | `0.1.5` | `MIT` | https://github.com/hyperium/http-body |
@@ -229,6 +236,7 @@ Quark Drive Lite 使用并依赖下列第三方开源软件与对照材料。所
 | `httpdate` | `1.0.3` | `MIT OR Apache-2.0` | https://github.com/pyfisch/httpdate |
 | `hyper` | `1.13.0` | `MIT` | https://github.com/hyperium/hyper |
 | `hyper-rustls` | `0.27.10` | `Apache-2.0 OR ISC OR MIT` | https://github.com/rustls/hyper-rustls |
+| `hyper-tls` | `0.6.0` | `MIT/Apache-2.0` | https://github.com/hyperium/hyper-tls |
 | `hyper-util` | `0.1.21` | `MIT` | https://github.com/hyperium/hyper-util |
 | `iana-time-zone` | `0.1.65` | `MIT OR Apache-2.0` | https://github.com/strawlab/iana-time-zone |
 | `iana-time-zone-haiku` | `0.1.2` | `MIT OR Apache-2.0` | https://github.com/strawlab/iana-time-zone |
@@ -272,6 +280,7 @@ Quark Drive Lite 使用并依赖下列第三方开源软件与对照材料。所
 | `libdbus-sys` | `0.2.7` | `Apache-2.0/MIT` | https://github.com/diwic/dbus-rs |
 | `libloading` | `0.7.4` | `ISC` | https://github.com/nagisa/rust_libloading/ |
 | `libloading` | `0.8.9` | `ISC` | https://github.com/nagisa/rust_libloading/ |
+| `libquarkpan` | `0.4.0` | `GPL-3.0-only` | https://github.com/niuhuan/quarkpan-rs |
 | `libredox` | `0.1.25` | `MIT` | https://gitlab.redox-os.org/redox-os/libredox.git |
 | `linux-raw-sys` | `0.12.1` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | https://github.com/sunfishcode/linux-raw-sys |
 | `litemap` | `0.8.3` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
@@ -280,6 +289,7 @@ Quark Drive Lite 使用并依赖下列第三方开源软件与对照材料。所
 | `lru-slab` | `0.1.3` | `MIT OR Apache-2.0 OR Zlib` | https://github.com/Ralith/lru-slab |
 | `markup5ever` | `0.39.0` | `MIT OR Apache-2.0` | https://github.com/servo/html5ever |
 | `md-5` | `0.10.6` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes |
+| `md5` | `0.7.0` | `Apache-2.0/MIT` | https://github.com/stainless-steel/md5 |
 | `memchr` | `2.8.4` | `Unlicense OR MIT` | https://github.com/BurntSushi/memchr |
 | `memoffset` | `0.9.1` | `MIT` | https://github.com/Gilnaa/memoffset |
 | `mime` | `0.3.18` | `MIT OR Apache-2.0` | https://github.com/hyperium/mime |
@@ -287,11 +297,14 @@ Quark Drive Lite 使用并依赖下列第三方开源软件与对照材料。所
 | `miniz_oxide` | `0.8.9` | `MIT OR Zlib OR Apache-2.0` | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | `miniz_oxide` | `0.9.1` | `MIT OR Zlib OR Apache-2.0` | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | `mio` | `1.2.5` | `MIT` | https://github.com/tokio-rs/mio |
+| `moka` | `0.12.16` | `(MIT OR Apache-2.0) AND Apache-2.0` | https://github.com/moka-rs/moka |
 | `muda` | `0.20.0` | `Apache-2.0 OR MIT` | https://github.com/tauri-apps/muda |
+| `native-tls` | `0.2.18` | `MIT OR Apache-2.0` | https://github.com/rust-native-tls/rust-native-tls |
 | `ndk` | `0.9.0` | `MIT OR Apache-2.0` | https://github.com/rust-mobile/ndk |
 | `ndk-context` | `0.1.1` | `MIT OR Apache-2.0` | https://github.com/rust-windowing/android-ndk-rs |
 | `ndk-sys` | `0.6.0+11769913` | `MIT OR Apache-2.0` | https://github.com/rust-mobile/ndk |
 | `new_debug_unreachable` | `1.0.6` | `MIT` | https://github.com/mbrubeck/rust-debug-unreachable |
+| `num_cpus` | `1.17.0` | `MIT OR Apache-2.0` | https://github.com/seanmonstar/num_cpus |
 | `num_enum` | `0.7.6` | `BSD-3-Clause OR MIT OR Apache-2.0` | https://github.com/illicitonion/num_enum |
 | `num_enum_derive` | `0.7.6` | `BSD-3-Clause OR MIT OR Apache-2.0` | https://github.com/illicitonion/num_enum |
 | `num-conv` | `0.2.2` | `MIT OR Apache-2.0` | https://github.com/jhpratt/num-conv |
@@ -316,7 +329,10 @@ Quark Drive Lite 使用并依赖下列第三方开源软件与对照材料。所
 | `once_cell` | `1.21.4` | `MIT OR Apache-2.0` | https://github.com/matklad/once_cell |
 | `opaque-debug` | `0.3.1` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/utils |
 | `open` | `5.4.4` | `MIT` | https://github.com/Byron/open-rs |
+| `openssl` | `0.10.82` | `Apache-2.0` | https://github.com/rust-openssl/rust-openssl |
+| `openssl-macros` | `0.1.2` | `MIT OR Apache-2.0` | https://github.com/rust-openssl/rust-openssl |
 | `openssl-probe` | `0.2.1` | `MIT OR Apache-2.0` | https://github.com/rustls/openssl-probe |
+| `openssl-sys` | `0.9.118` | `MIT` | https://github.com/rust-openssl/rust-openssl |
 | `option-ext` | `0.2.0` | `MPL-2.0` | https://github.com/soc/option-ext.git |
 | `ordered-stream` | `0.2.0` | `MIT OR Apache-2.0` | https://github.com/danieldg/ordered-stream |
 | `pango` | `0.18.3` | `MIT` | https://github.com/gtk-rs/gtk-rs-core |
@@ -444,6 +460,7 @@ Quark Drive Lite 使用并依赖下列第三方开源软件与对照材料。所
 | `system-configuration` | `0.7.0` | `MIT OR Apache-2.0` | https://github.com/mullvad/system-configuration-rs |
 | `system-configuration-sys` | `0.6.0` | `MIT OR Apache-2.0` | https://github.com/mullvad/system-configuration-rs |
 | `system-deps` | `6.2.2` | `MIT OR Apache-2.0` | https://github.com/gdesmott/system-deps |
+| `tagptr` | `0.2.0` | `MIT/Apache-2.0` | https://github.com/oliver-giersch/tagptr.git |
 | `tao` | `0.37.1` | `Apache-2.0` | https://github.com/tauri-apps/tao |
 | `tao-macros` | `0.1.4` | `MIT OR Apache-2.0` | https://github.com/tauri-apps/tao |
 | `target-lexicon` | `0.12.16` | `Apache-2.0 WITH LLVM-exception` | https://github.com/bytecodealliance/target-lexicon |
@@ -468,6 +485,7 @@ Quark Drive Lite 使用并依赖下列第三方开源软件与对照材料。所
 | `tinyvec` | `1.13.3` | `Zlib OR Apache-2.0 OR MIT` | https://github.com/Lokathor/tinyvec |
 | `tokio` | `1.54.1` | `MIT` | https://github.com/tokio-rs/tokio |
 | `tokio-macros` | `2.7.2` | `MIT` | https://github.com/tokio-rs/tokio |
+| `tokio-native-tls` | `0.3.1` | `MIT` | https://github.com/tokio-rs/tls |
 | `tokio-rustls` | `0.26.6` | `MIT OR Apache-2.0` | https://github.com/rustls/tokio-rustls |
 | `tokio-util` | `0.7.20` | `MIT` | https://github.com/tokio-rs/tokio |
 | `toml` | `0.8.2` | `MIT OR Apache-2.0` | https://github.com/toml-rs/toml |
@@ -503,6 +521,7 @@ Quark Drive Lite 使用并依赖下列第三方开源软件与对照材料。所
 | `utf_types` | `1.0.0` | `Apache-2.0 OR MIT` | https://github.com/hsivonen/utf_types |
 | `utf8_iter` | `1.1.0` | `Apache-2.0 OR MIT` | https://github.com/hsivonen/utf8_iter |
 | `uuid` | `1.29.3` | `Apache-2.0 OR MIT` | https://github.com/uuid-rs/uuid |
+| `vcpkg` | `0.2.15` | `MIT/Apache-2.0` | https://github.com/mcgoo/vcpkg-rs |
 | `version_check` | `0.9.5` | `MIT/Apache-2.0` | https://github.com/SergioBenitez/version_check |
 | `version-compare` | `0.2.1` | `MIT` | https://gitlab.com/timvisee/version-compare |
 | `vswhom` | `0.1.0` | `MIT` | https://github.com/nabijaczleweli/vswhom.rs |

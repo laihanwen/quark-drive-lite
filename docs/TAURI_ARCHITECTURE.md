@@ -9,7 +9,7 @@ Quark Drive Lite 采用 **Open Core（混合授权）** 模块化架构，以同
   - 官方预编译完整版通过 Release CI 注入私有 `hub.rs`（Ed25519 清单验签 + SHA-256 更新下载 + X25519/AES-256-GCM 加密零 PII 诊断与反馈，默认关闭、拒绝即零外传）。
 - `crates/quark-transfer`（**调度壳与接口 AGPL-3.0-only** / **专有核心引擎闭源**）：
   - **公开部分**：`lib.rs`、`manager.rs`（持久化队列、任务生命周期、批量重排与状态事件分发）、`protocol.rs`（跨平台文件名/路径清洗与 Content-Range 校验）、`engine_public.rs`（公开引擎适配空桩，`engineKind = "public-stub"`）及 `build.rs`（强制防护构建脚本）。
-  - **专有核心引擎**（独立私有仓库，静态特性 `proprietary-engine` 启用，位于构建期注入路径 `src/engine_private/`，`.gitignore` 强制忽略）：自研高速并发下载/上传引擎、HTTP/1.1 独立下载池、全局连接与缓冲预算、自适应并发爬坡、卡死检测自愈、慢节点切换、OSS 协议扩展、增量 SHA-1 前缀算法与私有动态调优策略。
+  - **专有旧下载引擎**（独立私有仓库，静态特性 `proprietary-engine` 启用，位于构建期注入路径 `src/engine_private/`，`.gitignore` 强制忽略）：仍服务于尚未迁移的旧下载、分享直下和快传路径，包含 HTTP/1.1 独立下载池、全局连接与缓冲预算、自适应并发爬坡、卡死检测自愈、慢节点切换、OSS 协议扩展、增量 SHA-1 前缀算法与私有动态调优策略。上传改由公开的 `libquarkpan` 适配器负责。
   - **防静默回退**：官方发布构建强制开启 `QDL_REQUIRE_PROPRIETARY_ENGINE=1` + `--features proprietary-engine`，若缺失私有引擎源码，`build.rs` 在编译阶段立即报错中断，绝不静默回退至公开空桩。
 - `crates/quark-agent`（**AGPL-3.0-only**）：目录白名单策略、20 个网盘与传输工具（通过 `TransferManager::call` 公开契约调用，与专有引擎实现完全解耦）、内容绑定计划、加密配置、审计日志、内置对话及本地鉴权 MCP 网关（Unix socket / Windows named pipe，默认关闭）。
 

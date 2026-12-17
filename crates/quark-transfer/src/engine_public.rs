@@ -36,18 +36,6 @@ pub(crate) async fn run_download(
     ))
 }
 
-pub(crate) async fn run_upload(
-    _manager: &TransferManager,
-    _id: &str,
-    _token: &CancellationToken,
-    _tel: &Arc<RunTelemetry>,
-) -> Result<()> {
-    Err(err(
-        "ENGINE_UNAVAILABLE",
-        "当前公开源码构建使用 AGPL 公开适配空桩，不含专有高速上传引擎。请使用官方正式发行版、自行接入传输实现，或联系项目作者申请引擎源码。",
-    ))
-}
-
 pub(crate) async fn cleanup_download(_task: &Task) -> Result<()> {
     // The public stub never owns temporary download files. Imported task records
     // can be cleared, but their checkpoint paths cannot authorize file removal.

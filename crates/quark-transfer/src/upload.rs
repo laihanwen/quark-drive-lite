@@ -1,0 +1,487 @@
+//! Native Quark Drive upload backend backed by `libquarkpan`.
+//!
+//! The transfer manager owns public task state, durable checkpoints, cancellation
+//! and progress publication. This module adapts those contracts to the
+//! `libquarkpan` preflight, rapid-upload and resumable multipart protocol.
+
+use crate::manager::{
+    current_file_stamp, err, is_upload_checkpoint_fresh, Result, RunTelemetry, TransferManager,
+};
+use libquarkpan::{
+    QuarkPan, QuarkPanError, UploadPrepareResult, UploadResume, UploadResumeState,
+};
+use md5::Md5;
+use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
+use std::{
+    fs::File,
+    io::Read,
+    path::Path,
+    sync::Arc,
+};
+use tokio::io::AsyncSeekExt;
+use tokio_util::{io::ReaderStream, sync::CancellationToken};
+
+const RESUME_KEY: &str = "libquarkpanResume";
+const RESUME_STATE_KEY: &str = "libquarkpanResumeState";
+const API_BASE_ENV: &str = "QDL_QUARKPAN_API_BASE_URL";
+
+#[derive(Debug)]
+struct FileHashes {
+    size: u64,
+    md5: String,
+    sha1: String,
+}
+
+fn upload_error_code(error: &QuarkPanError) -> &'static str {
+    match error {
+        QuarkPanError::Cancelled => "ABORTED",
+        QuarkPanError::MissingField(_) | QuarkPanError::InvalidArgument(_) => "INVALID_ARG",
+        QuarkPanError::Api { status, .. } if matches!(*status, 401 | 31001) => "NEED_LOGIN",
+        QuarkPanError::Http(_) => "NETWORK",
+        QuarkPanError::Io(_) => "LOCAL_IO",
+        QuarkPanError::Serde(_) | QuarkPanError::UrlParse(_) => "UPSTREAM",
+        QuarkPanError::HeaderValue(_) => "LOCAL_IO",
+        _ => "UPLOAD",
+    }
+}
+
+fn map_upload_error(error: QuarkPanError) -> quark_core::Error {
+    let code = upload_error_code(&error);
+    let message = match &error {
+        QuarkPanError::Cancelled => "上传已取消".to_string(),
+        QuarkPanError::Api { status, message } => {
+            format!("夸克上传接口失败（{status}）：{message}")
+        }
+        QuarkPanError::Io(error) => format!(
+            "读取本地上传文件失败（{}）",
+            error.raw_os_error().unwrap_or_default()
+        ),
+        QuarkPanError::Http(_) => "夸克上传网络请求失败".to_string(),
+        _ => format!("夸克上传失败：{error}"),
+    };
+    err(code, message)
+}
+
+fn hash_file_sync(path: &str, token: CancellationToken) -> Result<FileHashes> {
+    let mut file = File::open(path)
+        .map_err(|error| err("LOCAL_IO", format!("无法打开上传文件：{error}")))?;
+    let mut md5 = Md5::new();
+    let mut sha1 = Sha1::new();
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    let mut size = 0_u64;
+    loop {
+        if token.is_cancelled() {
+            return Err(err("ABORTED", "上传已取消"));
+        }
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| err("LOCAL_IO", format!("读取上传文件失败：{error}")))?;
+        if read == 0 {
+            break;
+        }
+        size = size.saturating_add(read as u64);
+        md5.update(&buffer[..read]);
+        sha1.update(&buffer[..read]);
+    }
+    Ok(FileHashes {
+        size,
+        md5: hex::encode(md5.finalize()),
+        sha1: hex::encode(sha1.finalize()),
+    })
+}
+
+async fn hash_file(path: String, token: CancellationToken) -> Result<FileHashes> {
+    tokio::task::spawn_blocking(move || hash_file_sync(&path, token))
+        .await
+        .map_err(|_| err("LOCAL_IO", "上传文件校验线程异常"))?
+}
+
+fn checkpoint_with_source_stamp(
+    task_checkpoint: &Value,
+    stamp: &(u64, u128, Option<String>),
+) -> Value {
+    let mut checkpoint = task_checkpoint.as_object().cloned().unwrap_or_default();
+    checkpoint.remove(RESUME_KEY);
+    checkpoint.remove(RESUME_STATE_KEY);
+    checkpoint.insert("size".into(), json!(stamp.0));
+    checkpoint.insert(
+        "modified".into(),
+        json!(u64::try_from(stamp.1).unwrap_or(u64::MAX)),
+    );
+    match stamp.2.as_deref() {
+        Some(identity) => {
+            checkpoint.insert("identity".into(), json!(identity));
+        }
+        None => {
+            checkpoint.remove("identity");
+        }
+    }
+    Value::Object(checkpoint)
+}
+
+fn client_for_cookie(cookie: String, api_base: Option<&str>) -> quark_core::Result<QuarkPan> {
+    let mut builder = QuarkPan::builder().cookie(cookie);
+    if let Some(api_base) = api_base.map(str::trim).filter(|base| !base.is_empty()) {
+        builder = builder.api_base_url(api_base);
+    }
+    builder.prepare().map_err(map_upload_error)
+}
+
+fn checkpoint_error(error: quark_core::Error) -> QuarkPanError {
+    QuarkPanError::InvalidArgument(format!("{}: {}", error.code, error.message))
+}
+
+pub(crate) async fn run_upload(
+    manager: &TransferManager,
+    id: &str,
+    token: &CancellationToken,
+    tel: &Arc<RunTelemetry>,
+) -> Result<()> {
+    let api_base = std::env::var(API_BASE_ENV).ok();
+    run_upload_with_base(manager, id, token, tel, api_base.as_deref()).await
+}
+
+async fn run_upload_with_base(
+    manager: &TransferManager,
+    id: &str,
+    token: &CancellationToken,
+    tel: &Arc<RunTelemetry>,
+    api_base: Option<&str>,
+) -> Result<()> {
+    let task = manager.task(id)?;
+    if task.kind != "upload" {
+        return Err(err("INVALID_ARG", "任务不是上传任务"));
+    }
+    let local_path = task
+        .local_path
+        .as_deref()
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| err("INVALID_ARG", "缺少本地上传文件"))?;
+    let source_path = Path::new(local_path);
+    let parent_fid = task.pdir_fid.as_deref().unwrap_or("0");
+    let cookie = manager.inner.core.cookie_header();
+    if cookie.is_empty() {
+        return Err(err("NEED_LOGIN", "请先登录夸克网盘再上传"));
+    }
+    manager.check_session()?;
+
+    let stamp_before = current_file_stamp(local_path)
+        .ok_or_else(|| err("LOCAL_IO", "无法读取本地上传文件信息"))?;
+    if stamp_before.0 != task.size {
+        return Err(err("SOURCE_CHANGED", "上传文件大小已变化，请重新提交"));
+    }
+    let resume_fresh = is_upload_checkpoint_fresh(&task, Some(&stamp_before));
+    let mut resume = resume_fresh
+        .then(|| {
+            task.checkpoint
+                .get(RESUME_KEY)
+                .cloned()
+                .and_then(|value| serde_json::from_value::<UploadResume>(value).ok())
+        })
+        .flatten()
+        .filter(|resume| {
+            resume.size == stamp_before.0
+                && resume.part_size > 0
+                && !resume.upload_id.is_empty()
+                && !resume.obj_key.is_empty()
+                && !resume.task_id.is_empty()
+                && !resume.upload_url.is_empty()
+                && !resume.bucket.is_empty()
+        });
+    let mut resume_state = if resume.is_some() {
+        task.checkpoint
+            .get(RESUME_STATE_KEY)
+            .cloned()
+            .and_then(|value| serde_json::from_value::<UploadResumeState>(value).ok())
+            .unwrap_or_default()
+    } else {
+        UploadResumeState::default()
+    };
+    let state_offset_matches = resume.as_ref().is_some_and(|resume| {
+        let next = resume_state.next_part_number;
+        let etags_match = if next == 0 {
+            resume_state.part_etags.is_empty()
+        } else {
+            resume_state.part_etags.len().saturating_add(1) == next as usize
+        };
+        let offset = u64::from(next.max(1).saturating_sub(1))
+            .checked_mul(resume.part_size);
+        etags_match && offset.is_some_and(|offset| offset <= resume.size)
+    });
+    if resume.is_some() && !state_offset_matches {
+        resume = None;
+        resume_state = UploadResumeState::default();
+    }
+
+    let client = client_for_cookie(cookie, api_base)?;
+    let (session, state, checkpoint, part_size, size) = if let Some(resume) = resume {
+        tel.resumed.store(true, std::sync::atomic::Ordering::Relaxed);
+        let part_size = resume.part_size;
+        let size = resume.size;
+        let state = resume_state;
+        let session = client.upload().resume(resume);
+        let mut checkpoint = checkpoint_with_source_stamp(&task.checkpoint, &stamp_before);
+        checkpoint[RESUME_KEY] = serde_json::to_value(session.to_resume())
+            .map_err(|error| err("LOCAL_IO", format!("保存上传会话失败：{error}")))?;
+        checkpoint[RESUME_STATE_KEY] = serde_json::to_value(&state)
+            .map_err(|error| err("LOCAL_IO", format!("保存上传断点失败：{error}")))?;
+        (session, state, checkpoint, part_size, size)
+    } else {
+        let hashes = hash_file(local_path.to_owned(), token.clone()).await?;
+        if hashes.size != stamp_before.0 {
+            return Err(err("SOURCE_CHANGED", "上传文件在读取期间发生变化"));
+        }
+        let stamp_after = current_file_stamp(local_path)
+            .ok_or_else(|| err("LOCAL_IO", "无法重新读取上传文件信息"))?;
+        if stamp_after != stamp_before {
+            return Err(err("SOURCE_CHANGED", "上传文件已发生变化"));
+        }
+        manager.check_session()?;
+        tel.size_bytes
+            .store(hashes.size, std::sync::atomic::Ordering::Relaxed);
+        let prepare = client
+            .upload()
+            .pdir_fid(parent_fid)
+            .file_name(task.name.clone())
+            .size(hashes.size)
+            .md5(hashes.md5)
+            .sha1(hashes.sha1)
+            .prepare();
+        tokio::pin!(prepare);
+        let prepared = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(err("ABORTED", "上传已取消")),
+            result = &mut prepare => result.map_err(map_upload_error)?,
+        };
+        match prepared {
+            UploadPrepareResult::RapidUploaded { fid } => {
+                manager.check_session()?;
+                complete_upload(manager, id, &fid, hashes.size, true, tel)?;
+                return Ok(());
+            }
+            UploadPrepareResult::NeedUpload(session) => {
+                let resume = session.to_resume();
+                let part_size = resume.part_size;
+                let size = resume.size;
+                let mut checkpoint =
+                    checkpoint_with_source_stamp(&task.checkpoint, &stamp_before);
+                checkpoint[RESUME_KEY] = serde_json::to_value(&resume)
+                    .map_err(|error| err("LOCAL_IO", format!("保存上传会话失败：{error}")))?;
+                let state = UploadResumeState::default();
+                checkpoint[RESUME_STATE_KEY] = serde_json::to_value(&state)
+                    .map_err(|error| err("LOCAL_IO", format!("保存上传断点失败：{error}")))?;
+                (session, state, checkpoint, part_size, size)
+            }
+        }
+    };
+
+    if part_size == 0 || size != stamp_before.0 {
+        return Err(err("LOCAL_IO", "上传恢复参数无效"));
+    }
+    let next_part = state.next_part_number.max(1) as u64;
+    let offset = next_part
+        .saturating_sub(1)
+        .checked_mul(part_size)
+        .filter(|offset| *offset <= size)
+        .ok_or_else(|| err("LOCAL_IO", "上传恢复位置无效"))?;
+    manager.checkpoint(id, checkpoint.clone())?;
+    manager.progress_with_telemetry(id, offset, size, Some(tel))?;
+
+    let mut file = tokio::fs::File::open(&source_path)
+        .await
+        .map_err(|error| err("LOCAL_IO", format!("无法打开上传文件：{error}")))?;
+    file.seek(std::io::SeekFrom::Start(offset))
+        .await
+        .map_err(|error| err("LOCAL_IO", format!("无法定位上传断点：{error}")))?;
+    let stream = ReaderStream::with_capacity(file, 1024 * 1024);
+    let progress_manager = manager.clone();
+    let checkpoint_manager = manager.clone();
+    let checkpoint_id = id.to_owned();
+    let progress_id = id.to_owned();
+    let progress_tel = tel.clone();
+    let upload = session.upload_stream_resumable(stream, state, move |part_state| {
+        checkpoint_manager
+            .check_session()
+            .map_err(checkpoint_error)?;
+        let uploaded = (part_state.next_part_number.saturating_sub(1) as u64)
+            .saturating_mul(part_size)
+            .min(size);
+        let mut next = checkpoint.clone();
+        next[RESUME_STATE_KEY] = serde_json::to_value(part_state)
+            .map_err(|error| QuarkPanError::invalid_argument(error.to_string()))?;
+        checkpoint_manager
+            .checkpoint(&checkpoint_id, next)
+            .map_err(checkpoint_error)?;
+        progress_manager
+            .progress_with_telemetry(&progress_id, uploaded, size, Some(&progress_tel))
+            .map_err(checkpoint_error)?;
+        Ok(())
+    });
+    tokio::pin!(upload);
+    let completed = tokio::select! {
+        biased;
+        _ = token.cancelled() => return Err(err("ABORTED", "上传已取消")),
+        result = &mut upload => result.map_err(map_upload_error)?,
+    };
+    manager.check_session()?;
+    complete_upload(
+        manager,
+        id,
+        &completed.fid,
+        size,
+        completed.rapid_upload,
+        tel,
+    )
+}
+
+fn complete_upload(
+    manager: &TransferManager,
+    id: &str,
+    fid: &str,
+    size: u64,
+    rapid_upload: bool,
+    tel: &Arc<RunTelemetry>,
+) -> Result<()> {
+    tel.rapid_upload
+        .store(rapid_upload, std::sync::atomic::Ordering::Relaxed);
+    tel.size_bytes
+        .store(size, std::sync::atomic::Ordering::Relaxed);
+    manager.update(
+        id,
+        |task| {
+            task.fid = Some(fid.to_owned());
+        },
+        false,
+    )?;
+    manager.progress_with_telemetry(id, size, size, Some(tel))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manager::{fixture, now};
+    use serde_json::json;
+    use std::{
+        io::Write as _,
+        net::TcpListener,
+        thread,
+        time::Duration,
+    };
+
+    #[test]
+    fn hashes_are_computed_in_one_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.bin");
+        std::fs::write(&path, b"abc").unwrap();
+        let hashes = hash_file_sync(path.to_str().unwrap(), CancellationToken::new()).unwrap();
+        assert_eq!(hashes.size, 3);
+        assert_eq!(hashes.md5, "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(hashes.sha1, "a9993e364706816aba3e25717850c26c9cd0d89d");
+    }
+
+    #[test]
+    fn source_stamp_survives_checkpoint_updates() {
+        let stamp = (3, 123_u128, Some("device:1".into()));
+        let checkpoint = checkpoint_with_source_stamp(
+            &json!({
+                RESUME_KEY: {"stale": true},
+                RESUME_STATE_KEY: {"next_part_number": 2},
+                "attribution": "keep"
+            }),
+            &stamp,
+        );
+        assert_eq!(checkpoint["size"], 3);
+        assert_eq!(checkpoint["modified"], 123);
+        assert_eq!(checkpoint["identity"], "device:1");
+        assert_eq!(checkpoint["attribution"], "keep");
+        assert!(checkpoint.get(RESUME_KEY).is_none());
+        assert!(checkpoint.get(RESUME_STATE_KEY).is_none());
+    }
+
+    #[tokio::test]
+    async fn rapid_upload_updates_task_without_uploading_file_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut bytes = vec![0_u8; 16 * 1024];
+            let read = stream.read(&mut bytes).unwrap();
+            let request = String::from_utf8_lossy(&bytes[..read]);
+            assert!(request.starts_with("POST /1/clouddrive/file/upload/pre"));
+            let response = json!({
+                "status": 200,
+                "code": 0,
+                "message": "ok",
+                "timestamp": 0,
+                "data": {
+                    "finish": true,
+                    "task_id": "",
+                    "upload_id": null,
+                    "auth_info": "",
+                    "upload_url": "",
+                    "obj_key": "",
+                    "fid": "fid-rapid",
+                    "bucket": "",
+                    "format_type": "",
+                    "auth_info_expried": 0,
+                    "callback": {"callbackUrl": "", "callbackBody": ""}
+                },
+                "metadata": {"part_size": 0, "part_thread": 0}
+            })
+            .to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response.len(),
+                response
+            )
+            .unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, id) = fixture(dir.path());
+        let source = dir.path().join("rapid.bin");
+        std::fs::write(&source, b"abc").unwrap();
+        manager
+            .update(
+                &id,
+                |task| {
+                    task.kind = "upload".into();
+                    task.name = "rapid.bin".into();
+                    task.size = 3;
+                    task.size_known = true;
+                    task.status = "running".into();
+                    task.local_path = Some(source.to_string_lossy().into_owned());
+                    task.pdir_fid = Some("parent-fid".into());
+                    task.created_at = now();
+                    task.updated_at = now();
+                },
+                true,
+            )
+            .unwrap();
+        let telemetry = RunTelemetry::new(1, 1, false);
+        run_upload_with_base(
+            &manager,
+            &id,
+            &CancellationToken::new(),
+            &telemetry,
+            Some(&format!("http://{address}")),
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+
+        let task = manager.task(&id).unwrap();
+        assert_eq!(task.fid.as_deref(), Some("fid-rapid"));
+        assert_eq!(
+            telemetry
+                .rapid_upload
+                .load(std::sync::atomic::Ordering::Relaxed),
+            true
+        );
+    }
+}
