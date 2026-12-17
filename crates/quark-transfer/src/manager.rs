@@ -843,6 +843,7 @@ pub(crate) struct Inner {
     persist_seq: AtomicU64,
     persisted_seq: AtomicU64,
     pending_sidecar_cleanups: Mutex<Vec<(u64, String)>>,
+    download_cleanups: Mutex<HashMap<String, usize>>,
     fresh_upload_dirs: Mutex<HashMap<(u64, String), HashSet<String>>>,
     next_prep_id: AtomicU64,
     upload_prep: Mutex<UploadPrepState>,
@@ -862,6 +863,24 @@ pub(crate) struct Inner {
 pub struct TransferManager {
     pub(crate) inner: Arc<Inner>,
     expected_generation: Option<u64>,
+}
+struct DownloadCleanupRegistration {
+    manager: TransferManager,
+    id: String,
+}
+impl Drop for DownloadCleanupRegistration {
+    fn drop(&mut self) {
+        {
+            let mut cleanups = self.manager.inner.download_cleanups.lock().unwrap();
+            if let Some(count) = cleanups.get_mut(&self.id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    cleanups.remove(&self.id);
+                }
+            }
+        }
+        self.manager.notify_scheduler();
+    }
 }
 
 pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -1525,6 +1544,34 @@ fn reset_download_checkpoint(task: &mut Task) {
 }
 
 impl TransferManager {
+    fn queue_download_cleanup(&self, task: Task) {
+        if !crate::motrix::is_motrix_task(&task)
+            || task
+                .checkpoint
+                .get("motrixTaskId")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+        {
+            return;
+        }
+        let id = task.id.clone();
+        *self
+            .inner
+            .download_cleanups
+            .lock()
+            .unwrap()
+            .entry(id.clone())
+            .or_default() += 1;
+        let registration = DownloadCleanupRegistration {
+            manager: self.clone(),
+            id: id.clone(),
+        };
+        tokio::spawn(async move {
+            let _registration = registration;
+            let _ = cleanup_download_backend(&task).await;
+        });
+    }
+
     pub fn open(core: Core) -> Result<Self> {
         let path = core.profile_dir().join("transfer-tasks.json");
         let checkpoint_dir = core.profile_dir().join("transfer-checkpoints");
@@ -1606,6 +1653,7 @@ impl TransferManager {
                 persist_seq: AtomicU64::new(initial_seq),
                 persisted_seq: AtomicU64::new(0),
                 pending_sidecar_cleanups: Mutex::new(Vec::new()),
+                download_cleanups: Mutex::new(HashMap::new()),
                 fresh_upload_dirs: Mutex::new(HashMap::new()),
                 next_prep_id: AtomicU64::new(0),
                 upload_prep: Mutex::new(UploadPrepState::default()),
@@ -2411,6 +2459,14 @@ impl TransferManager {
             .values()
             .filter(|worker| worker.kind == "download" && worker.is_large_download)
             .count();
+        let cleanup_ids: HashSet<String> = self
+            .inner
+            .download_cleanups
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
         let queue_depth = tasks.len();
         let upload_base_limit = settings["uploadConcurrency"].as_u64().unwrap_or(2).max(1) as usize;
         let upload_small_limit = small_upload_concurrency_limit(upload_base_limit);
@@ -2434,6 +2490,9 @@ impl TransferManager {
                 account_changes = true;
             }
             if active.contains_key(&task.id) {
+                continue;
+            }
+            if cleanup_ids.contains(&task.id) {
                 continue;
             }
             let (limit, is_large_upload, is_large_download) = if task.kind == "upload" {
@@ -3292,67 +3351,71 @@ impl TransferManager {
         Ok(())
     }
     async fn stop_task(&self, id: &str, cancel: bool) -> Result<()> {
-        let (kind, worker, mut persisted) = {
-            let _control = self.inner.controls.lock().await;
-            let (kind, applied) = {
-                let mut tasks = self.inner.tasks.lock().unwrap();
-                let Some(t) = tasks.iter_mut().find(|t| t.id == id) else {
-                    return Ok(());
-                };
-                if t.status == "done" {
-                    return Ok(());
-                }
-                let applied = t.status != "canceled";
-                if applied {
-                    t.status = if cancel { "canceled" } else { "paused" }.into();
-                    if cancel {
-                        t.share_context = None;
-                    }
-                    t.speed = 0;
-                    t.eta = -1;
-                    t.updated_at = now();
-                    t.view_revision = self.next_revision();
-                }
-                (t.kind.clone(), applied)
+        let control = self.inner.controls.lock().await;
+        let (kind, worker) = {
+            let mut tasks = self.inner.tasks.lock().unwrap();
+            let Some(t) = tasks.iter_mut().find(|t| t.id == id) else {
+                return Ok(());
             };
-            // Signal the worker before touching the queue file. A storage error
-            // must not leave a task writing data after a pause or cancel.
-            let worker = self.cancel_worker(id);
-            let persisted = if applied {
-                self.flush_control_change().await
-            } else {
-                Ok(())
-            };
-            (kind, worker, persisted)
+            let target = if cancel { "canceled" } else { "paused" };
+            if t.status == "done" || t.status == target {
+                return Ok(());
+            }
+            t.status = target.into();
+            if cancel {
+                t.share_context = None;
+            }
+            t.speed = 0;
+            t.eta = -1;
+            t.updated_at = now();
+            t.view_revision = self.next_revision();
+            (t.kind.clone(), self.cancel_worker(id))
         };
+
+        if !cancel {
+            // Pause persists immediately, then lets the worker observe the
+            // cancellation token and shut down. Other controls remain serialized.
+            let persisted = self.flush_control_change().await;
+            drop(control);
+            if let Some(done) = worker {
+                self.wait_for_worker(id, done).await;
+            }
+            return persisted;
+        }
+
+        // Keep controls serialized until the old worker is gone and the final
+        // canceled checkpoint is durable. This prevents a retry from starting
+        // between status publication and checkpoint cleanup.
         if let Some(done) = worker {
             self.wait_for_worker(id, done).await;
         }
-        if cancel {
-            let _control = self.inner.controls.lock().await;
-            if let Ok(t) = self.task(id) {
-                if t.status == "canceled" {
-                    if kind == "download" {
-                        cleanup_download_backend(&t).await?;
-                    }
-                    let manager = self.clone();
-                    let task_id = id.to_owned();
-                    let cleared = tokio::task::spawn_blocking(move || {
-                        manager.update_durable(&task_id, |task| {
-                            reset_download_checkpoint(task);
-                        })
-                    })
-                    .await
-                    .map_err(|_| err("LOCAL_IO", "保存已取消任务状态失败"))?;
-                    cleared?;
-                    self.remove_checkpoint_sidecar(id);
-                    if persisted.is_err() {
-                        persisted = Ok(());
-                    }
-                }
-            }
+        let task = self.task(id)?;
+        if task.status != "canceled" {
+            return Ok(());
         }
-        persisted?;
+        let motrix_cleanup = if kind == "download" && crate::motrix::is_motrix_task(&task) {
+            Some(task.clone())
+        } else {
+            None
+        };
+        if kind == "download" && motrix_cleanup.is_none() {
+            cleanup_download_backend(&task).await?;
+        }
+        let manager = self.clone();
+        let task_id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            manager.update_durable(&task_id, reset_download_checkpoint)
+        })
+        .await
+        .map_err(|_| err("LOCAL_IO", "保存已取消任务状态失败"))??;
+        self.remove_checkpoint_sidecar(id);
+        if let Some(task) = motrix_cleanup {
+            // Motrix task removal can wait on Aria2 and deleting a large partial
+            // file. Run it off the control path; the scheduler will not dispatch
+            // this task again until its old remote task has finished cleaning up.
+            self.queue_download_cleanup(task);
+        }
+        drop(control);
         Ok(())
     }
     async fn requeue_task(&self, id: &str, retry: bool, rate_limit_bps: Option<u64>) -> Result<()> {
@@ -5282,4 +5345,45 @@ async fn canceled_motrix_download_keeps_admission_backend_when_retried() {
     assert_eq!(retried.status, "pending");
     assert_eq!(retried.checkpoint, json!({"downloadBackend": "motrix"}));
     assert!(crate::motrix::is_motrix_task(&retried));
+}
+
+#[tokio::test]
+async fn pending_motrix_cleanup_keeps_retry_pending_until_cleanup_finishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::open_no_proxy(dir.path().join("profile")).unwrap();
+    core.replace_cookies(json!([{
+        "name": "fixture",
+        "value": "synthetic",
+        "domain": "quark.cn"
+    }]))
+    .unwrap();
+    core.set_settings(json!({"downloadBackend": "motrix"}))
+        .unwrap();
+    let manager = TransferManager::open(core).unwrap();
+    let ids = manager
+        .call(
+            "transfer.download",
+            json!({
+                "fids": ["personal"],
+                "localDir": dir.path(),
+                "names": ["personal.bin"],
+                "sizes": [12]
+            }),
+        )
+        .await
+        .unwrap();
+    let id = ids[0].as_str().unwrap().to_owned();
+    manager
+        .inner
+        .download_cleanups
+        .lock()
+        .unwrap()
+        .insert(id.clone(), 1);
+
+    manager.pump();
+    assert_eq!(manager.task(&id).unwrap().status, "pending");
+
+    manager.inner.download_cleanups.lock().unwrap().remove(&id);
+    manager.pump();
+    assert_eq!(manager.task(&id).unwrap().status, "running");
 }

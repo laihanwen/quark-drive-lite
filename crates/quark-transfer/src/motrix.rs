@@ -4,6 +4,7 @@ use crate::manager::{err, Result, RunTelemetry, Task, TransferManager};
 use serde_json::{json, Value};
 use std::{
     env, fs,
+    future::Future,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -200,6 +201,38 @@ fn download_add_params(
     })
 }
 
+async fn unless_cancelled<F, T>(
+    future: F,
+    token: &CancellationToken,
+) -> Option<Result<T>>
+where
+    F: Future<Output = Result<T>>,
+{
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => None,
+        output = future => Some(output),
+    }
+}
+
+async fn stop_download(
+    client: &MotrixClient,
+    manager: &TransferManager,
+    id: &str,
+    remote_id: Option<&str>,
+) -> Result<()> {
+    if manager
+        .task(id)
+        .ok()
+        .is_some_and(|task| task.status == "paused")
+    {
+        if let Some(remote_id) = remote_id {
+            client.task_pause(remote_id).await?;
+        }
+    }
+    Err(err("MOTRIX_STOPPED", "Motrix 下载已停止"))
+}
+
 pub(crate) async fn run_download(
     manager: &TransferManager,
     id: &str,
@@ -262,7 +295,11 @@ pub(crate) async fn run_download(
     let mut snapshot = None;
     let mut remote_id = existing_id.clone();
     if let Some(existing) = existing_id.as_deref() {
-        match client.task_get(existing).await? {
+        let current = match unless_cancelled(client.task_get(existing), token).await {
+            Some(result) => result?,
+            None => return stop_download(&client, manager, id, Some(existing)).await,
+        };
+        match current {
             Some(current)
                 if current["status"].as_str() != Some("error")
                     && current["status"].as_str() != Some("completed") =>
@@ -292,7 +329,15 @@ pub(crate) async fn run_download(
 
     if snapshot.is_none() {
         manager.checkpoint(id, Value::Object(checkpoint.clone()))?;
-        let handoff = manager.inner.core.download_handoff(generation, fid).await?;
+        let handoff = match unless_cancelled(
+            manager.inner.core.download_handoff(generation, fid),
+            token,
+        )
+        .await
+        {
+            Some(result) => result?,
+            None => return stop_download(&client, manager, id, None).await,
+        };
         if let Some(size) = handoff.size {
             manager.update(
                 id,
@@ -331,14 +376,7 @@ pub(crate) async fn run_download(
     let mut snapshot = snapshot.ok_or_else(|| err("MOTRIX_PROTOCOL", "Motrix 任务快照缺失"))?;
     loop {
         if token.is_cancelled() {
-            if manager
-                .task(id)
-                .ok()
-                .is_some_and(|task| task.status == "paused")
-            {
-                client.task_pause(&remote_id).await?;
-            }
-            return Err(err("MOTRIX_STOPPED", "Motrix 下载已停止"));
+            return stop_download(&client, manager, id, Some(&remote_id)).await;
         }
         update_progress(manager, id, tel, &snapshot)?;
         match snapshot["status"].as_str().unwrap_or("") {
@@ -381,11 +419,16 @@ pub(crate) async fn run_download(
             "queued" | "fetching_metadata" | "downloading" | "finalizing" | "seeding" => {}
             _ => return Err(err("MOTRIX_PROTOCOL", "Motrix 返回了未知任务状态")),
         }
-        tokio::time::sleep(POLL_INTERVAL).await;
-        snapshot = client
-            .task_get(&remote_id)
-            .await?
-            .ok_or_else(|| err("MOTRIX_NOT_FOUND", "Motrix 中的下载任务已不存在"))?;
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => continue,
+            _ = tokio::time::sleep(POLL_INTERVAL) => {}
+        }
+        snapshot = match unless_cancelled(client.task_get(&remote_id), token).await {
+            Some(result) => result?
+                .ok_or_else(|| err("MOTRIX_NOT_FOUND", "Motrix 中的下载任务已不存在"))?,
+            None => continue,
+        };
     }
 }
 
@@ -661,5 +704,18 @@ mod tests {
             let (_, authorization, _) = rx.recv().unwrap();
             assert_eq!(authorization, "Bearer synthetic-local-token");
         }
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_a_pending_mdxp_future_immediately() {
+        let token = CancellationToken::new();
+        token.cancel();
+        let result = tokio::time::timeout(
+            Duration::from_millis(100),
+            unless_cancelled(std::future::pending::<Result<()>>(), &token),
+        )
+        .await
+        .expect("cancellation must not wait for an outstanding MDXP request");
+        assert!(result.is_none());
     }
 }
