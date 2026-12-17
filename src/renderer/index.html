@@ -622,6 +622,19 @@
 
         <div class="setrow">
           <div class="setlabel">
+            <div class="setname">下载后端</div>
+            <div class="sethint">可选择内置引擎或本机 Motrix 2。Motrix 模式仅用于普通个人文件，并会把临时直链和必要请求头交给本机 Motrix；快传与分享直下仍使用原后端。</div>
+          </div>
+          <div class="setcontrol">
+            <select id="set-download-backend" class="input" aria-label="下载后端">
+              <option value="builtin">内置引擎（默认）</option>
+              <option value="motrix">Motrix 2（实验）</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="setrow">
+          <div class="setlabel">
             <div class="setname setname-badge">
               <span>下载通道</span>
               <span class="beta-badge">Beta</span>

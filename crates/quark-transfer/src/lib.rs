@@ -5,6 +5,7 @@
 //! proprietary core transfer engine (`engine_private/`).
 
 mod manager;
+mod motrix;
 mod protocol;
 
 #[cfg(feature = "proprietary-engine")]

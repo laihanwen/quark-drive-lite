@@ -234,7 +234,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     window.__fixtureEmit = (name, payload) => (window.__fixtureListeners[name] || []).forEach(cb => cb({payload:structuredClone(payload)}));
     window.__fixture = {
       account:{loggedIn:true,expired:false,nickname:'Fixture',userId:'fixture-user'},
-      settings:{downloadDir:'/fixture',askDownloadDir:false,uploadConcurrency:2,downloadConcurrency:2,downloadParallel:16,downloadStrategy:'auto',downloadChannel:'standard',uploadPartConcurrency:3,theme:'light',aiBetaEnabled:false,serverOptIn:hubBeforeAuth,serverPrompted:true,tutorialSeen:true},
+      settings:{downloadDir:'/fixture',askDownloadDir:false,uploadConcurrency:2,downloadConcurrency:2,downloadParallel:16,downloadStrategy:'auto',downloadBackend:'builtin',downloadChannel:'standard',uploadPartConcurrency:3,theme:'light',aiBetaEnabled:false,serverOptIn:hubBeforeAuth,serverPrompted:true,tutorialSeen:true},
       tasks:[], names:{}, serial:0, customSaveDir:null, deltaTransfers: deltaTransfersOnBoot,
       hubLatest:{
         ok:true,hasUpdate:true,currentVersion:'1.0.0',latestVersion:'1.0.1',
@@ -893,14 +893,15 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await click('[data-view="settings"]');
     assert.equal(await evaluate('document.getElementById("set-up-part").value'), '3');
     assert.equal(await evaluate('document.getElementById("set-down-strategy").value'), 'auto');
+    assert.equal(await evaluate('document.getElementById("set-download-backend").value'), 'builtin');
     assert.equal(await evaluate('document.getElementById("manual-download-parallel").hidden'), true);
     assert.equal(await evaluate('document.getElementById("set-metadata-timeout").value'), '6');
-    for (const [id, value] of [['set-up-part', '5'], ['set-down-parallel', '12'], ['set-down-strategy', 'parallel'], ['set-metadata-timeout', '0']]) {
+    for (const [id, value] of [['set-up-part', '5'], ['set-down-parallel', '12'], ['set-down-strategy', 'parallel'], ['set-download-backend', 'motrix'], ['set-metadata-timeout', '0']]) {
       await evaluate('document.getElementById(' + JSON.stringify(id) + ').value=' + JSON.stringify(value) + ';document.getElementById(' + JSON.stringify(id) + ').dispatchEvent(new Event("change",{bubbles:true}))');
     }
     await until('!document.getElementById("manual-download-parallel").hidden', 'manual limits only in parallel mode');
     await click('[data-theme="dark"].seg');
-    await until('__fixture.settings.uploadPartConcurrency===5 && __fixture.settings.downloadParallel===12 && __fixture.settings.downloadStrategy==="parallel" && __fixture.settings.backgroundMetadataTimeoutSeconds===0 && document.documentElement.dataset.theme==="dark"', 'settings saved');
+    await until('__fixture.settings.uploadPartConcurrency===5 && __fixture.settings.downloadParallel===12 && __fixture.settings.downloadStrategy==="parallel" && __fixture.settings.downloadBackend==="motrix" && __fixture.settings.backgroundMetadataTimeoutSeconds===0 && document.documentElement.dataset.theme==="dark"', 'settings saved');
     await click('[data-view="files"]');
   });
 

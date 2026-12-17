@@ -73,6 +73,16 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// A short-lived download request snapshot for an external downloader.
+///
+/// `headers` contains sensitive request data (including an account Cookie) and
+/// is deliberately neither serializable nor printable.
+pub struct DownloadHandoff {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub size: Option<u64>,
+}
+
 fn fresh_binding() -> String {
     use rand::RngCore;
     let mut bytes = [0u8; 32];
@@ -717,6 +727,28 @@ impl Core {
         self.request(generation, Method::POST, path, &[], Some(body))
             .await
     }
+
+    /// Mint a short-lived download URL together with the exact Cookie snapshot
+    /// that signed it. This is intended for an external downloader running on
+    /// the same machine. Never serialize or log the returned request headers.
+    pub async fn download_handoff(&self, generation: u64, fid: &str) -> Result<DownloadHandoff> {
+        if fid.trim().is_empty() {
+            return Err(Error::new("INVALID_ARG", "缺少下载文件标识"));
+        }
+        self.ensure_session(generation)?;
+        let url = api_url("/1/clouddrive/file/download", &[])?;
+        let (envelope, cookie) = self
+            .request_once_with_cookie(
+                generation,
+                Method::POST,
+                url,
+                Some(&json!({"fids": [fid]})),
+                Duration::from_secs(30),
+            )
+            .await?;
+        parse_download_handoff(&envelope, &cookie)
+    }
+
     async fn member_info(&self, generation: u64, timeout: Option<Duration>) -> Result<Value> {
         self.share_member_request(generation, timeout.is_some(), || async move {
             let query = [
@@ -942,6 +974,19 @@ impl Core {
         body: Option<&Value>,
         timeout: Duration,
     ) -> Result<Value> {
+        self.request_once_with_cookie(generation, method, url, body, timeout)
+            .await
+            .map(|(envelope, _)| envelope)
+    }
+
+    async fn request_once_with_cookie(
+        &self,
+        generation: u64,
+        method: Method,
+        url: Url,
+        body: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<(Value, String)> {
         let cookie = {
             let state = self.lock_state();
             if state.session_generation != generation {
@@ -1032,7 +1077,7 @@ impl Core {
         if scoped_download && !set_cookies.is_empty() {
             merge_cookies()?;
         }
-        Ok(env)
+        Ok((env, cookie))
     }
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
         match method {
@@ -2050,6 +2095,42 @@ fn api_url(path: &str, query: &[(&str, String)]) -> Result<Url> {
     }
     Ok(url)
 }
+
+fn parse_download_handoff(envelope: &Value, cookie: &str) -> Result<DownloadHandoff> {
+    let item = envelope["data"]
+        .as_array()
+        .and_then(|items| items.first())
+        .or_else(|| envelope["data"].as_object().map(|_| &envelope["data"]))
+        .ok_or_else(|| Error::new("SERVER", "服务端未返回下载信息"))?;
+    let raw = item["download_url"]
+        .as_str()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| Error::new("SERVER", "服务端未返回下载地址"))?;
+    let parsed = Url::parse(raw).map_err(|_| Error::new("SERVER", "下载地址格式无效"))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(Error::new("SERVER", "下载地址格式无效"));
+    }
+    let size = item["size"]
+        .as_u64()
+        .or_else(|| item["size"].as_str().and_then(|value| value.parse().ok()))
+        .filter(|size| *size > 0);
+    let mut headers = Vec::with_capacity(3);
+    if !cookie.is_empty() {
+        headers.push(("Cookie".to_owned(), cookie.to_owned()));
+    }
+    headers.push(("Referer".to_owned(), "https://pan.quark.cn/".to_owned()));
+    headers.push(("User-Agent".to_owned(), USER_AGENT.to_owned()));
+    Ok(DownloadHandoff {
+        url: raw.to_owned(),
+        headers,
+        size,
+    })
+}
+
 fn network_error(e: reqwest::Error) -> Error {
     // reqwest::Error may include signed URLs; never propagate its Display string.
     if e.is_timeout() {
@@ -2859,4 +2940,83 @@ async fn stale_write_generation_is_rejected_before_any_cloud_request() {
         let args = json!({"_expectedSessionGeneration":old});
         assert_eq!(core.call(method, args).await.unwrap_err().code, "ABORTED", "{method}");
     }
+}
+
+#[test]
+fn download_handoff_keeps_only_a_validated_url_and_matching_request_headers() {
+    let envelope = json!({
+        "status": 200,
+        "code": 0,
+        "data": [{
+            "download_url": "https://cdn.example.test/file?sign=synthetic",
+            "size": "4096"
+        }]
+    });
+    let handoff = parse_download_handoff(&envelope, "__pus=synthetic").unwrap();
+    assert_eq!(handoff.url, "https://cdn.example.test/file?sign=synthetic");
+    assert_eq!(handoff.size, Some(4096));
+    assert!(handoff.headers.iter().any(|(name, value)| {
+        name == "Cookie" && value == "__pus=synthetic"
+    }));
+    assert!(handoff.headers.iter().any(|(name, value)| {
+        name == "Referer" && value == "https://pan.quark.cn/"
+    }));
+    assert!(handoff.headers.iter().any(|(name, _)| name == "User-Agent"));
+
+    let forbidden = json!({
+        "data": [{"download_url": "file:///tmp/synthetic", "size": 1}]
+    });
+    assert_eq!(
+        parse_download_handoff(&forbidden, "").err().unwrap().code,
+        "SERVER"
+    );
+}
+
+#[tokio::test]
+async fn request_cookie_snapshot_is_not_replaced_by_response_rotation() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::open_no_proxy(dir.path()).unwrap();
+    core.replace_cookies(json!([{
+        "name": "__puus",
+        "value": "before-rotation",
+        "domain": "quark.cn",
+        "path": "/"
+    }]))
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/1/clouddrive/file/download",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = [0u8; 8192];
+        assert!(socket.read(&mut request).unwrap() > 0);
+        let body = r#"{"status":200,"code":0,"data":[]}"#;
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nSet-Cookie: __puus=after-rotation; Domain=.quark.cn; Path=/\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+    });
+    let (_, cookie) = core
+        .request_once_with_cookie(
+            core.session_generation(),
+            Method::POST,
+            url,
+            Some(&json!({"fids": ["synthetic"]})),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+    worker.join().unwrap();
+    assert!(cookie.contains("__puus=before-rotation"));
+    assert!(!cookie.contains("after-rotation"));
+    assert!(core.cookie_header().contains("__puus=after-rotation"));
 }

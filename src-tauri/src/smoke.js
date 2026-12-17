@@ -104,9 +104,9 @@
     let consentError;
     try { await window.qk.settings.set({telemetryOptIn:true}); } catch (error) { consentError = error.code; }
     check('generic settings cannot bypass the author server consent', !!consentError && (await window.qk.settings.get()).telemetryOptIn === false);
-    const changed = await window.qk.settings.set({theme: 'dark', downloadParallel: 48, askDownloadDir: true});
-    check('Rust settings persist relaxed limits', changed.theme === 'dark' && changed.downloadParallel === 48 && changed.askDownloadDir === true && (await window.qk.settings.get()).downloadParallel === 48);
-    await window.qk.settings.set({theme: settings.theme, downloadParallel: settings.downloadParallel, askDownloadDir: settings.askDownloadDir});
+    const changed = await window.qk.settings.set({theme: 'dark', downloadParallel: 48, askDownloadDir: true, downloadBackend: 'motrix'});
+    check('Rust settings persist relaxed limits', changed.theme === 'dark' && changed.downloadParallel === 48 && changed.askDownloadDir === true && changed.downloadBackend === 'motrix' && (await window.qk.settings.get()).downloadParallel === 48);
+    await window.qk.settings.set({theme: settings.theme, downloadParallel: settings.downloadParallel, askDownloadDir: settings.askDownloadDir, downloadBackend: settings.downloadBackend});
     const auth = await window.qk.auth.status();
     check('Rust auth status', typeof auth.loggedIn === 'boolean');
     const tasks = await window.qk.transfer.list();

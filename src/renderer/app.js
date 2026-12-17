@@ -67,6 +67,7 @@
       downloadParallel: 16,
       downloadStrategy: 'auto',
       downloadChannel: 'standard',
+      downloadBackend: 'builtin',
       backgroundMetadataTimeoutSeconds: 6,
       uploadPartConcurrency: 4,
       theme: 'light',
@@ -6758,6 +6759,7 @@
           backgroundMetadataTimeoutSeconds: s.backgroundMetadataTimeoutSeconds == null ? 6 : minInt(s.backgroundMetadataTimeoutSeconds, 0, 6),
           downloadStrategy: ['auto', 'sequential', 'parallel'].indexOf(s.downloadStrategy) >= 0 ? s.downloadStrategy : 'auto',
           downloadChannel: s.downloadChannel === 'fast' ? 'fast' : 'standard',
+          downloadBackend: s.downloadBackend === 'motrix' ? 'motrix' : 'builtin',
           uploadPartConcurrency: Math.max(1, Number(s.uploadPartConcurrency) || 4),
           theme: s.theme === 'dark' ? 'dark' : 'light',
           aiBetaEnabled: s.aiBetaEnabled === true,
@@ -6859,6 +6861,7 @@
     if (el.upPart) el.upPart.value = state.settings.uploadPartConcurrency;
     if (el.downParallel) el.downParallel.value = state.settings.downloadParallel;
     if (el.downStrategy) el.downStrategy.value = state.settings.downloadStrategy;
+    if (el.downBackend) el.downBackend.value = state.settings.downloadBackend;
     renderDownloadChannel();
     var manualParallel = $('manual-download-parallel');
     if (manualParallel) manualParallel.hidden = state.settings.downloadStrategy !== 'parallel';
@@ -8363,6 +8366,9 @@
     if (el.downStrategy) el.downStrategy.addEventListener('change', function () {
       saveSettings({ downloadStrategy: el.downStrategy.value });
     });
+    if (el.downBackend) el.downBackend.addEventListener('change', function () {
+      saveSettings({ downloadBackend: el.downBackend.value === 'motrix' ? 'motrix' : 'builtin' });
+    });
     if (el.downChannel) el.downChannel.addEventListener('change', function () { selectDownloadChannel(el.downChannel.value); });
     if (el.btnSwitchStandard) el.btnSwitchStandard.addEventListener('click', function () { selectDownloadChannel('standard'); });
     if (el.btnQrLogin2) el.btnQrLogin2.addEventListener('click', doQrLogin);
@@ -8883,6 +8889,7 @@
     el.metadataTimeout = $('set-metadata-timeout');
     el.downStrategy = $('set-down-strategy');
     el.downChannel = $('set-down-channel');
+    el.downBackend = $('set-download-backend');
     el.transferFastBanner = $('transfer-fast-banner');
     el.transferFastBannerText = $('transfer-fast-banner-text');
     el.btnSwitchStandard = $('btn-switch-standard');

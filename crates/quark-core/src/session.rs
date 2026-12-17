@@ -526,6 +526,7 @@ pub(crate) fn settings(doc: &Value) -> Value {
             "uploadConcurrency":3,
             "downloadConcurrency":2,
             "downloadChannel":"standard",
+            "downloadBackend":"builtin",
             "downloadParallel":16,
             "backgroundMetadataTimeoutSeconds":6,
             "downloadStrategy":"auto",
@@ -599,6 +600,13 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
         .filter(|s| ["fast", "standard"].contains(s))
     {
         base["downloadChannel"] = json!(ch);
+    }
+    if let Some(backend) = p
+        .get("downloadBackend")
+        .and_then(Value::as_str)
+        .filter(|s| ["builtin", "motrix"].contains(s))
+    {
+        base["downloadBackend"] = json!(backend);
     }
     if let Some(theme) = p.get("theme") {
         base["theme"] = json!(if theme == "dark" { "dark" } else { "light" });
@@ -908,12 +916,17 @@ mod tests {
         assert_eq!(defaults["uploadConcurrency"], 3);
         assert_eq!(defaults["uploadPartConcurrency"], 4);
         assert_eq!(defaults["downloadChannel"], "standard");
+        assert_eq!(defaults["downloadBackend"], "builtin");
         assert_eq!(defaults["downloadStrategy"], "auto");
         let patched = merge_settings(defaults, json!({"downloadStrategy":"parallel"}));
         assert_eq!(patched["downloadStrategy"], "parallel");
         assert_eq!(
-            merge_settings(patched, json!({"downloadStrategy":"arbitrary"}))["downloadStrategy"],
+            merge_settings(patched.clone(), json!({"downloadStrategy":"arbitrary"}))["downloadStrategy"],
             "parallel"
+        );
+        assert_eq!(
+            merge_settings(patched, json!({"downloadBackend":"motrix"}))["downloadBackend"],
+            "motrix"
         );
         let mut account = json!({"userId":""});
         merge_user_info(

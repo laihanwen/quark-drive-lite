@@ -1505,6 +1505,14 @@ fn compute_transfer_summary(tasks: &[Task]) -> Value {
     })
 }
 
+async fn cleanup_download_backend(task: &Task) -> Result<()> {
+    if crate::motrix::is_motrix_task(task) {
+        crate::motrix::cleanup_download(task).await
+    } else {
+        crate::engine::cleanup_download(task).await
+    }
+}
+
 impl TransferManager {
     pub fn open(core: Core) -> Result<Self> {
         let path = core.profile_dir().join("transfer-tasks.json");
@@ -2494,6 +2502,11 @@ impl TransferManager {
                 };
                 let result = if kind == "upload" {
                     crate::engine::run_upload(&manager, &id, &token, &tel).await
+                } else if manager
+                    .task(&id)
+                    .is_ok_and(|task| crate::motrix::is_motrix_task(&task))
+                {
+                    crate::motrix::run_download(&manager, &id, &token, &tel).await
                 } else {
                     crate::engine::run_download(&manager, &id, &token, &tel).await
                 };
@@ -2983,6 +2996,9 @@ impl TransferManager {
                         };
                         let name =
                             crate::protocol::safe_name(params["names"][index].as_str().unwrap_or(value));
+                        let use_motrix =
+                            settings["downloadBackend"].as_str() == Some("motrix")
+                                && share_context.is_none();
                         let seeded_size_opt = params["sizes"].get(index).and_then(Value::as_u64);
                         let explicit_known = params["sizeKnowns"].get(index).and_then(Value::as_bool);
                         let seeded_size = seeded_size_opt.unwrap_or(0);
@@ -3009,15 +3025,22 @@ impl TransferManager {
                             error_code: None,
                             speed: 0,
                             eta: -1,
-                            checkpoint: json!({}),
+                            checkpoint: if use_motrix {
+                                json!({"downloadBackend":"motrix"})
+                            } else {
+                                json!({})
+                            },
                             account_key: Some(account_key.clone()),
                             account_uid: account_uid.clone(),
                             rate_limit_bps: rate_limit,
                             share_context,
                             was_share,
-                            self_delivery: (!was_share && settings["downloadChannel"] == "fast"
-                                && params["sendToSelf"] == true && !(size_known && seeded_size == 0))
-                                .then(|| "new".to_owned()),
+                            self_delivery: (!use_motrix
+                                && !was_share
+                                && settings["downloadChannel"] == "fast"
+                                && params["sendToSelf"] == true
+                                && !(size_known && seeded_size == 0))
+                            .then(|| "new".to_owned()),
                             channel: None,
                             fallback_reason: None,
                             sample: None,
@@ -3187,7 +3210,7 @@ impl TransferManager {
         for task in &removed {
             self.remove_checkpoint_sidecar(&task.id);
             if task.kind == "download" && task.status != "done"
-                && crate::engine::cleanup_download(task).await.is_err()
+                && cleanup_download_backend(task).await.is_err()
             {
                 cleanup_failed += 1;
             }
@@ -3299,7 +3322,7 @@ impl TransferManager {
             if let Ok(t) = self.task(id) {
                 if t.status == "canceled" {
                     if kind == "download" {
-                        crate::engine::cleanup_download(&t).await?;
+                        cleanup_download_backend(&t).await?;
                     }
                     let manager = self.clone();
                     let task_id = id.to_owned();
@@ -5145,4 +5168,54 @@ async fn bulk_write_failure_keeps_paused_and_failed_records() {
     let records: Vec<Task> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(records.iter().find(|t| t.id == b).unwrap().status, "pending");
     assert_eq!(records.iter().find(|t| t.id == a).unwrap().status, "paused");
+}
+
+#[tokio::test]
+async fn motrix_backend_is_fixed_at_admission_and_skips_fast_and_share_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::open_no_proxy(dir.path().join("profile")).unwrap();
+    core.replace_cookies(json!([{
+        "name": "fixture",
+        "value": "synthetic",
+        "domain": "quark.cn"
+    }]))
+    .unwrap();
+    core.set_settings(json!({"downloadBackend":"motrix"}))
+        .unwrap();
+    let manager = TransferManager::open(core).unwrap();
+    manager.inner.started.store(true, Ordering::SeqCst);
+
+    let ids = manager
+        .call(
+            "transfer.download",
+            json!({
+                "fids": ["personal"],
+                "localDir": dir.path(),
+                "names": ["personal.bin"],
+                "sizes": [12]
+            }),
+        )
+        .await
+        .unwrap();
+    let personal = manager.task(ids[0].as_str().unwrap()).unwrap();
+    assert_eq!(personal.checkpoint["downloadBackend"], "motrix");
+    assert!(personal.self_delivery.is_none());
+
+    let ids = manager
+        .call(
+            "transfer.download",
+            json!({
+                "fids": ["shared"],
+                "fidTokens": ["share-token"],
+                "share": {"pwdId":"pwd", "stoken":"share"},
+                "localDir": dir.path(),
+                "names": ["shared.bin"],
+                "sizes": [12]
+            }),
+        )
+        .await
+        .unwrap();
+    let shared = manager.task(ids[0].as_str().unwrap()).unwrap();
+    assert!(shared.checkpoint.get("downloadBackend").is_none());
+    assert!(shared.was_share);
 }
