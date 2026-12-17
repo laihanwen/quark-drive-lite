@@ -1151,7 +1151,7 @@ mod tests {
         let dir = TempDir::new();
         let state = test_state(dir.path());
         let s = state.call("settings.get", Value::Null).await.unwrap();
-        assert_eq!(s["downloadChannel"], "standard");
+        assert!(s.get("downloadChannel").is_none());
         assert_eq!(s["uploadConcurrency"], 3);
         assert_eq!(s["uploadPartConcurrency"], 4);
     }

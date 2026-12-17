@@ -341,16 +341,6 @@
         </div>
       </div>
 
-      <div class="fast-channel-banner" id="transfer-fast-banner" hidden>
-        <div class="fast-channel-copy">
-          <span class="beta-badge">Beta 测试</span>
-          <span id="transfer-fast-banner-text">快传不可用时自动改用普通通道。</span>
-        </div>
-        <div class="fast-channel-actions">
-          <button type="button" class="btn btn-sm" id="btn-switch-standard">切换到普通通道</button>
-        </div>
-      </div>
-
       <div class="transfer-bar" id="transfer-bar">
         <div class="filter-pills" id="transfer-filters" role="tablist" aria-label="筛选传输状态">
           <button type="button" class="pill active" data-tfilter="all" role="tab" aria-selected="true">全部</button>
@@ -512,10 +502,6 @@
               <span class="setlabel"><span class="setname">云解压悬浮窗</span><span class="sethint">在桌面查看解压进度，完成后直达目标。</span></span>
               <input type="checkbox" role="switch" aria-label="云解压悬浮窗" id="set-float-unarchive">
             </label>
-            <label class="setrow module-row" for="set-fast-self" data-feature="downloadChannel" data-keywords="快传 下载 通道 传输 发给自己">
-              <span class="setlabel"><span class="setname">快传优先</span><span class="sethint">新下载会先发给自己，留下快传记录。失败时自动转普通下载。</span></span>
-              <input type="checkbox" role="switch" aria-label="快传优先" id="set-fast-self">
-            </label>
             <label class="setrow module-row" for="set-sessionKeepalive" data-feature="sessionKeepalive" data-keywords="账号 会话">
               <span class="setlabel"><span class="setname">登录保活</span><span class="sethint">登录后定期检查会话，减少重新登录。</span></span>
               <input type="checkbox" role="switch" aria-label="登录保活" id="set-sessionKeepalive">
@@ -527,7 +513,7 @@
           </section>
         </div>
         <div class="module-empty" id="module-empty" hidden><p>没有符合条件的功能</p><button type="button" class="btn btn-sm" id="module-reset">查看全部</button></div>
-        <p class="module-note">开关自动保存，无需重启。快传优先和登录保活需单独开启。</p>
+        <p class="module-note">开关自动保存，无需重启。登录保活需单独开启。</p>
       </div>
     </section>
 
@@ -623,36 +609,17 @@
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">下载后端</div>
-            <div class="sethint">可选择内置引擎或本机 Motrix 2。Motrix 模式仅用于普通个人文件，并会把临时直链和必要请求头交给本机 Motrix；快传与分享直下仍使用原后端。</div>
+            <div class="sethint">普通个人文件下载固定交给本机 Motrix 2，并把临时直链和必要请求头交给 Motrix。请先启动 Motrix 2。</div>
           </div>
           <div class="setcontrol">
-            <select id="set-download-backend" class="input" aria-label="下载后端">
-              <option value="builtin">内置引擎（默认）</option>
-              <option value="motrix">Motrix 2（实验）</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="setrow">
-          <div class="setlabel">
-            <div class="setname setname-badge">
-              <span>下载通道</span>
-              <span class="beta-badge">Beta</span>
-            </div>
-            <div class="sethint" id="down-channel-hint">新下载会先发给自己，留下快传记录。失败时自动转普通下载。</div>
-          </div>
-          <div class="setcontrol">
-            <select id="set-down-channel" class="input" aria-label="下载通道">
-              <option value="fast">快传优先 · 发给自己</option>
-              <option value="standard">普通下载（默认）</option>
-            </select>
+            <span class="muted">Motrix 2</span>
           </div>
         </div>
 
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">下载策略</div>
-            <div class="sethint">顺序下载对普通与快传通道均使用单连接；自动/并行下载下的连接上限仅作用于普通通道或回退下载（快传通道上限由服务端动态调优）。</div>
+            <div class="sethint">控制 Motrix 单个下载任务的连接数；顺序下载使用单连接。</div>
           </div>
           <div class="setcontrol">
             <select id="set-down-strategy" class="input" aria-label="下载策略">

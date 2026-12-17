@@ -66,8 +66,6 @@
       downloadConcurrency: 2,
       downloadParallel: 16,
       downloadStrategy: 'auto',
-      downloadChannel: 'standard',
-      downloadBackend: 'builtin',
       backgroundMetadataTimeoutSeconds: 6,
       uploadPartConcurrency: 4,
       theme: 'light',
@@ -121,13 +119,11 @@
       shareParseOk: 0,
       shareParseErr: 0,
       shareSaveOk: 0,
-      shareDirectDlOk: 0,
       clipboardAutoDetect: 0
     },
     betaMetrics: {
       qrLoginAttempts: 0,
       qrLoginOk: 0,
-      channelSwitches: 0,
       couponChecks: 0,
       couponConsumes: 0
     },
@@ -674,6 +670,9 @@
     if (code === 'SHARE_DIRECT_FORBIDDEN') {
       return '该分享限制免转存直接下载，请点击「保存到网盘…」后再下载';
     }
+    if (code === 'SHARE_DIRECT_UNSUPPORTED') {
+      return '分享直下已移除，请先保存到网盘后再通过 Motrix 下载';
+    }
     if (code === 'COMMIT_UNCERTAIN') {
       return '上次上传结果未确认，请先检查云盘目录是否已有该文件，再决定是否重新上传';
     }
@@ -1089,14 +1088,6 @@
     } catch (_) {}
   }
 
-  function renderFastChannelBanner() {
-    if (!el.transferFastBanner) return;
-    el.transferFastBanner.hidden = state.settings.downloadChannel !== 'fast' || needsLoginState();
-    if (!el.transferFastBanner.hidden && el.transferFastBannerText) {
-      el.transferFastBannerText.textContent = '快传优先 · 新下载会在「发给自己」留下记录。不可用时自动转普通下载。';
-    }
-  }
-
   async function doLogout() {
     var ok = await confirmDialog({
       title: '退出登录',
@@ -1182,9 +1173,6 @@
     if (!s || typeof s !== 'object') return;
     var previous = state.account;
     state.account = s;
-    if (!s.loggedIn || s.expired || typeof s.fastSelected === 'boolean') {
-      state.settings.downloadChannel = s.loggedIn && !s.expired && s.fastSelected ? 'fast' : 'standard';
-    }
     if (s.expired || !s.loggedIn) stopAutoRefreshLoop(true);
     else if (!autoRefreshTimer && previous && (!previous.loggedIn || previous.expired)) startAutoRefreshLoop();
     var switched = !!(previous && previous.loggedIn && (
@@ -4865,7 +4853,6 @@
         if (!sameAccountSession(account)) break;
         var payload = { fids: [], localDir: dir, names: [], sizes: [] };
         if (account.sessionGeneration != null) payload._expectedSessionGeneration = account.sessionGeneration;
-        if (state.settings.downloadChannel === 'fast') payload.sendToSelf = true;
         var relDirs = [];
         var estimatedBytes = 0;
         do {
@@ -5336,40 +5323,8 @@
     return rest.slice(1).replace(/\\/g, '/');
   }
 
-  var FAST_FALLBACK_LABELS = {
-    cdn_412: '快传节点限流',
-    fast_cdn_412: '快传节点限流',
-    aux_expired: '快传服务拒绝授权',
-    aux_relogin_31004: '旧版快传请求被拒绝（31004）',
-    aux_reauth_pending: '旧版快传未启用',
-    session_scope: '当前网盘会话不适用于快传',
-    fast_not_selected: '当前任务未启用快传',
-    fast_link_err: '快传链接获取失败',
-    fast_state_err: '无法保存快传进度，已停止发送',
-    send_unconfirmed: '未能确认发送结果，已避免重复发送',
-    fast_delivery_unknown: '未确认快传通道',
-    fast_rejected: '快传服务未接受请求',
-    token_err: '未获得快传下载许可',
-    ft_disabled: '快传暂不可用',
-    json_err: '快传返回数据异常',
-    http_err: '快传服务暂不可用',
-    fast_unauthorized: '快传服务拒绝了本次请求',
-    net_err: '快传网络连接失败',
-    fast_limited: '快传服务限流',
-    conv_err: '快传会话暂不可用',
-    no_aux_cred: '缺少快传授权',
-    user_standard: '已选择普通通道',
-    no_fast_cred: '快传授权暂不可用',
-    fast_link_failed: '快传链接获取失败',
-    fast_probe_failed: '快传节点探测失败'
-  };
-
-  function friendlyFallbackReason(reason) {
-    var key = String(reason || '').trim().toLowerCase();
-    return FAST_FALLBACK_LABELS[key] || String(reason || '');
-  }
   function transferRowSig(t) {
-    return [t.status, t.transferred, t.size, t.speed, t.eta, t.error || '', t.errorCode || '', t.attempts || 0, t.name || '', t.localDir || '', !!t.persistenceWarning, t.channel || '', t.fallbackReason || '', t.webDownloadable !== false ? 1 : 0].join('|');
+    return [t.status, t.transferred, t.size, t.speed, t.eta, t.error || '', t.errorCode || '', t.attempts || 0, t.name || '', t.localDir || '', !!t.persistenceWarning, t.webDownloadable !== false ? 1 : 0].join('|');
   }
 
   function createTransferRow(t) {
@@ -5389,9 +5344,6 @@
     tname.title = t.name;
     line1.appendChild(tname);
     line1.appendChild(h('span', 'tdir ' + (t.kind === 'upload' ? 'up' : 'down'), t.kind === 'upload' ? '上传' : '下载'));
-    var tchannel = h('span', 'tchannel', '');
-    tchannel.hidden = true;
-    line1.appendChild(tchannel);
     var tpct = h('span', 'tpct', '');
     line1.appendChild(tpct);
     info.appendChild(line1);
@@ -5427,7 +5379,6 @@
     row._refs = {
       select: select,
       tname: tname,
-      tchannel: tchannel,
       tpct: tpct,
       barFill: barFill,
       stateEl: stateEl,
@@ -5454,26 +5405,6 @@
     }
     var pctLabel = Math.round(pct) + '%';
     if (r.tpct.textContent !== pctLabel) r.tpct.textContent = pctLabel;
-    if (r.tchannel) {
-      if (t.kind === 'download' && t.channel === 'fast') {
-        r.tchannel.hidden = false;
-        r.tchannel.className = 'tchannel tchannel-fast';
-        r.tchannel.textContent = '快传';
-        r.tchannel.title = '当前任务走快传通道';
-      } else if (t.kind === 'download' && t.channel === 'standard' && t.fallbackReason && t.fallbackReason !== 'user_standard' && t.fallbackReason !== 'share_direct') {
-        r.tchannel.hidden = false;
-        r.tchannel.className = 'tchannel tchannel-fallback';
-        r.tchannel.textContent = '已回退普通';
-        r.tchannel.title = '快传暂不可用，已回退普通通道（' + friendlyFallbackReason(t.fallbackReason) + '）';
-      } else if (t.kind === 'download' && t.channel === 'standard') {
-        r.tchannel.hidden = false;
-        r.tchannel.className = 'tchannel tchannel-standard';
-        r.tchannel.textContent = '普通';
-        r.tchannel.title = '当前任务走普通通道';
-      } else {
-        r.tchannel.hidden = true;
-      }
-    }
     var fullTitle = t.name + (t.localDir ? (' — ' + t.localDir) : '');
     if (r.tname.textContent !== t.name) r.tname.textContent = t.name;
     if (r.tname.title !== fullTitle) r.tname.title = fullTitle;
@@ -5688,7 +5619,6 @@
       return;
     }
     state.transfersDirty = false;
-    renderFastChannelBanner();
     var list = state.transfers || [];
     var matching = list.filter(matchTransferFilter);
     var pageCount = Math.max(1, Math.ceil(matching.length / TRANSFER_PAGE_SIZE));
@@ -6151,7 +6081,7 @@
   }
 
   function shareUi() {
-    return getOptional('share', { API, sameAccountSession, sanitizeDownloadSize, shareTaskOrigin, trimMapLimit, maybeOfferCouponBanner, DEFAULT_SORT, ROOT_FID, awaitTask, el,
+    return getOptional('share', { API, sameAccountSession, DEFAULT_SORT, ROOT_FID, awaitTask, el,
       ensureLoggedInForWrite, extractQuarkShareLinks, fmtSize, fmtTime, friendlyErrorMessage, h,
       hasActiveOverlay, icon, iconFor, invalidateDirCache, openOverlay, pickDirDialog,
       refreshQuota, refreshTransfers, reloadCurrent, saveSettings, state, toast });
@@ -6400,7 +6330,6 @@
   }
 
   function selectedFeature(k) {
-    if (k === 'downloadChannel') return (pendingChannel || state.settings.downloadChannel) === 'fast';
     return featurePending.has(k) ? featurePending.get(k).enabled : !!state.settings[k];
   }
 
@@ -6414,11 +6343,7 @@
       if (on) enabled++;
       r.input.checked = on;
       r.input.disabled = presetChanging || !API.has('settings', 'set');
-      if (r.key === 'downloadChannel') {
-        r.input.disabled = r.input.disabled || !canSelectFast();
-        r.hint.textContent = fastHint();
-      }
-      r.row.setAttribute('aria-busy', String(featurePending.has(r.key) || (r.key === 'downloadChannel' && !!pendingChannel)));
+      r.row.setAttribute('aria-busy', String(featurePending.has(r.key)));
       if (r.parent) {
         var help = blocked ? r.help + ' 同时开启「' + r.parentName + '」。' : r.help;
         if (r.hint.textContent !== help) r.hint.textContent = help;
@@ -6430,7 +6355,7 @@
       group.hidden = !Array.from(group.querySelectorAll('.module-row')).some(function (r) { return !r.hidden; });
     });
     $('module-empty').hidden = shown > 0;
-    $('module-count').textContent = (featurePending.size || presetChanging || pendingChannel ? '保存中…' : '已开启 ' + enabled + ' / ' + featureRows.length);
+    $('module-count').textContent = (featurePending.size || presetChanging ? '保存中…' : '已开启 ' + enabled + ' / ' + featureRows.length);
     var mode = pendingPreset || (featurePending.size ? 'custom' : state.settings.featurePreset);
     el.featurePreset.querySelectorAll('[data-preset]').forEach(function (b) {
       b.setAttribute('aria-pressed', String(b.dataset.preset === mode));
@@ -6490,7 +6415,6 @@
         search: (row.closest('.module-group').querySelector('h3').textContent + ' ' + row.textContent + ' ' + row.dataset.keywords).toLowerCase(),
         parent: parent, parentName: related ? related.input.getAttribute('aria-label') : '' });
       input.addEventListener('change', function () {
-        if (key === 'downloadChannel') return selectDownloadChannel(input.checked ? 'fast' : 'standard');
         changeFeature(key, input.checked, parent);
       });
     });
@@ -6641,7 +6565,7 @@
     if (!API.has('app', 'info')) { renderAppVersion(); return; }
     try {
       var info = await API.app.info();
-      if (info && typeof info === 'object') { state.appInfo = info; renderDownloadChannel(); renderModulePanel(); }
+      if (info && typeof info === 'object') { state.appInfo = info; renderModulePanel(); }
       if (info && info.updateRestored) toast('warn', '新版未能启动，已恢复上一版本。');
       if (info && info.updateFailed) toast('warn', '上次更新未能完成，请重试或打开安装包检查。');
     } catch (_) { /* 静默 */ }
@@ -6758,8 +6682,6 @@
           downloadParallel: Math.max(1, Number(s.downloadParallel) || 16),
           backgroundMetadataTimeoutSeconds: s.backgroundMetadataTimeoutSeconds == null ? 6 : minInt(s.backgroundMetadataTimeoutSeconds, 0, 6),
           downloadStrategy: ['auto', 'sequential', 'parallel'].indexOf(s.downloadStrategy) >= 0 ? s.downloadStrategy : 'auto',
-          downloadChannel: s.downloadChannel === 'fast' ? 'fast' : 'standard',
-          downloadBackend: s.downloadBackend === 'motrix' ? 'motrix' : 'builtin',
           uploadPartConcurrency: Math.max(1, Number(s.uploadPartConcurrency) || 4),
           theme: s.theme === 'dark' ? 'dark' : 'light',
           aiBetaEnabled: s.aiBetaEnabled === true,
@@ -6807,51 +6729,6 @@
     renderSettings();
   }
 
-  var pendingChannel = null;
-  function canSelectFast() {
-    return !pendingChannel && !needsLoginState() && !(state.appInfo && state.appInfo.engineKind === 'public-stub');
-  }
-  function fastHint() {
-    if (state.appInfo && state.appInfo.engineKind === 'public-stub') return '此构建未包含传输引擎。';
-    if (needsLoginState()) return '登录网盘后可开启，无需单独登录快传。';
-    return '新下载会先发给自己，留下快传记录。失败时自动转普通下载。';
-  }
-  function renderDownloadChannel() {
-    if (el.downChannel) {
-      el.downChannel.value = pendingChannel || state.settings.downloadChannel || 'standard';
-      el.downChannel.disabled = !canSelectFast();
-      $('down-channel-hint').textContent = fastHint();
-    }
-    if (el.btnSwitchStandard) el.btnSwitchStandard.disabled = !!pendingChannel;
-    renderFastChannelBanner();
-  }
-  async function selectDownloadChannel(channel) {
-    if (!canSelectFast() || channel === state.settings.downloadChannel) {
-      renderDownloadChannel();
-      renderModulePanel();
-      return;
-    }
-    pendingChannel = channel;
-    renderDownloadChannel();
-    renderModulePanel();
-    var account = state.account;
-    try {
-      var patch = { downloadChannel: channel };
-      if (account.sessionGeneration != null) patch.channelGeneration = account.sessionGeneration;
-      var saved = await API.settings.set(patch);
-      if (!sameAccountSession(account)) return;
-      acceptSettings(saved);
-      state.betaMetrics.channelSwitches += 1;
-      toast('ok', channel === 'fast' ? '已开启快传优先，新下载会发给自己' : '已切换到普通下载');
-    } catch (err) {
-      reportError(err, '下载通道设置失败');
-    } finally {
-      pendingChannel = null;
-      renderDownloadChannel();
-      renderModulePanel();
-    }
-  }
-
   function renderSettings() {
     el.dlDir.value = state.settings.downloadDir || '';
     el.dlDir.placeholder = state.settings.downloadDir ? '' : '尚未设置（首次下载时会提示选择）';
@@ -6861,8 +6738,6 @@
     if (el.upPart) el.upPart.value = state.settings.uploadPartConcurrency;
     if (el.downParallel) el.downParallel.value = state.settings.downloadParallel;
     if (el.downStrategy) el.downStrategy.value = state.settings.downloadStrategy;
-    if (el.downBackend) el.downBackend.value = state.settings.downloadBackend;
-    renderDownloadChannel();
     var manualParallel = $('manual-download-parallel');
     if (manualParallel) manualParallel.hidden = state.settings.downloadStrategy !== 'parallel';
     if (el.metadataTimeout) el.metadataTimeout.value = state.settings.backgroundMetadataTimeoutSeconds;
@@ -8366,11 +8241,6 @@
     if (el.downStrategy) el.downStrategy.addEventListener('change', function () {
       saveSettings({ downloadStrategy: el.downStrategy.value });
     });
-    if (el.downBackend) el.downBackend.addEventListener('change', function () {
-      saveSettings({ downloadBackend: el.downBackend.value === 'motrix' ? 'motrix' : 'builtin' });
-    });
-    if (el.downChannel) el.downChannel.addEventListener('change', function () { selectDownloadChannel(el.downChannel.value); });
-    if (el.btnSwitchStandard) el.btnSwitchStandard.addEventListener('click', function () { selectDownloadChannel('standard'); });
     if (el.btnQrLogin2) el.btnQrLogin2.addEventListener('click', doQrLogin);
     if (el.setHubOptIn) {
       el.setHubOptIn.addEventListener('click', function (e) {
@@ -8888,11 +8758,6 @@
     el.downParallel = $('set-down-parallel');
     el.metadataTimeout = $('set-metadata-timeout');
     el.downStrategy = $('set-down-strategy');
-    el.downChannel = $('set-down-channel');
-    el.downBackend = $('set-download-backend');
-    el.transferFastBanner = $('transfer-fast-banner');
-    el.transferFastBannerText = $('transfer-fast-banner-text');
-    el.btnSwitchStandard = $('btn-switch-standard');
     el.btnQrLogin2 = $('btn-qr-login-2');
     el.setPerfWarn = $('set-perf-warn');
     el.setPerfWarnText = $('set-perf-warn-text');

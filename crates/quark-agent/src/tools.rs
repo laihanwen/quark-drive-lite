@@ -314,7 +314,7 @@ fn create_staging_dir(workdir: &std::path::Path) -> Result<StagingDirGuard, Agen
         &uuid::Uuid::new_v4().to_string()[..8]
     );
     let dir = base.join(stamp);
-    let mut builder = std::fs::DirBuilder::new();
+    let builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;

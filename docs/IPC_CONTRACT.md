@@ -82,20 +82,15 @@ interface AccountState {
   memberLabel?: string;   // 如 "普通用户" / "SVIP"
   userId?: string;
   sessionGeneration: number; // 进程内会话代数，替换账号或登出时改变
-  fastSelected: boolean;      // 本账号主动选择快传优先
-  fastCredReady: boolean;     // 兼容旧界面，仅表示本地网盘会话可用
-  fastReauthRequired: false;  // 旧字段，始终为 false
 }
 
 interface QuotaInfo { total: number; used: number; free: number }
-interface Settings { downloadChannel: 'standard' | 'fast'; downloadBackend: 'builtin' | 'motrix'; downloadDir: string; uploadConcurrency: number; downloadConcurrency: number; downloadParallel: number; uploadPartConcurrency: number; theme: 'light' | 'dark' }
+interface Settings { downloadDir: string; uploadConcurrency: number; downloadConcurrency: number; downloadParallel: number; downloadStrategy: 'auto' | 'sequential' | 'parallel'; uploadPartConcurrency: number; theme: 'light' | 'dark' }
 ```
 
 ## 2. `window.qk.auth`
 
-扫码为默认入口，网页登录可作备用。取消或更换二维码后，旧轮询结果不得替换当前会话。快传复用网盘会话，启动时清除旧版的独立授权数据。只使用与请求域和路径匹配、且与网盘身份一致的 Cookie。快传能力由服务端逐次判断。
-
-快传或单次下载凭证被拒绝（包括 HTTP 401 和业务码 31004）时，本次任务回退普通下载。拒绝响应不能更改网盘 Cookie、标记网盘过期或触发扫码。普通网盘请求确认失效时才提示登录。
+扫码为默认入口，网页登录可作备用。取消或更换二维码后，旧轮询结果不得替换当前会话。只使用与请求域和路径匹配、且与网盘身份一致的 Cookie。请求确认会话失效时才提示登录。
 
 | 方法 | 签名 | 说明 |
 |---|---|---|
@@ -133,7 +128,7 @@ interface Settings { downloadChannel: 'standard' | 'fast'; downloadBackend: 'bui
 |---|---|---|
 | `list()` | `() => Promise<TransferTask[]>` | 当前全部传输任务快照 |
 | `upload(p)` | `({ localPaths: string[], pdirFid: string, _expectedSessionGeneration?: number }) => Promise<string[]>` | 入队上传，返回任务 id 数组 |
-| `download(p)` | `({ fids: string[], localDir: string, _expectedSessionGeneration?: number, sendToSelf?: boolean, names?: string[], sizes?: number[], relDirs?: (string \| string[])[], share?: { pwdId: string, stoken: string, passcode?: string }, fidTokens?: string[] }) => Promise<string[]>` | 入队下载（支持直连分享外链免转存下载；`share_context` 仅存于后端队列且完成/取消即清除），返回任务 id 数组 |
+| `download(p)` | `({ fids: string[], localDir: string, _expectedSessionGeneration?: number, names?: string[], sizes?: number[], relDirs?: (string \| string[])[], share?: {...} }) => Promise<string[]>` | 入队个人网盘下载并交给本机 Motrix；`share` 参数会以 `SHARE_DIRECT_UNSUPPORTED` 拒绝，返回任务 id 数组 |
 | `pause(id)` | `(id: string) => Promise<void>` | 暂停并等待旧执行器退出 |
 | `resume(id)` | `(id: string) => Promise<void>` | 当前进程内继续，下载续用临时文件、上传续用已完成分片 |
 | `retry(id)` | `(id: string) => Promise<void>` | 失败重试 |
@@ -144,12 +139,9 @@ interface Settings { downloadChannel: 'standard' | 'fast'; downloadBackend: 'bui
 
 **行为要求**
 - 上传和下载通过 `_expectedSessionGeneration` 传入发起操作时的会话代数。会话过期的请求以 `ABORTED` 结束。兼容旧调用时，后端会在入口固定当前代数。
-- 默认 `standard`。在功能管理或设置中切换通道时，传入 `downloadChannel` 和 `channelGeneration`。开关与当前账号绑定，切换账号后默认普通下载。
-- `downloadBackend` 默认 `builtin`。设为 `motrix` 时，新创建的普通个人下载固定使用本机 Motrix 2；分享直下和快传继续使用旧内置实现。上传由基于 `libquarkpan` 的原生 Rust 后端执行。Motrix 模式会把临时直链和必要请求头交给本机 Motrix，详见 `docs/MOTRIX_BACKEND.md` 和 `docs/UPLOAD_BACKEND.md`。
-- 仅用户为当前账号开启快传、请求明确指定 `sendToSelf: true` 且为个人网盘文件时，才能尝试发给自己。分享直下不发送。快传不可用时记录回退原因。
-- 每个任务只发起一次自发请求。发送前持久化待确认状态，恢复时沿用已确认的回执。结果不明时使用普通下载。回执和下载凭证不进入前端任务数据或遥测。
+- 个人网盘下载固定交给本机 Motrix 2，并会把临时直链和必要请求头交给 Motrix。上传由基于 `libquarkpan` 的原生 Rust 后端执行。详见 `docs/MOTRIX_BACKEND.md` 和 `docs/UPLOAD_BACKEND.md`。
 - 上传/下载均在主进程异步执行，`upload()`/`download()` 立即返回，**不得阻塞 UI**。
-- 下载须支持 HTTP Range 断点续传：临时文件 `<name>.qkdownloading` + 同名 `.cfg` 记录进度。
+- 下载断点、Range 续传和部分文件由 Motrix/Aria2 管理；上传断点由 `libquarkpan` 会话与项目 checkpoint 管理。
 - 下载瞬时错误最多重试 3 次，链接失效重取；上传在分片级重试，整次预登记不自动重放。未登录、容量不足和无效参数不自动重试。
 - 上传支持绑定前缀哈希的受控并行 PUT，并在协议不支持时按顺序回退。任务队列持久保存，重启后暂停；须显式恢复。
 - 并发数由设置控制，默认下载 2、上传 2。

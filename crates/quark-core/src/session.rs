@@ -133,13 +133,6 @@ pub(crate) fn retire_legacy_auth(doc: &mut Value) -> bool {
     doc.as_object_mut().is_some_and(|obj| obj.remove("auxAuth").is_some())
 }
 
-pub(crate) fn fast_selected(doc: &Value) -> bool {
-    doc["settings"]["downloadChannel"] == "fast"
-        && doc["expired"] != true
-        && doc["accountBinding"].as_str().is_some_and(|v| !v.is_empty())
-        && doc["fastDownloadBinding"] == doc["accountBinding"]
-}
-
 pub(crate) fn account_state(doc: &Value) -> Value {
     let account = &doc["account"];
     let logged_in = !cookie_header(doc).is_empty() && doc["expired"] != true;
@@ -150,9 +143,7 @@ pub(crate) fn account_state(doc: &Value) -> Value {
         "avatar": inline_avatar(&account["avatar"]).unwrap_or(""),
         "memberLabel": member_label(account),
         "memberTier": normalized_member_tier_token(account["memberTier"].as_str().unwrap_or("")),
-        "userId": account["userId"].as_str().unwrap_or(""),
-        "fastCredReady": logged_in,
-        "fastReauthRequired": false
+        "userId": account["userId"].as_str().unwrap_or("")
     })
 }
 pub(crate) fn member_label(account: &Value) -> &str {
@@ -525,8 +516,6 @@ pub(crate) fn settings(doc: &Value) -> Value {
             "askDownloadDir":false,
             "uploadConcurrency":3,
             "downloadConcurrency":2,
-            "downloadChannel":"standard",
-            "downloadBackend":"builtin",
             "downloadParallel":16,
             "backgroundMetadataTimeoutSeconds":6,
             "downloadStrategy":"auto",
@@ -546,11 +535,7 @@ pub(crate) fn settings(doc: &Value) -> Value {
             "sortBy":"file_type:asc,updated_at:desc"
         });
     crate::features::legacy_defaults(&mut defaults);
-    let mut result = merge_settings(defaults, doc["settings"].clone());
-    if !fast_selected(doc) {
-        result["downloadChannel"] = json!("standard");
-    }
-    result
+    merge_settings(defaults, doc["settings"].clone())
 }
 pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
     let Some(p) = patch.as_object() else {
@@ -593,20 +578,6 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
         .filter(|s| ["auto", "sequential", "parallel"].contains(s))
     {
         base["downloadStrategy"] = json!(strategy);
-    }
-    if let Some(ch) = p
-        .get("downloadChannel")
-        .and_then(Value::as_str)
-        .filter(|s| ["fast", "standard"].contains(s))
-    {
-        base["downloadChannel"] = json!(ch);
-    }
-    if let Some(backend) = p
-        .get("downloadBackend")
-        .and_then(Value::as_str)
-        .filter(|s| ["builtin", "motrix"].contains(s))
-    {
-        base["downloadBackend"] = json!(backend);
     }
     if let Some(theme) = p.get("theme") {
         base["theme"] = json!(if theme == "dark" { "dark" } else { "light" });
@@ -915,18 +886,12 @@ mod tests {
         assert_eq!(defaults["downloadParallel"], 16);
         assert_eq!(defaults["uploadConcurrency"], 3);
         assert_eq!(defaults["uploadPartConcurrency"], 4);
-        assert_eq!(defaults["downloadChannel"], "standard");
-        assert_eq!(defaults["downloadBackend"], "builtin");
         assert_eq!(defaults["downloadStrategy"], "auto");
         let patched = merge_settings(defaults, json!({"downloadStrategy":"parallel"}));
         assert_eq!(patched["downloadStrategy"], "parallel");
         assert_eq!(
             merge_settings(patched.clone(), json!({"downloadStrategy":"arbitrary"}))["downloadStrategy"],
             "parallel"
-        );
-        assert_eq!(
-            merge_settings(patched, json!({"downloadBackend":"motrix"}))["downloadBackend"],
-            "motrix"
         );
         let mut account = json!({"userId":""});
         merge_user_info(

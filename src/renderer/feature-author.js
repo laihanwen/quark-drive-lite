@@ -608,13 +608,11 @@ window.QDLFeatureFactories.author = function (context, signal) {
           theme: state.settings.theme === 'dark' ? 'dark' : 'light',
           viewMode: state.settings.viewMode === 'grid' ? 'grid' : 'list',
           downloadStrategy: state.settings.downloadStrategy || 'auto',
-          downloadChannel: state.settings.downloadChannel || 'standard',
           downloadParallel: Number(state.settings.downloadParallel) || 16,
           downloadConcurrency: Number(state.settings.downloadConcurrency) || 2,
           uploadPartConcurrency: Number(state.settings.uploadPartConcurrency) || 4,
           qrLoginAttempts: state.betaMetrics.qrLoginAttempts,
           qrLoginOk: state.betaMetrics.qrLoginOk,
-          channelSwitches: state.betaMetrics.channelSwitches,
           couponChecks: state.betaMetrics.couponChecks,
           couponConsumes: state.betaMetrics.couponConsumes,
           floatingBall: !!state.settings.floatingTransferBall,
@@ -624,7 +622,6 @@ window.QDLFeatureFactories.author = function (context, signal) {
           shareParseOk: state.shareMetrics.shareParseOk,
           shareParseErr: state.shareMetrics.shareParseErr,
           shareSaveOk: state.shareMetrics.shareSaveOk,
-          shareDirectDlOk: state.shareMetrics.shareDirectDlOk,
           clipboardAutoDetect: state.shareMetrics.clipboardAutoDetect,
           screenBucket: screenBucket
         }

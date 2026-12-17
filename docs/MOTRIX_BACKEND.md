@@ -1,29 +1,27 @@
 # Motrix 2 external download backend
 
-This experimental backend hands ordinary personal-drive downloads to a locally
-running Motrix 2 instance through MDXP. The built-in transfer engine remains the
-default.
+This backend hands personal-drive downloads to a locally running Motrix 2
+instance through MDXP. It is the only download backend.
 
 ## Scope
 
 Supported:
 
-- ordinary non-share file downloads;
+- personal-drive file downloads;
 - Motrix task add, progress, pause, resume, cancellation and cleanup;
 - the Motrix connection count derived from `downloadParallel`, capped at the
   MDXP limit of 128.
 
 Not supported by this backend:
 
-- share-link direct downloads;
+- share-link direct downloads (save the share to the drive first);
 - internal fast-transfer mode;
 - automatic replacement of an expired Quark URL inside an existing Motrix
   task.
 
-Uploads use the native `libquarkpan` backend described in
-`UPLOAD_BACKEND.md`. At this stage, tasks without Motrix mode and share
-downloads still use the legacy transfer engine. A task's download backend is
-fixed when it is admitted to the queue.
+Uploads use the native `libquarkpan` backend described in `UPLOAD_BACKEND.md`.
+The proprietary transfer engine and all legacy download fallback paths have
+been removed.
 
 ## Requirements
 

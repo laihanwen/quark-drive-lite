@@ -806,7 +806,6 @@ async fn qk_call_inner(
         let _ = state.core.call("auth.getUserInfo", Value::Null).await;
         if let Ok(auth) = state.core.call("auth.status", Value::Null).await {
             if let Ok(ref mut val) = result {
-                val["fastCredReady"] = auth["fastCredReady"].clone();
                 val["account"] = auth.clone();
             }
             let _ = app.emit_to("main", "qk:auth-changed", &auth);

@@ -697,7 +697,6 @@
       downloadConcurrency: 2,
       downloadParallel: 16,
       downloadStrategy: 'auto',
-      downloadBackend: 'builtin',
       uploadPartConcurrency: 3,
       theme: 'light',
       aiBetaEnabled: false,

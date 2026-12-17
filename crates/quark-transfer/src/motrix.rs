@@ -10,16 +10,10 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-const BACKEND: &str = "motrix";
 const POLL_INTERVAL: Duration = Duration::from_millis(600);
 
 pub(crate) fn is_motrix_task(task: &Task) -> bool {
     task.kind == "download"
-        && task
-            .checkpoint
-            .get("downloadBackend")
-            .and_then(Value::as_str)
-            == Some(BACKEND)
 }
 
 struct MotrixClient {
@@ -242,8 +236,8 @@ pub(crate) async fn run_download(
     let task = manager.task(id)?;
     if task.was_share || task.share_context.is_some() {
         return Err(err(
-            "MOTRIX_UNSUPPORTED",
-            "Motrix 后端暂不支持分享直下，请切换到内置下载后端",
+            "SHARE_DIRECT_UNSUPPORTED",
+            "分享直下已移除，请先转存到网盘后再通过 Motrix 下载",
         ));
     }
     let fid = task
@@ -277,7 +271,6 @@ pub(crate) async fn run_download(
     };
 
     let mut checkpoint = task.checkpoint.as_object().cloned().unwrap_or_default();
-    checkpoint.insert("downloadBackend".into(), json!(BACKEND));
     if checkpoint
         .get("motrixIdempotencyKey")
         .and_then(Value::as_str)
@@ -516,7 +509,7 @@ mod tests {
             "createdAt": 1,
             "updatedAt": 2,
             "localDir": "C:\\Downloads",
-            "checkpoint": {"downloadBackend": "motrix"}
+            "checkpoint": {}
         }))
         .unwrap()
     }

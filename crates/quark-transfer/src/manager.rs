@@ -1,4 +1,3 @@
-#![cfg_attr(not(feature = "proprietary-engine"), allow(dead_code))]
 pub(crate) use quark_core::Result;
 use futures_util::stream::{self, StreamExt};
 use quark_core::{Core, Error};
@@ -82,76 +81,7 @@ pub(crate) fn io_err(e: std::io::Error) -> Error {
     }
     out
 }
-pub(crate) fn net_err(_: reqwest::Error) -> Error {
-    err("NETWORK", "网络传输失败，请检查连接后重试")
-}
-pub(crate) fn check(token: &CancellationToken) -> Result<()> {
-    if token.is_cancelled() {
-        Err(err("ABORTED", "操作已停止"))
-    } else {
-        Ok(())
-    }
-}
-pub(crate) async fn cancellable<T>(
-    token: &CancellationToken,
-    f: impl std::future::Future<Output = Result<T>>,
-) -> Result<T> {
-    tokio::select! { biased; _ = token.cancelled() => Err(err("ABORTED", "操作已停止")), result = f => result }
-}
-
-pub(crate) struct TransferRateLimiter {
-    bps: u64,
-    state: AsyncMutex<(std::time::Instant, f64)>,
-}
-
-impl TransferRateLimiter {
-    pub(crate) fn new(bps: u64) -> Option<Arc<Self>> {
-        (bps > 0).then(|| {
-            Arc::new(Self {
-                bps,
-                state: AsyncMutex::new((std::time::Instant::now(), bps as f64)),
-            })
-        })
-    }
-
-    pub(crate) async fn acquire(&self, bytes: usize, token: &CancellationToken) -> Result<()> {
-        if bytes == 0 || self.bps == 0 {
-            return Ok(());
-        }
-        let mut remaining = bytes as f64;
-        let max_burst = (self.bps as f64).max(1.0);
-        while remaining > 0.0 {
-            check(token)?;
-            let step = remaining.min(max_burst);
-            let wait = {
-                let mut state = self.state.lock().await;
-                let now = std::time::Instant::now();
-                let elapsed = now.saturating_duration_since(state.0).as_secs_f64();
-                state.0 = now;
-                state.1 = (state.1 + elapsed * (self.bps as f64)).min(max_burst);
-                if state.1 >= step {
-                    state.1 -= step;
-                    remaining -= step;
-                    None
-                } else {
-                    let deficit = (step - state.1).max(1.0);
-                    Some(std::time::Duration::from_secs_f64(
-                        (deficit / (self.bps as f64)).clamp(0.005, 1.0),
-                    ))
-                }
-            };
-            if let Some(delay) = wait {
-                cancellable(token, async {
-                    tokio::time::sleep(delay).await;
-                    Ok(())
-                })
-                .await?;
-            }
-        }
-        Ok(())
-    }
-}
-
+#[allow(dead_code)]
 pub(crate) struct RunTelemetry {
     pub started_at: std::time::Instant,
     pub transferred_bytes: AtomicU64,
@@ -223,20 +153,7 @@ pub(crate) struct RunTelemetry {
     coupon_ratio_milli: AtomicU64,
 }
 
-pub(crate) struct ActiveDownloadResponse<'a> {
-    active: &'a AtomicU64,
-    response_us: &'a AtomicU64,
-    started: std::time::Instant,
-}
-
-impl Drop for ActiveDownloadResponse<'_> {
-    fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::Relaxed);
-        self.response_us
-            .fetch_add(self.started.elapsed().as_micros() as u64, Ordering::Relaxed);
-    }
-}
-
+#[allow(dead_code)]
 impl RunTelemetry {
     pub(crate) fn new(attempts: u32, concurrency: u16, rate_limited: bool) -> Arc<Self> {
         Arc::new(Self {
@@ -399,24 +316,8 @@ impl RunTelemetry {
     pub(crate) fn add_probe_ms(&self, ms: u64) {
         self.probe_ms.fetch_add(ms, Ordering::Relaxed);
     }
-    #[cfg(feature = "proprietary-engine")]
-    pub(crate) fn record_download_probe_request(&self, elapsed: std::time::Duration) {
-        self.download_probe_attempts.fetch_add(1, Ordering::Relaxed);
-        self.download_probe_response_us
-            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
-        self.add_probe_ms(elapsed.as_millis() as u64);
-    }
     pub(crate) fn add_transfer_ms(&self, ms: u64) {
         self.transfer_ms.fetch_add(ms, Ordering::Relaxed);
-    }
-    pub(crate) fn download_response_started(&self) -> ActiveDownloadResponse<'_> {
-        let opened = self.download_active_responses.fetch_add(1, Ordering::Relaxed) + 1;
-        self.download_peak_responses.fetch_max(opened, Ordering::Relaxed);
-        ActiveDownloadResponse {
-            active: &self.download_active_responses,
-            response_us: &self.download_response_us,
-            started: std::time::Instant::now(),
-        }
     }
     pub(crate) fn add_download_request_time(&self, elapsed: std::time::Duration) {
         self.download_requests.fetch_add(1, Ordering::Relaxed);
@@ -856,8 +757,6 @@ pub(crate) struct Inner {
     reset_revision: AtomicU64,
     last_progress_notify: AtomicU64,
     observer: Mutex<Option<TelemetryObserver>>,
-    #[allow(dead_code)]
-    pub(crate) engine: crate::engine::EngineState,
 }
 #[derive(Clone)]
 pub struct TransferManager {
@@ -1525,22 +1424,14 @@ fn compute_transfer_summary(tasks: &[Task]) -> Value {
 }
 
 async fn cleanup_download_backend(task: &Task) -> Result<()> {
-    if crate::motrix::is_motrix_task(task) {
-        crate::motrix::cleanup_download(task).await
-    } else {
-        crate::engine::cleanup_download(task).await
-    }
+    crate::motrix::cleanup_download(task).await
 }
 
 /// Clear transient download state while retaining the backend selected when the
 /// task entered the queue. A canceled task can be retried later, and its retry
 /// must not silently switch backends when application settings have changed.
 fn reset_download_checkpoint(task: &mut Task) {
-    task.checkpoint = if crate::motrix::is_motrix_task(task) {
-        json!({"downloadBackend": "motrix"})
-    } else {
-        json!({})
-    };
+    task.checkpoint = json!({});
 }
 
 impl TransferManager {
@@ -1638,7 +1529,6 @@ impl TransferManager {
                 }
             }
         }
-        let engine = crate::engine::EngineState::new(&core)?;
         let initial_seq = u64::from(changed);
         let result = Self {
             expected_generation: None,
@@ -1666,7 +1556,6 @@ impl TransferManager {
                 reset_revision: AtomicU64::new(1),
                 last_progress_notify: AtomicU64::new(0),
                 observer: Mutex::new(None),
-                engine,
             }),
         };
         if changed {
@@ -1774,7 +1663,7 @@ impl TransferManager {
         task_matches_account(task, key.as_deref(), uid.as_deref())
     }
     pub fn engine_kind(&self) -> &'static str {
-        crate::engine::ENGINE_KIND
+        "motrix+libquarkpan"
     }
     pub fn set_observer(&self, observer: Arc<dyn Fn(Value) + Send + Sync>) {
         if let Ok(mut guard) = self.inner.observer.lock() {
@@ -1832,24 +1721,6 @@ impl TransferManager {
         if let Some(cb) = cb {
             cb(sample);
         }
-    }
-    pub(crate) fn is_local_path_reserved(
-        &self,
-        exclude_id: &str,
-        normalized_key: &str,
-        key_fn: impl Fn(&str) -> String,
-    ) -> bool {
-        self.inner
-            .tasks
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|t| {
-                t.id != exclude_id
-                    && t.local_path
-                        .as_deref()
-                        .is_some_and(|p| key_fn(p) == normalized_key)
-            })
     }
     fn has_pending_or_active_work(&self) -> bool {
         let active_any = !self.inner.active.lock().unwrap().is_empty();
@@ -2281,22 +2152,6 @@ impl TransferManager {
         Ok(())
     }
 
-    pub(crate) fn set_task_channel(
-        &self,
-        id: &str,
-        channel: Option<&str>,
-        fallback_reason: Option<&str>,
-    ) {
-        let _ = self.update(
-            id,
-            |t| {
-                t.channel = channel.map(str::to_owned);
-                t.fallback_reason = fallback_reason.map(str::to_owned);
-            },
-            false,
-        );
-    }
-
     // A cloud quota failure must not burn through a whole queue of uploads.
     // Keep other accounts, the opposite direction and running tasks untouched.
     fn pause_pending_for_capacity(&self, kind: &str, account: Option<&str>) -> usize {
@@ -2327,16 +2182,6 @@ impl TransferManager {
         paused
     }
 
-    pub(crate) fn reset_sample(&self, id: &str) {
-        if let Ok(mut tasks) = self.inner.tasks.lock() {
-            if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
-                t.sample = None;
-            }
-        }
-    }
-    pub(crate) fn progress(&self, id: &str, bytes: u64, total: u64) -> Result<()> {
-        self.progress_with_telemetry(id, bytes, total, None)
-    }
     pub(crate) fn progress_with_telemetry(
         &self,
         id: &str,
@@ -2572,13 +2417,8 @@ impl TransferManager {
                 };
                 let result = if kind == "upload" {
                     crate::upload::run_upload(&manager, &id, &token, &tel).await
-                } else if manager
-                    .task(&id)
-                    .is_ok_and(|task| crate::motrix::is_motrix_task(&task))
-                {
-                    crate::motrix::run_download(&manager, &id, &token, &tel).await
                 } else {
-                    crate::engine::run_download(&manager, &id, &token, &tel).await
+                    crate::motrix::run_download(&manager, &id, &token, &tel).await
                 };
                 let state_for_disk = manager.clone();
                 let task_to_save = id.clone();
@@ -3006,28 +2846,17 @@ impl TransferManager {
                     } else {
                         None
                     };
+                    if share_base.is_some() {
+                        return Err(err(
+                            "SHARE_DIRECT_UNSUPPORTED",
+                            "分享直下已移除，请先转存到网盘后再通过 Motrix 下载",
+                        ));
+                    }
                     for (index, item) in items.iter().enumerate() {
                         let value = item
                             .as_str()
                             .filter(|s| !s.is_empty())
                             .ok_or_else(|| err("INVALID_ARG", "文件参数无效"))?;
-                        let share_context = if let Some((pwd_id, stoken, passcode)) = &share_base {
-                            let share_fid_token = params["fidTokens"][index]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .ok_or_else(|| err("INVALID_ARG", "缺少分享文件凭证，请刷新分享列表后重试"))?
-                                .to_owned();
-                            Some(ShareDownloadContext {
-                                pwd_id: pwd_id.clone(),
-                                stoken: stoken.clone(),
-                                share_fid_token,
-                                passcode: passcode.clone(),
-                            })
-                        } else {
-                            None
-                        };
-                        let was_share = share_context.is_some();
                         let ts = now();
                         let id = Uuid::new_v4().to_string();
                         let base_local_dir = params["localDir"]
@@ -3066,9 +2895,6 @@ impl TransferManager {
                         };
                         let name =
                             crate::protocol::safe_name(params["names"][index].as_str().unwrap_or(value));
-                        let use_motrix =
-                            settings["downloadBackend"].as_str() == Some("motrix")
-                                && share_context.is_none();
                         let seeded_size_opt = params["sizes"].get(index).and_then(Value::as_u64);
                         let explicit_known = params["sizeKnowns"].get(index).and_then(Value::as_bool);
                         let seeded_size = seeded_size_opt.unwrap_or(0);
@@ -3095,22 +2921,13 @@ impl TransferManager {
                             error_code: None,
                             speed: 0,
                             eta: -1,
-                            checkpoint: if use_motrix {
-                                json!({"downloadBackend":"motrix"})
-                            } else {
-                                json!({})
-                            },
+                            checkpoint: json!({}),
                             account_key: Some(account_key.clone()),
                             account_uid: account_uid.clone(),
                             rate_limit_bps: rate_limit,
-                            share_context,
-                            was_share,
-                            self_delivery: (!use_motrix
-                                && !was_share
-                                && settings["downloadChannel"] == "fast"
-                                && params["sendToSelf"] == true
-                                && !(size_known && seeded_size == 0))
-                            .then(|| "new".to_owned()),
+                            share_context: None,
+                            was_share: false,
+                            self_delivery: None,
                             channel: None,
                             fallback_reason: None,
                             sample: None,
@@ -3831,7 +3648,6 @@ pub(crate) fn fixture(dir: &Path) -> (TransferManager, String) {
 mod tests {
     use super::*;
 
-    #[cfg(not(feature = "proprietary-engine"))]
     #[tokio::test]
     async fn clearing_legacy_public_tasks_preserves_files_named_in_checkpoints() {
         let dir = tempfile::tempdir().unwrap();
@@ -3987,36 +3803,6 @@ mod tests {
         assert_eq!(e.code, "NEED_LOGIN");
         assert_eq!(m.snapshot(), json!([]));
     }
-    #[tokio::test]
-    async fn self_delivery_requires_current_session_and_explicit_consent() {
-        let dir = tempfile::tempdir().unwrap();
-        let core = Core::open_no_proxy(dir.path().join("profile")).unwrap();
-        let login = || core.replace_cookies(json!([{"name":"fixture","value":"test","domain":"quark.cn"}])).unwrap();
-        login();
-        let old = core.session_generation();
-        login();
-        let manager = TransferManager::open(core.clone()).unwrap();
-        let mut p = json!({"fids":["sample"],"localDir":dir.path(),"sendToSelf":true,"_expectedSessionGeneration":old});
-        let enqueue = |params| manager.call("transfer.download", params);
-        assert_eq!(enqueue(p.clone()).await.unwrap_err().code, "ABORTED");
-        assert_eq!(manager.snapshot(), json!([]));
-        p["_expectedSessionGeneration"] = json!(core.session_generation());
-        let standard = enqueue(p.clone()).await.unwrap();
-        core.set_settings(json!({"downloadChannel":"fast"})).unwrap();
-        p["sendToSelf"] = json!(false);
-        let declined = enqueue(p.clone()).await.unwrap();
-        p["sendToSelf"] = json!(true);
-        let opted_in = enqueue(p.clone()).await.unwrap();
-        p["share"] = json!({"pwdId":"test","stoken":"fixture"});
-        p["fidTokens"] = json!(["fixture"]);
-        let share = enqueue(p).await.unwrap();
-        for ids in [standard, declined, share] {
-            assert!(manager.task(ids[0].as_str().unwrap()).unwrap().self_delivery.is_none());
-        }
-        assert_eq!(manager.task(opted_in[0].as_str().unwrap()).unwrap().self_delivery.as_deref(), Some("new"));
-        assert!(!manager.snapshot().to_string().contains("selfDelivery"));
-    }
-
     #[tokio::test]
     async fn download_with_rel_dirs_preserves_sanitized_nested_subdirectories() {
         let dir = tempfile::tempdir().unwrap();
@@ -4693,7 +4479,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn share_download_enqueues_context_and_public_task_redacts_secrets() {
+    async fn share_direct_download_is_rejected_without_creating_a_task() {
         let temp = tempfile::tempdir().unwrap();
         let core = Core::open_no_proxy(temp.path().join("profile")).unwrap();
         core.replace_cookies(json!([{"name":"fixture","value":"synthetic","domain":"quark.cn"}]))
@@ -4702,7 +4488,7 @@ mod tests {
         let dl_dir = temp.path().join("downloads");
         std::fs::create_dir_all(&dl_dir).unwrap();
 
-        let ids_val = manager
+        let error = manager
             .call(
                 "transfer.download",
                 json!({
@@ -4720,23 +4506,9 @@ mod tests {
                 }),
             )
             .await
-            .unwrap();
-        let id = ids_val[0].as_str().unwrap().to_owned();
-        let internal = manager.task(&id).unwrap();
-        assert_eq!(internal.size, 2048);
-        let sc = internal.share_context.expect("share_context persisted internally");
-        assert_eq!(sc.pwd_id, "sharePwd123");
-        assert_eq!(sc.stoken, "secret-stoken");
-        assert_eq!(sc.share_fid_token, "fid-tok-secret");
-        assert_eq!(sc.passcode.as_deref(), Some("abcd"));
-
-        let public_serialized = manager.snapshot().to_string();
-        assert!(!public_serialized.contains("secret-stoken"));
-        assert!(!public_serialized.contains("fid-tok-secret"));
-        assert!(!public_serialized.contains("shareContext"));
-
-        manager.call("transfer.cancel", json!({"id": id})).await.unwrap();
-        assert!(manager.task(&id).unwrap().share_context.is_none());
+            .unwrap_err();
+        assert_eq!(error.code, "SHARE_DIRECT_UNSUPPORTED");
+        assert_eq!(manager.snapshot(), json!([]));
     }
 
     #[tokio::test]
@@ -4969,11 +4741,6 @@ mod tests {
         let canceled = reopened.task("dl-cancel-retry").unwrap();
         assert_eq!(canceled.status, "canceled");
         assert_eq!(canceled.checkpoint, json!({}));
-        if cfg!(feature = "proprietary-engine") {
-            assert!(!part_file.exists(), "canceled temp file must be removed (D02)");
-            assert!(!reserve_file.exists(), "canceled reserve lock must be removed (D02)");
-        }
-
         reopened.call("transfer.retry", json!({ "id": "dl-cancel-retry" })).await.unwrap();
         let retried = reopened.task("dl-cancel-retry").unwrap();
         assert_eq!(retried.status, "pending");
@@ -4981,52 +4748,6 @@ mod tests {
         assert!(!retried.size_known, "canceled download retry must reset size_known");
         assert_eq!(retried.channel, None);
         assert_eq!(retried.fallback_reason, None);
-    }
-
-    #[tokio::test]
-    async fn public_task_emits_channel_share_and_account_match_flags_and_share_retry_blocks() {
-        let temp = tempfile::tempdir().unwrap();
-        let core = Core::open_no_proxy(temp.path().join("profile")).unwrap();
-        core.replace_cookies(json!([{"name":"fixture","value":"synthetic","domain":"quark.cn"}]))
-            .unwrap();
-        let manager = TransferManager::open(core.clone()).unwrap();
-        let ids = manager
-            .call(
-                "transfer.download",
-                json!({
-                    "fids": ["fid-s1", "fid-z0"],
-                    "names": ["share.bin", "unknown.bin"],
-                    "sizes": [4096, 0],
-                    "localDir": temp.path().to_string_lossy(),
-                    "share": { "pwdId": "pwd123", "stoken": "secret-stoken", "passcode": "9999" },
-                    "fidTokens": ["ftok1", "ftok2"]
-                }),
-            )
-            .await
-            .unwrap();
-        let share_id = ids[0].as_str().unwrap().to_string();
-        let zero_id = ids[1].as_str().unwrap().to_string();
-        // D03: seeded 0 size must not set size_known = true.
-        assert!(!manager.task(&zero_id).unwrap().size_known);
-        assert_eq!(manager.task(&zero_id).unwrap().size, 0);
-
-        // B07: channel and fallbackReason appear in snapshot / sync / task_status.
-        manager.set_task_channel(&share_id, Some("standard"), Some("cdn_412"));
-        let status = manager.task_status(&share_id).unwrap();
-        assert_eq!(status["channel"], "standard");
-        assert_eq!(status["fallbackReason"], "cdn_412");
-        assert_eq!(status["accountMatch"], true);
-        assert_eq!(status["isShare"], true);
-        assert_eq!(status["canSaveShare"], true);
-        assert!(status.get("shareContext").is_none());
-
-        // S04: canceling share download wipes share_context and retry must fail with SHARE_EXPIRED (never mutate into My-Drive).
-        manager.call("transfer.cancel", json!({ "id": share_id })).await.unwrap();
-        let after_cancel = manager.task_status(&share_id).unwrap();
-        assert_eq!(after_cancel["isShare"], true);
-        assert_eq!(after_cancel["canSaveShare"], false);
-        let retry_err = manager.call("transfer.retry", json!({ "id": share_id })).await.unwrap_err();
-        assert_eq!(retry_err.code, "SHARE_EXPIRED");
     }
 
     #[tokio::test]
@@ -5248,7 +4969,7 @@ async fn bulk_write_failure_keeps_paused_and_failed_records() {
 }
 
 #[tokio::test]
-async fn motrix_backend_is_fixed_at_admission_and_skips_fast_and_share_tasks() {
+async fn downloads_always_use_motrix_and_share_direct_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let core = Core::open_no_proxy(dir.path().join("profile")).unwrap();
     core.replace_cookies(json!([{
@@ -5257,8 +4978,6 @@ async fn motrix_backend_is_fixed_at_admission_and_skips_fast_and_share_tasks() {
         "domain": "quark.cn"
     }]))
     .unwrap();
-    core.set_settings(json!({"downloadBackend":"motrix"}))
-        .unwrap();
     let manager = TransferManager::open(core).unwrap();
     manager.inner.started.store(true, Ordering::SeqCst);
 
@@ -5275,10 +4994,11 @@ async fn motrix_backend_is_fixed_at_admission_and_skips_fast_and_share_tasks() {
         .await
         .unwrap();
     let personal = manager.task(ids[0].as_str().unwrap()).unwrap();
-    assert_eq!(personal.checkpoint["downloadBackend"], "motrix");
+    assert_eq!(personal.checkpoint, json!({}));
     assert!(personal.self_delivery.is_none());
+    assert!(crate::motrix::is_motrix_task(&personal));
 
-    let ids = manager
+    let error = manager
         .call(
             "transfer.download",
             json!({
@@ -5291,14 +5011,12 @@ async fn motrix_backend_is_fixed_at_admission_and_skips_fast_and_share_tasks() {
             }),
         )
         .await
-        .unwrap();
-    let shared = manager.task(ids[0].as_str().unwrap()).unwrap();
-    assert!(shared.checkpoint.get("downloadBackend").is_none());
-    assert!(shared.was_share);
+        .unwrap_err();
+    assert_eq!(error.code, "SHARE_DIRECT_UNSUPPORTED");
 }
 
 #[tokio::test]
-async fn canceled_motrix_download_keeps_admission_backend_when_retried() {
+async fn canceled_download_retains_motrix_routing_when_retried() {
     let dir = tempfile::tempdir().unwrap();
     let core = Core::open_no_proxy(dir.path().join("profile")).unwrap();
     core.replace_cookies(json!([{
@@ -5307,8 +5025,6 @@ async fn canceled_motrix_download_keeps_admission_backend_when_retried() {
         "domain": "quark.cn"
     }]))
     .unwrap();
-    core.set_settings(json!({"downloadBackend": "motrix"}))
-        .unwrap();
     let manager = TransferManager::open(core).unwrap();
     manager.inner.started.store(true, Ordering::SeqCst);
 
@@ -5332,21 +5048,15 @@ async fn canceled_motrix_download_keeps_admission_backend_when_retried() {
         .unwrap();
     let canceled = manager.task(&id).unwrap();
     assert_eq!(canceled.status, "canceled");
-    assert_eq!(canceled.checkpoint, json!({"downloadBackend": "motrix"}));
+    assert_eq!(canceled.checkpoint, json!({}));
 
-    // Retrying must use the backend fixed at admission, not the new setting.
-    manager
-        .inner
-        .core
-        .set_settings(json!({"downloadBackend": "builtin"}))
-        .unwrap();
     manager
         .call("transfer.retry", json!({"id": id}))
         .await
         .unwrap();
     let retried = manager.task(&id).unwrap();
     assert_eq!(retried.status, "pending");
-    assert_eq!(retried.checkpoint, json!({"downloadBackend": "motrix"}));
+    assert_eq!(retried.checkpoint, json!({}));
     assert!(crate::motrix::is_motrix_task(&retried));
 }
 
@@ -5360,8 +5070,6 @@ async fn pending_motrix_cleanup_keeps_retry_pending_until_cleanup_finishes() {
         "domain": "quark.cn"
     }]))
     .unwrap();
-    core.set_settings(json!({"downloadBackend": "motrix"}))
-        .unwrap();
     let manager = TransferManager::open(core).unwrap();
     let ids = manager
         .call(

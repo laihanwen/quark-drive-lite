@@ -24,9 +24,9 @@ macOS 默认构建 `.app`，Linux 默认构建 `.deb` 与 `.AppImage`，Windows 
 ## 公开模块与专有边界
 
 - `crates/quark-core`（AGPL-3.0-only）：独立账号会话、API、文件操作、云工具、设置、加密存储与离线 `hub.rs` 诊断空桩。
-- `crates/quark-transfer`（公开框架 AGPL-3.0-only；尚未迁移的旧下载引擎闭源）：
-  - 公开源码包含持久化任务队列与状态管理（`manager.rs`）、跨平台路径与 Range 清洗（`protocol.rs`）、Motrix 下载后端（`motrix.rs`）、基于 `libquarkpan` 的原生上传后端（`upload.rs`）及公开旧下载引擎适配器（`engine_public.rs`）；
-  - 官方完整构建通过 `--features proprietary-engine` 与 `QDL_REQUIRE_PROPRIETARY_ENGINE=1` 静态链接受控私有仓库中的 `src/engine_private/` 核心高速传输引擎；公开构建无需任何私有源码即可完成完整编译与测试。
+- `crates/quark-transfer`（AGPL-3.0-only）：
+  - 包含持久化任务队列与状态管理（`manager.rs`）、跨平台路径处理（`protocol.rs`）、Motrix 下载后端（`motrix.rs`）和基于 `libquarkpan` 的原生上传后端（`upload.rs`）；
+  - 不再包含原专有下载引擎、`engine_private/` 注入路径或 `proprietary-engine` 构建特性。
 - `crates/quark-agent`（AGPL-3.0-only）：Agent 工具层（20 个工具，含 `delete_entries`）、本机 MCP 网关、内置对话与脱敏审计日志。
 - `src-tauri`（AGPL-3.0-only）：原生窗口、登录、系统对话框、受限 IPC 命令与生命周期。
 - `src/renderer`（AGPL-3.0-only）：桌面前端界面、Tauri bridge、虚拟列表与悬浮窗。
@@ -38,14 +38,14 @@ macOS 默认构建 `.app`，Linux 默认构建 `.deb` 与 `.AppImage`，Windows 
 ## 验证边界
 
 - `npm test` 使用受控 Chrome fixture；`verify:native` 使用系统 WebView 并走 Rust IPC。在没有桌面会话的 Linux 环境，可运行 `dbus-run-session -- xvfb-run -a npm run verify:native`。
-- 公开仓库 CI（`p0-compatibility.yml`）验证纯公开 AGPL 构建；官方发版流水线（`release.yml`）强制集成私有引擎仓库与官方私有 Hub 覆盖层并执行 `QDL_REQUIRE_PROPRIETARY_ENGINE=1` 编译与全量单测，缺失任一私有组件时硬失败中断。
+- 公开仓库 CI（`p0-compatibility.yml`）验证纯公开 AGPL 构建；官方发版流水线（`release.yml`）只可额外叠加官方 Hub 覆盖层，不再拉取或编译私有传输引擎。
 - 用户资料采用本机随机密钥加密，不调用系统钥匙串或要求系统密码；同目录密钥不能防御拥有相同文件权限的进程。备份需同时保管密文与密钥。
 
 ## 官方构建与提交核对
 
 - 维护者在提交前运行 `npm run check:git-identity`。命令使用当前 GitHub CLI 的认证账号核对实际 Git Author 和 Committer。提交后可运行 `npm run check:git-identity -- --ref HEAD` 核对已写入对象。已发布的旧对象按原哈希保留。
 - 发布工作流要求标签指向使用仓库所有者 GitHub noreply 地址创建的提交。第三方 Actions 固定到完整 SHA。更新固定版本时应单独审查与运行跨平台兼容检查。
-- 受保护的 `official-build` 环境提供现有私有引擎和 Hub 覆盖层凭据。 `QDL_PRIVATE_ENGINE_REF` 使用完整提交 SHA， `QDL_PRIVATE_OVERLAY_SHA256` 使用解压后覆盖文件的 SHA-256。构建检查实际 checkout 和覆盖文件后才复制。
+- 受保护的 `official-build` 环境只提供 Hub 覆盖层凭据。 `QDL_PRIVATE_OVERLAY_SHA256` 使用解压后覆盖文件的 SHA-256，构建校验通过后才写入 `hub.rs`。
 - `official-release` 环境承载 Hub 部署凭据。仓库管理者应配置这两个环境的版本标签规则，并将对应 Secrets 从仓库范围迁入环境范围，再恢复在线发布。GitHub 环境的审批与规则由仓库所有者设置。
 
 
@@ -53,7 +53,7 @@ macOS 默认构建 `.app`，Linux 默认构建 `.deb` 与 `.AppImage`，Windows 
 
 - 下载并发对照使用回环服务，分别模拟全连接共享总速率与每条连接独立速率。比较时固定源文件、分片、连接上限和校验口径。官方测试用例还实际通过引擎跑两个模型并校验所有下载字节。
 - 本地原生冒烟报告记录 WebView 导航到界面就绪的耗时 `uiReadyMs`。使用新的资料目录重复运行可比较冷启动，同一批结果使用中位数。这个数值以 WebView 导航为起点。
-- Release 构建在 LTO 和符号剥离外重映射私有引擎的编译诊断路径。构建检查剥离后的二进制源码路径、符号和平台格式。原路径仍可在调试构建查阅。
+- Release 构建在 LTO 和符号剥离外重映射工作区、Cargo 与 target 路径。构建检查剥离后的二进制源码路径、符号和平台格式。
 
 ## Beta 与正式版
 

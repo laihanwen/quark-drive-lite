@@ -343,15 +343,6 @@ impl Core {
     pub fn earliest_critical_cookie_expiry_ms(&self) -> Option<i64> {
         session::earliest_critical_cookie_expiry_ms(&self.lock_state().document)
     }
-    /// A single authenticated session. Never broaden a host-only cookie or
-    /// mix credentials for different users when resolving a sibling service.
-    pub fn shared_cookie_in_session(&self, generation: u64, url: &Url) -> Option<String> {
-        let state = self.lock_state();
-        if generation != state.session_generation || !session::fast_selected(&state.document) {
-            return None;
-        }
-        session::shared_login_header(&state.document, url)
-    }
     pub fn active_coupon_info(&self) -> Option<(f64, Option<String>)> {
         let mut state = self.lock_state();
         let now = session::now_ms();
@@ -482,28 +473,11 @@ impl Core {
         }
         let mut state = self.inner.state.lock().unwrap();
         let before = session::settings(&state.document);
-        let selection = patch["downloadChannel"].as_str().map(str::to_owned);
-        if selection.is_some() && patch.get("channelGeneration")
-            .is_some_and(|g| g.as_u64() != Some(state.session_generation))
-        {
-            return Err(Error::new("ABORTED", "账号已切换，请重新选择下载通道"));
-        }
-        if selection.as_deref() == Some("fast")
-            && (session::account_state(&state.document)["loggedIn"] != true
-                || state.document["accountBinding"].as_str().is_none_or(str::is_empty))
-        {
-            return Err(Error::new("NEED_LOGIN", "请先登录网盘再开启快传"));
-        }
         let mut merged = session::merge_settings(before.clone(), patch);
         let feature_changed = merged != before;
         let revision = before["featureRevision"].as_u64().unwrap_or_default();
         merged["featureRevision"] = json!(revision.saturating_add(u64::from(feature_changed)));
         let mut next = state.document.clone();
-        match selection.as_deref() {
-            Some("fast") => next["fastDownloadBinding"] = next["accountBinding"].clone(),
-            Some("standard") => next["fastDownloadBinding"] = Value::Null,
-            _ => {}
-        }
         next["settings"] = merged.clone();
         next["savedAt"] = json!(session::now_ms());
         state.store.write(&next)?;
@@ -556,7 +530,6 @@ impl Core {
             doc["expired"] = json!(false);
             doc["account"] = Value::Null;
             doc["accountBinding"] = json!(fresh_binding());
-            doc["fastDownloadBinding"] = Value::Null;
         })
     }
     /// Verify candidate browser/Web cookies against `/1/clouddrive/config` BEFORE mutating
@@ -650,9 +623,6 @@ impl Core {
             } else {
                 fresh_binding()
             };
-            if doc["accountBinding"] != binding {
-                doc["fastDownloadBinding"] = Value::Null;
-            }
             doc["cookies"] = candidate_cookies;
             doc["expired"] = json!(false);
             doc["account"] = json!({ "userId": verified_uid });
@@ -1127,7 +1097,6 @@ impl Core {
                     doc["expired"] = json!(false);
                     doc["account"] = Value::Null;
                     doc["accountBinding"] = Value::Null;
-                    doc["fastDownloadBinding"] = Value::Null;
                 })?;
                 Ok(Value::Null)
             }
@@ -1306,7 +1275,6 @@ impl Core {
     fn call_status(&self) -> Value {
         let state = self.lock_state();
         let mut status = session::account_state(&state.document);
-        status["fastSelected"] = json!(session::fast_selected(&state.document));
         status["sessionGeneration"] = json!(state.session_generation);
         status
     }
@@ -1754,9 +1722,6 @@ impl Core {
             next["cookies"] = normalized;
             next["expired"] = json!(false);
             next["account"] = json!({ "userId": uid, "nickname": nick });
-            if next["accountBinding"] != binding {
-                next["fastDownloadBinding"] = Value::Null;
-            }
             next["accountBinding"] = json!(binding);
             next["savedAt"] = json!(session::now_ms());
             state.store.write(&next)?;
@@ -1772,7 +1737,6 @@ impl Core {
         Ok(json!({
             "state": "ok",
             "verified": true,
-            "fastCredReady": account["fastCredReady"],
             "account": account,
         }))
     }
@@ -2623,7 +2587,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let core = Core::open_no_proxy(dir.path()).unwrap();
         core.replace_cookies(json!([{"name":"__pus","value":"drive","domain":"quark.cn"}])).unwrap();
-        core.set_settings(json!({"downloadChannel":"fast"})).unwrap();
         let generation = core.session_generation();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = Url::parse(&format!(
@@ -2646,7 +2609,6 @@ mod tests {
             if scoped {
                 assert_eq!(core.cookie_header(), "__pus=drive");
                 assert_eq!(error.code, "FORBIDDEN");
-                assert_eq!(core.call_status()["fastSelected"], true);
                 let restored = Core::open_no_proxy(dir.path()).unwrap();
                 assert_eq!(restored.cookie_header(), "__pus=drive");
                 assert_eq!(restored.call_status()["loggedIn"], true);
@@ -2775,56 +2737,17 @@ mod tests {
         assert!(!worth_consuming_coupon(100 * 1024 * 1024, "SUPER_VIP"));
     }
 
-    #[tokio::test]
-    async fn one_login_is_enough_and_fast_selection_is_bound_to_the_user() {
-        let tmp = tempfile::tempdir().unwrap();
-        let core = Core::open_no_proxy(tmp.path()).unwrap();
-        let login = |uid: &str| VerifiedLogin {
-            generation: core.session_generation(),
-            cookies: json!([{"name":"__pus","value":"fixture","domain":"quark.cn","path":"/"}]),
-            uid: uid.to_owned(),
-        };
-        let url = Url::parse("https://pan.quark.cn/desktop/account/userinfo").unwrap();
-        assert!(core.set_settings(json!({"downloadChannel":"fast"})).is_err());
-        core.commit_login(login("42")).unwrap();
-        assert_eq!(core.settings()["downloadChannel"], "standard");
-        assert_eq!(core.call_status()["fastCredReady"], true);
-        core.set_settings(json!({"downloadChannel":"fast"})).unwrap();
-        let old = core.session_generation();
-        assert!(core.shared_cookie_in_session(old, &url).is_some());
-        assert!(core.shared_cookie_in_session(old, &Url::parse("https://example.org/").unwrap()).is_none());
-        core.commit_login(login("42")).unwrap();
-        assert!(core.shared_cookie_in_session(old, &url).is_none());
-        assert_eq!(core.settings()["downloadChannel"], "fast");
-        assert_eq!(Core::open_no_proxy(tmp.path()).unwrap().settings()["downloadChannel"], "fast");
-        core.commit_login(login("77")).unwrap();
-        assert_eq!(core.settings()["downloadChannel"], "standard");
-        let stale = json!({"downloadChannel":"fast","channelGeneration":old});
-        assert_eq!(core.set_settings(stale).unwrap_err().code, "ABORTED");
-        core.set_settings(json!({"downloadChannel":"fast"})).unwrap();
-        core.commit_login(login("")).unwrap();
-        assert_eq!(core.settings()["downloadChannel"], "standard");
-        core.set_settings(json!({"downloadChannel":"fast"})).unwrap();
-        core.call("auth.logout", Value::Null).await.unwrap();
-        assert_eq!(core.call_status()["fastCredReady"], false);
-        assert_eq!(core.settings()["downloadChannel"], "standard");
-    }
-
     #[test]
-    fn legacy_rejection_does_not_disable_the_drive_login_or_trigger_a_send() {
+    fn legacy_rejection_does_not_disable_the_drive_login() {
         let tmp = tempfile::tempdir().unwrap();
         let core = Core::open_no_proxy(tmp.path()).unwrap();
         core.replace_cookies(json!([{"name":"__pus","value":"test","domain":"quark.cn"}])).unwrap();
         core.update_state(None, false, |doc| {
-            doc["settings"]["downloadChannel"] = json!("fast");
             doc["auxAuth"] = json!({"reauthRequired":true, "ticket":"obsolete"});
         }).unwrap();
         let restored = Core::open_no_proxy(tmp.path()).unwrap();
         let status = restored.call_status();
         assert_eq!(status["loggedIn"], true);
-        assert_eq!(status["fastReauthRequired"], false);
-        assert_eq!(status["fastSelected"], false);
-        assert_eq!(restored.settings()["downloadChannel"], "standard");
         assert!(store::LocalStore::open(tmp.path()).unwrap().1.get("auxAuth").is_none());
     }
 

@@ -112,7 +112,7 @@ const browserPath=[process.env.QCK_BROWSER_PATH,process.env.CHROME_BIN,
   '/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&fs.existsSync(p));
 test('renderer DOM: virtual paging, file operations, transfers, settings and account lifecycle', { skip: !browserPath, timeout: 100000 }, async t => {
   const os = require('node:os');
-  const { spawn } = require('node:child_process');
+  const { spawn, spawnSync } = require('node:child_process');
   const { pathToFileURL } = require('node:url');
   const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
   const failures = [];
@@ -128,13 +128,20 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     child.on('error', error => { spawnError = error; });
     child.stderr.on('data', chunk => { browserLog = (browserLog + chunk).slice(-3000); });
     const stop = async () => {
-      if (child.pid && child.exitCode === null && child.signalCode === null) {
+      if (process.platform === 'win32' && child.pid) {
+        spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+        await sleep(300);
+      } else if (child.pid && child.exitCode === null && child.signalCode === null) {
         const exited = new Promise(resolve => child.once('exit', resolve));
         child.kill('SIGTERM');
         const killTimer = setTimeout(() => child.kill('SIGKILL'), 3000);
         try { await exited; } finally { clearTimeout(killTimer); }
       }
-      fs.rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      try {
+        fs.rmSync(profile, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 });
+      } catch (error) {
+        if (!['EPERM', 'EBUSY', 'ENOTEMPTY'].includes(error.code)) throw error;
+      }
     };
     const portFile = path.join(profile, 'DevToolsActivePort');
     const deadline = Date.now() + startupMs;
@@ -234,7 +241,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     window.__fixtureEmit = (name, payload) => (window.__fixtureListeners[name] || []).forEach(cb => cb({payload:structuredClone(payload)}));
     window.__fixture = {
       account:{loggedIn:true,expired:false,nickname:'Fixture',userId:'fixture-user'},
-      settings:{downloadDir:'/fixture',askDownloadDir:false,uploadConcurrency:2,downloadConcurrency:2,downloadParallel:16,downloadStrategy:'auto',downloadBackend:'builtin',downloadChannel:'standard',uploadPartConcurrency:3,theme:'light',aiBetaEnabled:false,serverOptIn:hubBeforeAuth,serverPrompted:true,tutorialSeen:true},
+      settings:{downloadDir:'/fixture',askDownloadDir:false,uploadConcurrency:2,downloadConcurrency:2,downloadParallel:16,downloadStrategy:'auto',uploadPartConcurrency:3,theme:'light',aiBetaEnabled:false,serverOptIn:hubBeforeAuth,serverPrompted:true,tutorialSeen:true},
       tasks:[], names:{}, serial:0, customSaveDir:null, deltaTransfers: deltaTransfersOnBoot,
       hubLatest:{
         ok:true,hasUpdate:true,currentVersion:'1.0.0',latestVersion:'1.0.1',
@@ -275,7 +282,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
           case 'auth.qrPoll': {
             const st = fixture.qrPollStatus || 'ok';
             if (st === 'ok') {
-              fixture.account={loggedIn:true,expired:false,nickname:'FixtureQR',userId:'fixture-qr',fastCredReady:true};
+              fixture.account={loggedIn:true,expired:false,nickname:'FixtureQR',userId:'fixture-qr'};
               window.__fixtureEmit('qk:auth-changed',fixture.account);
             }
             return {state:st,account:st==='ok'?snapshot(fixture.account):null};
@@ -893,15 +900,14 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await click('[data-view="settings"]');
     assert.equal(await evaluate('document.getElementById("set-up-part").value'), '3');
     assert.equal(await evaluate('document.getElementById("set-down-strategy").value'), 'auto');
-    assert.equal(await evaluate('document.getElementById("set-download-backend").value'), 'builtin');
     assert.equal(await evaluate('document.getElementById("manual-download-parallel").hidden'), true);
     assert.equal(await evaluate('document.getElementById("set-metadata-timeout").value'), '6');
-    for (const [id, value] of [['set-up-part', '5'], ['set-down-parallel', '12'], ['set-down-strategy', 'parallel'], ['set-download-backend', 'motrix'], ['set-metadata-timeout', '0']]) {
+    for (const [id, value] of [['set-up-part', '5'], ['set-down-parallel', '12'], ['set-down-strategy', 'parallel'], ['set-metadata-timeout', '0']]) {
       await evaluate('document.getElementById(' + JSON.stringify(id) + ').value=' + JSON.stringify(value) + ';document.getElementById(' + JSON.stringify(id) + ').dispatchEvent(new Event("change",{bubbles:true}))');
     }
     await until('!document.getElementById("manual-download-parallel").hidden', 'manual limits only in parallel mode');
     await click('[data-theme="dark"].seg');
-    await until('__fixture.settings.uploadPartConcurrency===5 && __fixture.settings.downloadParallel===12 && __fixture.settings.downloadStrategy==="parallel" && __fixture.settings.downloadBackend==="motrix" && __fixture.settings.backgroundMetadataTimeoutSeconds===0 && document.documentElement.dataset.theme==="dark"', 'settings saved');
+    await until('__fixture.settings.uploadPartConcurrency===5 && __fixture.settings.downloadParallel===12 && __fixture.settings.downloadStrategy==="parallel" && __fixture.settings.backgroundMetadataTimeoutSeconds===0 && document.documentElement.dataset.theme==="dark"', 'settings saved');
     await click('[data-view="files"]');
   });
 
@@ -1981,7 +1987,6 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await evaluate(`
       QKUI.state.shareMetrics.shareParseOk = 2;
       QKUI.state.shareMetrics.shareSaveOk = 1;
-      QKUI.state.shareMetrics.shareDirectDlOk = 1;
       QKUI.state.shareMetrics.clipboardAutoDetect = 3;
       __fixtureCalls.length = 0;
       QKUI.setView('settings');
@@ -1992,49 +1997,14 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(telCall.appMetrics.clipboardShareDetect, true);
     assert.equal(telCall.appMetrics.shareParseOk, 2);
     assert.equal(telCall.appMetrics.shareSaveOk, 1);
-    assert.equal(telCall.appMetrics.shareDirectDlOk, 1);
     assert.equal(telCall.appMetrics.clipboardAutoDetect, 3);
   });
 
-  await t.test('v1.5.0-beta.1 fast transfer UX, QR login modal, coupon banner, and betaMetrics', async () => {
+  await t.test('QR login modal, coupon banner, and betaMetrics', async () => {
     await cdp('Page.navigate', { url: rendererUrl + '?deltaTransfers=1' });
     await until('performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'boot ready for v1.5.0-beta.1 checks');
 
-    // 1) Fast self-delivery is opt-in and never starts another login.
-    await evaluate('QKUI.setView("features"); __fixtureCalls.length = 0;');
-    assert.equal(await evaluate('document.getElementById("set-down-channel").value'), 'standard');
-    await click('#set-fast-self');
-    await until('document.getElementById("set-down-channel").value === "fast" && document.getElementById("set-fast-self").checked', 'feature and download selector agree');
-    assert.equal(await evaluate('!!document.getElementById("btn-banner-qr-activate")'), false);
-    assert.equal(await evaluate('__fixtureCalls.some(c => c.method === "auth.qrStart" || c.method === "auth.login")'), false);
-    assert.match(await evaluate('document.getElementById("down-channel-hint").textContent'), /发给自己/);
-
-    // 2) Transfers banner + per-task channel pills (fast / fallback / standard)
-    await evaluate(`
-      __fixture.transferRevision = 20;
-      __fixture.tasks = [
-        { id: 't-ch-fast', kind: 'download', name: 'movie.mkv', size: 2048, transferred: 1024, status: 'running', speed: 4096, eta: 1, channel: 'fast' },
-        { id: 't-ch-fb', kind: 'download', name: 'archive.zip', size: 2048, transferred: 512, status: 'running', speed: 1024, eta: 2, channel: 'standard', fallbackReason: 'FAST_CDN_412' },
-        { id: 't-ch-std', kind: 'download', name: 'notes.txt', size: 512, transferred: 512, status: 'done', speed: 0, eta: 0, channel: 'standard' }
-      ];
-      __fixture.changedTasks = __fixture.tasks;
-      __fixture.transferSummary = { total: 3, active: 2, running: 2, pending: 0, paused: 0, failed: 0, finished: 1, downSpeed: 5120, upSpeed: 0 };
-      QKUI.setView('transfers');
-      window.__fixtureEmit('qk:transfer-revision', 20);
-    `);
-    await until('document.querySelectorAll(".tchannel-fast").length === 1 && document.querySelectorAll(".tchannel-fallback").length === 1 && document.querySelectorAll(".tchannel-standard").length === 1', 'channel pills rendered');
-    assert.equal(await evaluate('document.getElementById("transfer-fast-banner").hidden'), false, 'fast transfer banner visible in fast mode');
-    const fbTitle = await evaluate('document.querySelector(".tchannel-fallback").title');
-    assert.ok(fbTitle.includes('回退普通通道') && fbTitle.includes('快传节点限流'), 'B05 fallback pill exposes friendly fallback reason tooltip: ' + fbTitle);
-
-    // Switch to standard via banner button
-    await evaluate('__fixtureCalls.length = 0;');
-    await click('#btn-switch-standard');
-    await until('__fixtureCalls.some(c => c.method === "settings.set" && c.params && c.params.downloadChannel === "standard")', 'settings.set called for standard switch');
-    assert.equal(await evaluate('document.getElementById("set-down-channel").value'), 'standard');
-    assert.equal(await evaluate('document.getElementById("set-fast-self").checked'), false);
-
-    // 3) Offline SVG QR login modal from #btn-qr-login-2 (B12 + B02 cancel + B03 ok/fastCredReady)
+    // Offline SVG QR login modal from #btn-qr-login-2 (B12 + B02 cancel + B03 ok)
     await evaluate(`
       __fixtureCalls.length = 0;
       __fixture.qrPollStatus = 'waiting';
@@ -2047,13 +2017,13 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await click('.dlg-qr .dlg-foot .btn:last-child');
     await until('!document.querySelector(".dlg-qr") && __fixtureCalls.some(c => c.method === "auth.qrCancel")', 'B02 closing QR modal cancels polling token');
 
-    // Re-open, inspect waiting SVG, then transition to ok and check fastCredReady (B03)
+    // Re-open, inspect waiting SVG, then transition to ok and verify login state (B03)
     await evaluate('__fixtureCalls.length = 0; __fixture.qrPollStatus = "waiting";');
     await click('#btn-qr-login-2');
     await until('!!document.querySelector(".dlg-qr .qr-modal-box img[src^=\\"data:image/svg+xml\\"]")', 'QR SVG ready before ok transition');
     await evaluate('__fixture.qrPollStatus = "ok";');
     await until('__fixtureCalls.some(c => c.method === "auth.qrPoll")', 'auth.qrPoll invoked');
-    await until('QKUI.state.account && QKUI.state.account.fastCredReady === true && !document.querySelector(".dlg-qr")', 'QR login confirmed, updated fastCredReady, and closed modal');
+    await until('QKUI.state.account && QKUI.state.account.loggedIn === true && !document.querySelector(".dlg-qr")', 'QR login confirmed and modal closed');
 
     // 4) Coupon check -> inline banner -> user-triggered consume
     await evaluate(`
@@ -2088,8 +2058,6 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await click('#set-hub-optin [data-hub-optin="on"]');
     await until('__fixtureCalls.some(c => c.method === "hub.sendTelemetry")', 'telemetry sent with betaMetrics');
     const betaTel = await evaluate('__fixtureCalls.filter(c => c.method === "hub.sendTelemetry").at(-1).params');
-    assert.equal(betaTel.appMetrics.downloadChannel, 'standard');
-    assert.ok(betaTel.appMetrics.channelSwitches >= 1);
     assert.ok(betaTel.appMetrics.qrLoginAttempts >= 1);
     assert.ok(betaTel.appMetrics.qrLoginOk >= 1);
     assert.ok(betaTel.appMetrics.couponChecks >= 1);
@@ -2191,12 +2159,12 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(await clears(), before, 'old confirmation must not submit a clear for a new account');
   });
 
-  await t.test('all 25 desktop switches change both the displayed and saved value without reloading', async () => {
+  await t.test('all desktop switches change both the displayed and saved value without reloading', async () => {
     await cdp('Page.navigate', { url: rendererUrl + '?deltaTransfers=1' });
     await until('performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'feature fixture ready');
     await evaluate('QKUI.setView("features"); __fixtureCalls.length = 0; window.switchRun = 1');
     const rows = await evaluate('Array.from(document.querySelectorAll(".module-row[data-feature]"), r => [r.dataset.feature,r.querySelector("input").id])');
-    assert.equal(rows.length, 25);
+    assert.equal(rows.length, 24);
     for (const [key, id] of rows) {
       for (const on of [true, false]) {
         if (await evaluate(`document.getElementById("${id}").checked`) === on) {
@@ -2204,7 +2172,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
           await until(`document.getElementById("${id}").checked !== ${on} && !document.getElementById("module-count").textContent.includes("保存中")`, 'prepare ' + key);
         }
         await click('#' + id);
-        const value = key === 'downloadChannel' ? (on ? 'fast' : 'standard') : on;
+        const value = on;
         await until(`document.getElementById("${id}").checked === ${on} &&
           __fixture.settings["${key}"] === ${JSON.stringify(value)} &&
           QKUI.state.settings["${key}"] === ${JSON.stringify(value)} &&

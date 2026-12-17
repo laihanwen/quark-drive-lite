@@ -5,10 +5,6 @@ edition = "2021"
 license = "AGPL-3.0-only"
 default-run = "quark-drive-lite-tauri"
 
-[features]
-default = []
-proprietary-engine = ["quark-transfer/proprietary-engine"]
-
 [build-dependencies]
 tauri-build = { version = "=2.7.3", features = [] }
 
