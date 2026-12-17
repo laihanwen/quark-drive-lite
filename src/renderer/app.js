@@ -3436,7 +3436,60 @@
     // Totals are already in the always-visible status bar.
   }
 
-  function renderStatusBar(knownBytes) {
+  function selectionSizeSummary(visibleOnly) {
+    var summary = {
+      count: 0,
+      knownCount: 0,
+      unknownCount: 0,
+      pendingCount: 0,
+      approximate: false,
+      totalBytes: 0
+    };
+    state.selected.forEach(function (fid) {
+      var it = state.itemMap[fid];
+      if (!it || (visibleOnly && !matchesFilter(it))) return;
+      summary.count += 1;
+      if (it.dir) {
+        var cached = dirDetailCache.get(String(it.fid));
+        if (cached && Number.isFinite(cached.size) && cached.size >= 0) {
+          summary.knownCount += 1;
+          summary.totalBytes += Number(cached.size);
+          if (cached.finished === false) summary.pendingCount += 1;
+          if (cached.failed === true) summary.approximate = true;
+        } else {
+          summary.unknownCount += 1;
+        }
+        return;
+      }
+      if (it.sizeKnown !== false && Number.isFinite(Number(it.size)) && Number(it.size) >= 0) {
+        summary.knownCount += 1;
+        summary.totalBytes += Number(it.size);
+      } else {
+        summary.unknownCount += 1;
+      }
+    });
+    return summary;
+  }
+
+  function selectionSizeLabel(count, summary) {
+    var text = '已选 ' + count + ' 项';
+    if (summary.knownCount > 0) {
+      text += ' · ' + (summary.approximate ? '约 ' : '') + fmtSize(summary.totalBytes);
+    } else if (summary.unknownCount > 0) {
+      text += ' · 大小未知';
+    }
+    if (summary.knownCount > 0 && summary.unknownCount > 0) {
+      text += '，' + summary.unknownCount + ' 项大小未知';
+    }
+    if (summary.pendingCount > 0) {
+      text += '，' + summary.pendingCount + ' 个文件夹仍在统计';
+    } else if (summary.approximate) {
+      text += '（部分为上次统计）';
+    }
+    return text;
+  }
+
+  function renderStatusBar(selectionSummary) {
     if (!el.statusbarSummary) return;
     if (!API.injected) {
       el.statusbarSummary.textContent = '未连接客户端后端';
@@ -3461,12 +3514,8 @@
       parts.push('当前显示 ' + visible.length + ' 项（' + dirs + ' 文件夹 · ' + files + ' 文件）');
     }
     if (state.selected.size > 0) {
-      var selBytes = knownBytes || 0;
-      if (knownBytes === undefined) state.selected.forEach(function (fid) {
-        var it = state.itemMap[fid];
-        if (it && !it.dir && it.size > 0) selBytes += Number(it.size) || 0;
-      });
-      parts.push('已选 ' + state.selected.size + ' 项' + (selBytes > 0 ? ' · ' + fmtSize(selBytes) : ''));
+      var summary = selectionSummary || selectionSizeSummary(false);
+      parts.push(selectionSizeLabel(summary.count || state.selected.size, summary));
     }
     el.statusbarSummary.textContent = parts.join('  |  ');
   }
@@ -3477,7 +3526,6 @@
     var loaded = items.length;
     var visibleSelCount = 0;
     var totalSelCount = 0;
-    var selBytes = 0;
     var singleSelectedItem = null;
     state.selected.forEach(function (fid) {
       var it = state.itemMap[fid];
@@ -3485,7 +3533,6 @@
         totalSelCount += 1;
         visibleSelCount += 1;
         singleSelectedItem = it;
-        if (!it.dir && it.size > 0) selBytes += Number(it.size) || 0;
       }
     });
     box.checked = loaded > 0 && visibleSelCount >= loaded;
@@ -3502,8 +3549,7 @@
 
     if (el.fileCard) el.fileCard.classList.toggle('has-selection', totalSelCount > 0);
     if (totalSelCount > 0) {
-      el.bulkCount.textContent = '已选 ' + totalSelCount + ' 项'
-        + (selBytes > 0 ? ' · ' + fmtSize(selBytes) : '');
+      el.bulkCount.textContent = selectionSizeLabel(totalSelCount, selectionSizeSummary(true));
       var shouldDefer = deferBulkDockOnce && el.bulkbar.hidden;
       deferBulkDockOnce = false;
       if (shouldDefer) {
@@ -3525,7 +3571,7 @@
       el.bulkbar.classList.remove('bulk-dock-delay');
       el.bulkbar.hidden = true;
     }
-    renderStatusBar(selBytes);
+    renderStatusBar(selectionSizeSummary(false));
     if (state.inspectorOpen) renderInspector();
   }
 
@@ -3668,6 +3714,7 @@
         var row = rowMap.get(key);
         var it = findItem(key);
         if (row && it) updateRow(row, it);
+        if (state.selected.has(key)) updateSelectAll();
         if (state.inspectorOpen && state.inspectorFid === key && it) {
           renderInspector(it);
         }
@@ -3679,6 +3726,7 @@
           var failedItem = findItem(key);
           var failedRow = rowMap.get(key);
           if (failedItem && failedRow) updateRow(failedRow, failedItem);
+          if (state.selected.has(key)) updateSelectAll();
           if (failedItem && state.inspectorOpen && state.inspectorFid === key) renderInspector(failedItem);
         }
         return null;

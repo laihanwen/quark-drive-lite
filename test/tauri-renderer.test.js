@@ -1632,6 +1632,10 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
 
     // 增量勾选第二个文件夹，触发多选总大小统计
     await click('.row[data-fid="folder-B"] input[type="checkbox"]');
+    await until('document.getElementById("bulk-count").textContent.includes("已选 2 项") && document.getElementById("bulk-count").textContent.includes("221 MB")', 'bulk summary includes cached folder sizes');
+    await click('.row[data-fid="tool-zip"] input[type="checkbox"]');
+    await until('document.getElementById("bulk-count").textContent.includes("已选 3 项") && document.getElementById("bulk-count").textContent.includes("236 MB")', 'mixed folder and file selection uses one total');
+    await click('.row[data-fid="tool-zip"] input[type="checkbox"]');
     await until('!!document.getElementById("btn-inspector-calc-multi")', 'multi-select folder calc button visible');
     await click('#btn-inspector-calc-multi');
     await until('document.getElementById("inspector-body").textContent.includes("221 MB") && document.getElementById("inspector-body").textContent.includes("10 项")', 'multi-select folder total calculated');
