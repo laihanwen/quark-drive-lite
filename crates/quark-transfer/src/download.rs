@@ -8,6 +8,7 @@
 
 use crate::manager::{err, io_err, Result, RunTelemetry, TransferManager};
 use crate::protocol::safe_name;
+use md5::{Digest, Md5};
 use quark_core::DownloadHandoff;
 use reqwest::{
     header::{self, HeaderName, HeaderValue},
@@ -29,6 +30,10 @@ const MAX_TRANSFER_ATTEMPTS: usize = 6;
 const MAX_REDIRECTS: usize = 5;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const WRITE_BUFFER_BYTES: usize = 512 * 1024;
+const MIN_RATE_BUFFER_BYTES: usize = 4 * 1024;
+const CHECKSUM_BUFFER_BYTES: usize = 1024 * 1024;
+const BUFFER_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug)]
 struct ResumeState {
@@ -37,6 +42,8 @@ struct ResumeState {
     total: Option<u64>,
     etag: Option<String>,
     last_modified: Option<String>,
+    md5: Option<String>,
+    resume_from: u64,
     publishing: bool,
 }
 
@@ -46,6 +53,7 @@ enum Step {
     Retry {
         error: quark_core::Error,
         reset_partial: bool,
+        retry_after: Option<Duration>,
     },
 }
 
@@ -90,6 +98,14 @@ struct StreamContext<'a> {
     token: &'a CancellationToken,
     tel: &'a std::sync::Arc<RunTelemetry>,
     limiter: &'a mut RateLimiter,
+    hasher: &'a mut Option<Md5>,
+    hashed_bytes: &'a mut u64,
+}
+
+struct FlushTarget<'a> {
+    manager: &'a TransferManager,
+    task_id: &'a str,
+    total: Option<u64>,
 }
 
 fn stable_hash(input: &str) -> u64 {
@@ -172,6 +188,12 @@ fn state_from_task(task: &crate::manager::Task) -> Option<ResumeState> {
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
             .map(str::to_owned),
+        md5: value
+            .get("md5")
+            .and_then(Value::as_str)
+            .filter(|value| value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase),
+        resume_from: value.get("resumeFrom").and_then(Value::as_u64).unwrap_or(0),
         publishing: value
             .get("publishing")
             .and_then(Value::as_bool)
@@ -185,6 +207,7 @@ fn checkpoint_value(task: &crate::manager::Task, state: &ResumeState) -> Value {
         "fid": task.fid.as_deref().unwrap_or(""),
         "partFile": state.part_file,
         "finalFile": state.final_file,
+        "resumeFrom": state.resume_from,
         "publishing": state.publishing,
     });
     if let Some(total) = state.total {
@@ -195,6 +218,9 @@ fn checkpoint_value(task: &crate::manager::Task, state: &ResumeState) -> Value {
     }
     if let Some(last_modified) = state.last_modified.as_deref() {
         inner["lastModified"] = json!(last_modified);
+    }
+    if let Some(md5) = state.md5.as_deref() {
+        inner["md5"] = json!(md5);
     }
     json!({ CHECKPOINT_KEY: inner })
 }
@@ -287,7 +313,32 @@ fn merge_total(current: Option<u64>, observed: Option<u64>) -> Result<Option<u64
     }
 }
 
-fn make_client(no_proxy: bool) -> Result<Client> {
+fn required_disk_bytes(total: u64, completed: u64) -> u64 {
+    let remaining = total.saturating_sub(completed);
+    let margin = (remaining / 100).clamp(1024 * 1024, 64 * 1024 * 1024);
+    remaining.saturating_add(margin)
+}
+
+fn check_disk_capacity(total: u64, completed: u64, available: u64) -> Result<()> {
+    let required = required_disk_bytes(total, completed);
+    if available >= required {
+        return Ok(());
+    }
+    Err(err("LOCAL_IO", "本地磁盘空间不足，请清理空间后重试").with_io_kind("StorageFull"))
+}
+
+fn ensure_disk_capacity(save_dir: &Path, total: u64, completed: u64) -> Result<()> {
+    if completed >= total {
+        return Ok(());
+    }
+    match fs2::available_space(save_dir) {
+        Ok(available) => check_disk_capacity(total, completed, available),
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => Ok(()),
+        Err(error) => Err(io_err(error)),
+    }
+}
+
+pub(crate) fn make_client(no_proxy: bool) -> Result<Client> {
     let mut builder = Client::builder()
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(15))
@@ -374,11 +425,30 @@ fn http_error(status: u16, message: &str) -> quark_core::Error {
     error
 }
 
-fn retry_http(status: u16, message: &str) -> Step {
+fn retry_http(status: u16, message: &str, retry_after: Option<Duration>) -> Step {
     Step::Retry {
         error: http_error(status, message),
         reset_partial: false,
+        retry_after,
     }
+}
+
+fn parse_retry_after(value: Option<&str>) -> Option<Duration> {
+    let seconds = value?.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(seconds.min(30)))
+}
+
+fn retry_delay(attempt: usize, retry_after: Option<Duration>) -> Duration {
+    let exponential = Duration::from_millis(80u64 << attempt.min(4));
+    let base = retry_after
+        .map(|delay| delay.min(Duration::from_secs(30)).max(exponential))
+        .unwrap_or(exponential);
+    let jitter_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos()
+        % 80_000_000;
+    base.saturating_add(Duration::from_nanos(u64::from(jitter_ns)))
 }
 
 fn handoff_retryable(error: &quark_core::Error) -> bool {
@@ -419,6 +489,43 @@ enum FetchResult {
     Response(Response),
     Retry(quark_core::Error),
     Cancelled,
+}
+
+async fn flush_write_buffer(
+    file: &mut tokio::fs::File,
+    buffer: &mut Vec<u8>,
+    limit: usize,
+    target: &FlushTarget<'_>,
+    context: &mut StreamContext<'_>,
+    written: &mut u64,
+) -> Result<bool> {
+    if buffer.is_empty() {
+        return Ok(true);
+    }
+    let length = buffer.len().min(limit.max(1));
+    let write_started = Instant::now();
+    file.write_all(&buffer[..length]).await.map_err(io_err)?;
+    context.tel.add_download_write_time(write_started.elapsed());
+    if let Some(hasher) = context.hasher.as_mut() {
+        let hash_started = Instant::now();
+        hasher.update(&buffer[..length]);
+        *context.hashed_bytes = context.hashed_bytes.saturating_add(length as u64);
+        context.tel.add_download_hash_time(hash_started.elapsed());
+    }
+    context.tel.add_wire_bytes(length as u64);
+    *written = written.saturating_add(length as u64);
+    buffer.drain(..length);
+    target.manager.progress_with_telemetry(
+        target.task_id,
+        *written,
+        target.total.unwrap_or(0),
+        Some(context.tel),
+    )?;
+    Ok(context
+        .limiter
+        .wait(length as u64, context.token)
+        .await
+        .is_ok())
 }
 
 async fn send_with_redirects(
@@ -506,18 +613,24 @@ async fn stream_once(
 
     let headers = request_headers(&handoff.headers)?;
     let if_range = if_range_value(state);
-    let response =
-        match send_with_redirects(client, handoff, &headers, offset, if_range, context.token).await
-        {
-            FetchResult::Response(response) => response,
-            FetchResult::Retry(error) => {
-                return Ok(Step::Retry {
-                    error,
-                    reset_partial: false,
-                })
-            }
-            FetchResult::Cancelled => return Ok(Step::Cancelled),
-        };
+    let request_started = Instant::now();
+    let fetched =
+        send_with_redirects(client, handoff, &headers, offset, if_range, context.token).await;
+    context
+        .tel
+        .add_download_request_time(request_started.elapsed());
+    let response = match fetched {
+        FetchResult::Response(response) => response,
+        FetchResult::Retry(error) => {
+            return Ok(Step::Retry {
+                error,
+                reset_partial: false,
+                retry_after: None,
+            })
+        }
+        FetchResult::Cancelled => return Ok(Step::Cancelled),
+    };
+    context.tel.record_download_protocol(response.version());
 
     let status = response.status();
     if status == StatusCode::UNAUTHORIZED
@@ -525,21 +638,33 @@ async fn stream_once(
         || status == StatusCode::NOT_FOUND
         || status == StatusCode::GONE
     {
-        return Ok(retry_http(status.as_u16(), "下载地址已失效，请稍后重试"));
+        return Ok(retry_http(
+            status.as_u16(),
+            "下载地址已失效，请稍后重试",
+            None,
+        ));
     }
     if status == StatusCode::RANGE_NOT_SATISFIABLE {
         if offset > 0 {
             return Ok(Step::Retry {
                 error: err("NETWORK", "无法从现有断点继续下载"),
                 reset_partial: true,
+                retry_after: None,
             });
         }
         return Err(http_error(status.as_u16(), "下载服务器拒绝了文件请求"));
     }
     if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        let retry_after = parse_retry_after(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+        );
         return Ok(retry_http(
             status.as_u16(),
             "下载服务器暂时不可用，请稍后重试",
+            retry_after,
         ));
     }
     if status != StatusCode::OK && status != StatusCode::PARTIAL_CONTENT {
@@ -560,6 +685,7 @@ async fn stream_once(
         return Ok(Step::Retry {
             error: err("DOWNLOAD_SIZE_MISMATCH", "远端文件已变化，正在重新下载"),
             reset_partial: true,
+            retry_after: None,
         });
     }
 
@@ -577,6 +703,7 @@ async fn stream_once(
             return Ok(Step::Retry {
                 error: err("DOWNLOAD_RESPONSE", "下载分段与本地进度不一致，正在恢复"),
                 reset_partial: true,
+                retry_after: None,
             });
         }
         if content_length.is_some_and(|length| length != end - start + 1) {
@@ -588,6 +715,7 @@ async fn stream_once(
                 return Ok(Step::Retry {
                     error,
                     reset_partial: true,
+                    retry_after: None,
                 })
             }
         };
@@ -610,6 +738,7 @@ async fn stream_once(
                 return Ok(Step::Retry {
                     error,
                     reset_partial: true,
+                    retry_after: None,
                 })
             }
         };
@@ -629,7 +758,14 @@ async fn stream_once(
     }
     state.publishing = false;
     persist_state(manager, task, state)?;
+    manager.set_download_phase(&task.id, "downloading")?;
 
+    if write_from == 0 {
+        *context.hasher = state.md5.as_ref().map(|_| Md5::new());
+        *context.hashed_bytes = 0;
+    } else if *context.hashed_bytes != write_from {
+        *context.hasher = None;
+    }
     let mut file = open_partial(&part).await?;
     file.set_len(write_from).await.map_err(io_err)?;
     use tokio::io::AsyncSeekExt;
@@ -638,63 +774,149 @@ async fn stream_once(
         .map_err(io_err)?;
 
     let mut written = write_from;
+    let buffer_limit = if task.rate_limit_bps == 0 {
+        WRITE_BUFFER_BYTES
+    } else {
+        usize::try_from(task.rate_limit_bps / 4)
+            .unwrap_or(WRITE_BUFFER_BYTES)
+            .clamp(MIN_RATE_BUFFER_BYTES, WRITE_BUFFER_BYTES)
+    };
+    let mut buffer = Vec::with_capacity(buffer_limit + 16 * 1024);
+    let target = FlushTarget {
+        manager,
+        task_id: &task.id,
+        total,
+    };
     manager.progress_with_telemetry(&task.id, written, total.unwrap_or(0), Some(context.tel))?;
 
     loop {
         if context.token.is_cancelled() {
+            flush_write_buffer(
+                &mut file,
+                &mut buffer,
+                usize::MAX,
+                &target,
+                context,
+                &mut written,
+            )
+            .await?;
             file.flush().await.map_err(io_err)?;
             return Ok(Step::Cancelled);
         }
-        let next = tokio::select! {
-            biased;
-            _ = context.token.cancelled() => {
-                file.flush().await.map_err(io_err)?;
-                return Ok(Step::Cancelled);
+        let next = {
+            let next_chunk = response.chunk();
+            tokio::pin!(next_chunk);
+            loop {
+                let wait = if buffer.is_empty() {
+                    IDLE_READ_TIMEOUT
+                } else {
+                    BUFFER_FLUSH_INTERVAL
+                };
+                let read_started = Instant::now();
+                tokio::select! {
+                    biased;
+                    _ = context.token.cancelled() => {
+                        flush_write_buffer(
+                            &mut file,
+                            &mut buffer,
+                            usize::MAX,
+                            &target,
+                            context,
+                            &mut written,
+                        ).await?;
+                        file.flush().await.map_err(io_err)?;
+                        return Ok(Step::Cancelled);
+                    }
+                    result = &mut next_chunk => {
+                        context.tel.add_download_read_time(read_started.elapsed());
+                        break result;
+                    }
+                    _ = tokio::time::sleep(wait) => {
+                        context.tel.add_download_read_time(read_started.elapsed());
+                        if !buffer.is_empty() {
+                            if !flush_write_buffer(
+                                &mut file,
+                                &mut buffer,
+                                usize::MAX,
+                                &target,
+                                context,
+                                &mut written,
+                            ).await? {
+                                file.flush().await.map_err(io_err)?;
+                                return Ok(Step::Cancelled);
+                            }
+                            continue;
+                        }
+                        return Ok(Step::Retry {
+                            error: err("TIMEOUT", "下载数据接收超时"),
+                            reset_partial: false,
+                            retry_after: None,
+                        });
+                    }
+                }
             }
-            next = tokio::time::timeout(IDLE_READ_TIMEOUT, response.chunk()) => next,
         };
         let chunk = match next {
             Err(_) => {
-                file.flush().await.map_err(io_err)?;
-                return Ok(Step::Retry {
-                    error: err("TIMEOUT", "下载数据接收超时"),
-                    reset_partial: false,
-                });
-            }
-            Ok(Err(_)) => {
+                flush_write_buffer(
+                    &mut file,
+                    &mut buffer,
+                    usize::MAX,
+                    &target,
+                    context,
+                    &mut written,
+                )
+                .await?;
                 file.flush().await.map_err(io_err)?;
                 return Ok(Step::Retry {
                     error: err("NETWORK", "下载数据连接中断"),
                     reset_partial: false,
+                    retry_after: None,
                 });
             }
-            Ok(Ok(None)) => break,
-            Ok(Ok(Some(chunk))) => chunk,
+            Ok(None) => break,
+            Ok(Some(chunk)) => chunk,
         };
+        context.tel.observe_download_first_byte();
         if let Some(total) = total {
-            if written.saturating_add(chunk.len() as u64) > total {
+            if written
+                .saturating_add(buffer.len() as u64)
+                .saturating_add(chunk.len() as u64)
+                > total
+            {
+                buffer.clear();
                 file.set_len(0).await.map_err(io_err)?;
+                *context.hasher = None;
+                *context.hashed_bytes = 0;
                 return Err(err("DOWNLOAD_RESPONSE", "下载服务器发送的数据超过文件大小"));
             }
         }
-        file.write_all(&chunk).await.map_err(io_err)?;
-        written = written.saturating_add(chunk.len() as u64);
-        manager.progress_with_telemetry(
-            &task.id,
-            written,
-            total.unwrap_or(0),
-            Some(context.tel),
-        )?;
-        if context
-            .limiter
-            .wait(chunk.len() as u64, context.token)
-            .await
-            .is_err()
-        {
-            file.flush().await.map_err(io_err)?;
-            return Ok(Step::Cancelled);
+        buffer.extend_from_slice(&chunk);
+        while buffer.len() >= buffer_limit {
+            if !flush_write_buffer(
+                &mut file,
+                &mut buffer,
+                buffer_limit,
+                &target,
+                context,
+                &mut written,
+            )
+            .await?
+            {
+                file.flush().await.map_err(io_err)?;
+                return Ok(Step::Cancelled);
+            }
         }
     }
+    flush_write_buffer(
+        &mut file,
+        &mut buffer,
+        usize::MAX,
+        &target,
+        context,
+        &mut written,
+    )
+    .await?;
     file.flush().await.map_err(io_err)?;
 
     if let Some(total) = total {
@@ -705,6 +927,7 @@ async fn stream_once(
                     format!("下载连接提前结束（已保存 {}/{} 字节）", written, total),
                 ),
                 reset_partial: false,
+                retry_after: None,
             });
         }
     } else {
@@ -770,6 +993,7 @@ async fn finish_download(
     total: u64,
     tel: &std::sync::Arc<RunTelemetry>,
 ) -> Result<()> {
+    manager.set_download_phase(&task.id, "publishing")?;
     manager.progress_with_telemetry(&task.id, total, total, Some(tel))?;
     manager.update(
         &task.id,
@@ -798,6 +1022,7 @@ async fn publish_completed(
     total: u64,
     tel: &std::sync::Arc<RunTelemetry>,
 ) -> Result<PathBuf> {
+    manager.set_download_phase(&task.id, "publishing")?;
     let desired = safe_name(&state.final_file);
     for index in 0..10_000u64 {
         let candidate = collision_name(&desired, index);
@@ -832,6 +1057,18 @@ pub(crate) async fn run_download(
     let generation = manager.bound_generation()?;
     let task = manager.task(id)?;
     let fid = task.fid.clone().unwrap_or_default();
+    #[cfg(test)]
+    let test_base = { manager.inner.download_handoff_base.lock().unwrap().clone() };
+    #[cfg(test)]
+    if let Some(base) = test_base {
+        return run_download_with_handoff(manager, id, token, tel, || {
+            manager
+                .inner
+                .core
+                .download_handoff_for_test(generation, &fid, &base)
+        })
+        .await;
+    }
     run_download_with_handoff(manager, id, token, tel, || {
         manager.inner.core.download_handoff(generation, &fid)
     })
@@ -901,6 +1138,8 @@ where
                     total: None,
                     etag: None,
                     last_modified: None,
+                    md5: None,
+                    resume_from: 0,
                     publishing: false,
                 }
             } else {
@@ -915,6 +1154,8 @@ where
                 total: None,
                 etag: None,
                 last_modified: None,
+                md5: None,
+                resume_from: 0,
                 publishing: false,
             }
         }
@@ -923,21 +1164,62 @@ where
     state.part_file = part_file_for(&task.id);
     persist_state(manager, &task, &state)?;
 
-    let client = make_client(manager.inner.core.is_no_proxy())?;
+    let client = manager.inner.download_client.clone();
     let mut limiter = RateLimiter::new(task.rate_limit_bps);
     let mut attempts = 0usize;
     let mut last_error = None;
+    let mut retry_after = None;
+    let mut hasher = None;
+    let mut hashed_bytes = 0u64;
+    if part_size(&part).await.unwrap_or(0) > 0 {
+        tel.set_resumed(true);
+    }
 
     loop {
         if token.is_cancelled() {
             return Err(err("ABORTED", "下载已暂停"));
         }
         let offset = part_size(&part).await.unwrap_or(0);
+        if offset > 0 && state.resume_from != offset {
+            state.resume_from = offset;
+            persist_state(manager, &task, &state)?;
+        }
+        if let Some(total) = state.total {
+            let reserve_started = Instant::now();
+            ensure_disk_capacity(&save_dir, total, offset)?;
+            tel.add_download_reserve_time(reserve_started.elapsed());
+        }
         if state.total.is_some_and(|total| offset == total) {
             manager.check_session()?;
             let total = offset;
             if total == 0 {
                 let _ = open_partial(&part).await?;
+            }
+            if state.md5.is_some() {
+                manager.set_download_phase(&task.id, "verifying")?;
+            }
+            if !content_matches_expected(&part, total, &state, token, &mut hasher, hashed_bytes)
+                .await?
+            {
+                match tokio::fs::remove_file(&part).await {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(io_err(error)),
+                }
+                state.etag = None;
+                state.last_modified = None;
+                state.total = None;
+                state.publishing = false;
+                state.resume_from = 0;
+                hasher = None;
+                hashed_bytes = 0;
+                attempts += 1;
+                last_error = Some(err("CHECKSUM_MISMATCH", "下载文件校验失败，正在重新下载"));
+                retry_after = None;
+                tel.inc_retry();
+                manager.note_download_retry(&task.id)?;
+                persist_state(manager, &task, &state)?;
+                continue;
             }
             publish_completed(manager, &task, &mut state, &save_dir, &part, total, tel).await?;
             return Ok(());
@@ -947,7 +1229,7 @@ where
                 .unwrap_or_else(|| err("NETWORK", "下载多次重试后仍然失败，请检查网络后重试")));
         }
         if attempts > 0 {
-            let delay = Duration::from_millis(80u64 << attempts.min(4));
+            let delay = retry_delay(attempts, retry_after.take());
             tokio::select! {
                 biased;
                 _ = token.cancelled() => return Err(err("ABORTED", "下载已暂停")),
@@ -956,32 +1238,33 @@ where
         }
 
         manager.check_session()?;
-        let handoff = match tokio::select! {
+        manager.set_download_phase(&task.id, "fetching")?;
+        let handoff_started = Instant::now();
+        let handoff_result = tokio::select! {
             biased;
             _ = token.cancelled() => return Err(err("ABORTED", "下载已暂停")),
             result = handoff_provider() => result,
-        } {
+        };
+        tel.add_link_ms(handoff_started.elapsed().as_millis() as u64);
+        let handoff = match handoff_result {
             Ok(handoff) => handoff,
             Err(error) if attempts + 1 < MAX_TRANSFER_ATTEMPTS && handoff_retryable(&error) => {
                 last_error = Some(error);
+                retry_after = None;
                 attempts += 1;
+                tel.inc_retry();
+                manager.note_download_retry(&task.id)?;
                 continue;
             }
             Err(error) => return Err(error),
         };
+        let mut source_changed = false;
         if let Some(size) = handoff.size.filter(|size| *size > 0) {
             match merge_total(state.total, Some(size)) {
                 Ok(total) => state.total = total,
                 Err(_) => {
-                    match tokio::fs::remove_file(&part).await {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(io_err(error)),
-                    }
                     state.total = Some(size);
-                    state.etag = None;
-                    state.last_modified = None;
-                    state.publishing = false;
+                    source_changed = true;
                 }
             }
             manager.update(
@@ -993,12 +1276,49 @@ where
                 false,
             )?;
         }
+        if let Some(md5) = handoff.md5.as_deref() {
+            if state
+                .md5
+                .as_deref()
+                .is_some_and(|saved| !saved.eq_ignore_ascii_case(md5))
+            {
+                source_changed = true;
+            }
+            state.md5 = Some(md5.to_ascii_lowercase());
+        }
+        if source_changed {
+            match tokio::fs::remove_file(&part).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_err(error)),
+            }
+            state.etag = None;
+            state.last_modified = None;
+            state.publishing = false;
+            state.resume_from = 0;
+            hasher = None;
+            hashed_bytes = 0;
+        }
+        let expected_total = state.total.or_else(|| {
+            task.size_known
+                .then_some(task.size)
+                .filter(|size| *size > 0)
+        });
+        if let Some(total) = expected_total {
+            let completed = part_size(&part).await.unwrap_or(0);
+            let reserve_started = Instant::now();
+            ensure_disk_capacity(&save_dir, total, completed)?;
+            tel.add_download_reserve_time(reserve_started.elapsed());
+        }
         persist_state(manager, &task, &state)?;
+        manager.set_download_phase(&task.id, "connecting")?;
 
         let mut context = StreamContext {
             token,
             tel,
             limiter: &mut limiter,
+            hasher: &mut hasher,
+            hashed_bytes: &mut hashed_bytes,
         };
         match stream_once(manager, &client, &task, &mut state, &handoff, &mut context).await? {
             Step::Complete => {
@@ -1012,6 +1332,32 @@ where
                         "下载文件大小校验失败，请重新下载",
                     ));
                 }
+                if state.md5.is_some() {
+                    manager.set_download_phase(&task.id, "verifying")?;
+                }
+                if !content_matches_expected(&part, total, &state, token, &mut hasher, hashed_bytes)
+                    .await?
+                {
+                    match tokio::fs::remove_file(&part).await {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(io_err(error)),
+                    }
+                    state.etag = None;
+                    state.last_modified = None;
+                    state.total = None;
+                    state.publishing = false;
+                    state.resume_from = 0;
+                    hasher = None;
+                    hashed_bytes = 0;
+                    attempts += 1;
+                    last_error = Some(err("CHECKSUM_MISMATCH", "下载文件校验失败，正在重新下载"));
+                    retry_after = None;
+                    tel.inc_retry();
+                    manager.note_download_retry(&task.id)?;
+                    persist_state(manager, &task, &state)?;
+                    continue;
+                }
                 publish_completed(manager, &task, &mut state, &save_dir, &part, total, tel).await?;
                 return Ok(());
             }
@@ -1019,9 +1365,19 @@ where
             Step::Retry {
                 error,
                 reset_partial,
+                retry_after: next_retry_after,
             } => {
                 last_error = Some(error);
+                retry_after = next_retry_after;
                 attempts += 1;
+                if last_error
+                    .as_ref()
+                    .is_some_and(|error| matches!(error.http_status, Some(401 | 403 | 404 | 410)))
+                {
+                    tel.inc_link_refresh();
+                }
+                tel.inc_retry();
+                manager.note_download_retry(&task.id)?;
                 if reset_partial {
                     match tokio::fs::remove_file(&part).await {
                         Ok(()) => {}
@@ -1031,6 +1387,9 @@ where
                     state.total = None;
                     state.etag = None;
                     state.last_modified = None;
+                    state.resume_from = 0;
+                    hasher = None;
+                    hashed_bytes = 0;
                     persist_state(manager, &task, &state)?;
                 }
             }
@@ -1043,6 +1402,52 @@ async fn part_size(path: &Path) -> Option<u64> {
         .await
         .ok()
         .map(|metadata| metadata.len())
+}
+
+async fn verify_partial_md5(
+    path: PathBuf,
+    expected: String,
+    token: CancellationToken,
+) -> Result<bool> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+
+        let mut file = std::fs::File::open(&path).map_err(io_err)?;
+        let mut hasher = Md5::new();
+        let mut buffer = vec![0u8; CHECKSUM_BUFFER_BYTES];
+        loop {
+            if token.is_cancelled() {
+                return Err(err("ABORTED", "下载校验已取消"));
+            }
+            let read = file.read(&mut buffer).map_err(io_err)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        Ok(hex::encode(hasher.finalize()) == expected)
+    })
+    .await
+    .map_err(|_| err("LOCAL_IO", "下载文件校验线程异常"))?
+}
+
+async fn content_matches_expected(
+    part: &Path,
+    total: u64,
+    state: &ResumeState,
+    token: &CancellationToken,
+    hasher: &mut Option<Md5>,
+    hashed_bytes: u64,
+) -> Result<bool> {
+    let Some(expected) = state.md5.as_deref() else {
+        return Ok(true);
+    };
+    if hasher.is_some() && hashed_bytes == total {
+        let digest = hasher.take().expect("checked above").finalize();
+        return Ok(hex::encode(digest) == expected);
+    }
+    *hasher = None;
+    verify_partial_md5(part.to_path_buf(), expected.to_owned(), token.clone()).await
 }
 
 async fn open_partial(path: &Path) -> Result<tokio::fs::File> {
@@ -1231,7 +1636,39 @@ mod tests {
             url,
             headers: Vec::new(),
             size: None,
+            md5: None,
         }
+    }
+
+    fn md5_hex(bytes: &[u8]) -> String {
+        let mut hasher = Md5::new();
+        hasher.update(bytes);
+        hex::encode(hasher.finalize())
+    }
+
+    #[test]
+    fn disk_capacity_uses_remaining_bytes_and_a_bounded_margin() {
+        let total = 100 * 1024 * 1024u64;
+        let completed = 40 * 1024 * 1024u64;
+        let required = required_disk_bytes(total, completed);
+        assert_eq!(required, 61 * 1024 * 1024);
+        assert!(check_disk_capacity(total, completed, required).is_ok());
+        let error = check_disk_capacity(total, completed, required - 1).unwrap_err();
+        assert_eq!(error.code, "LOCAL_IO");
+        assert_eq!(error.io_kind.as_deref(), Some("StorageFull"));
+    }
+
+    #[test]
+    fn retry_after_is_bounded_and_adds_small_jitter() {
+        assert_eq!(parse_retry_after(Some("2")), Some(Duration::from_secs(2)));
+        assert_eq!(
+            parse_retry_after(Some("999")),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(parse_retry_after(Some("later")), None);
+        let delay = retry_delay(1, Some(Duration::from_secs(2)));
+        assert!(delay >= Duration::from_secs(2));
+        assert!(delay < Duration::from_millis(2080));
     }
 
     fn resume_checkpoint(id: &str, final_file: &str, total: Option<u64>) -> Value {
@@ -1267,6 +1704,8 @@ mod tests {
         let save_dir = temp.path().join("downloads");
         std::fs::create_dir_all(&save_dir).unwrap();
         std::fs::write(save_dir.join("report.bin"), b"keep").unwrap();
+        let existing = std::fs::File::open(save_dir.join("report.bin")).unwrap();
+        fs2::FileExt::lock_exclusive(&existing).unwrap();
         let server = MockServer::start(1, |_, _| Reply::ok(b"new report".to_vec())).await;
         let (manager, id) = crate::manager::fixture(temp.path());
         prepare_task(&manager, &id, &save_dir, "report.bin", json!({}));
@@ -1278,11 +1717,61 @@ mod tests {
         let task = manager.task(&id).unwrap();
         let final_path = PathBuf::from(task.local_path.unwrap());
         assert_eq!(final_path.file_name().unwrap(), "report (1).bin");
+        fs2::FileExt::unlock(&existing).unwrap();
         assert_eq!(std::fs::read(&final_path).unwrap(), b"new report");
         assert_eq!(std::fs::read(save_dir.join("report.bin")).unwrap(), b"keep");
         assert!(!save_dir.join(part_file_for(&id)).exists());
         assert_eq!(task.transferred, 10);
         server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn windows_safe_long_name_is_published_without_path_traversal() {
+        let temp = tempfile::tempdir().unwrap();
+        let save_dir = temp.path().join("downloads");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let server = MockServer::start(1, |_, _| Reply::ok(b"long name".to_vec())).await;
+        let (manager, id) = crate::manager::fixture(temp.path());
+        let requested = format!("CON.{}.txt", "a".repeat(300));
+        prepare_task(&manager, &id, &save_dir, &requested, json!({}));
+
+        download(&manager, &id, CancellationToken::new(), server.url.clone())
+            .await
+            .unwrap();
+
+        let path = PathBuf::from(manager.task(&id).unwrap().local_path.unwrap());
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("_CON."));
+        assert!(name.len() <= 180);
+        assert_eq!(path.parent(), Some(save_dir.as_path()));
+        assert_eq!(std::fs::read(path).unwrap(), b"long name");
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn invalid_destination_fails_before_requesting_a_download_url() {
+        let temp = tempfile::tempdir().unwrap();
+        let not_a_directory = temp.path().join("occupied");
+        std::fs::write(&not_a_directory, b"file").unwrap();
+        let (manager, id) = crate::manager::fixture(temp.path());
+        prepare_task(
+            &manager,
+            &id,
+            &not_a_directory,
+            "unreachable.bin",
+            json!({}),
+        );
+        let tel = RunTelemetry::new(1, 1, false);
+        let error = run_download_with_handoff(
+            &manager,
+            &id,
+            &CancellationToken::new(),
+            &tel,
+            || async { Err(err("INVALID_ARG", "handoff should not run")) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "LOCAL_IO");
     }
 
     #[tokio::test]
@@ -1464,6 +1953,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paused_partial_continues_after_manager_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let save_dir = temp.path().join("downloads");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let body = vec![b'r'; 128 * 1024];
+        let total = body.len() as u64;
+        let first_body = body.clone();
+        let first = MockServer::start(1, move |_, _| {
+            Reply::ok(first_body.clone()).paused(4096, Duration::from_secs(2))
+        })
+        .await;
+        let (manager, id) = crate::manager::fixture(temp.path());
+        prepare_task(&manager, &id, &save_dir, "restart.bin", json!({}));
+        let token = CancellationToken::new();
+        let running = download(&manager, &id, token.clone(), first.url.clone());
+        tokio::pin!(running);
+        let mut observed = false;
+        for _ in 0..200 {
+            tokio::select! {
+                result = &mut running => panic!("download ended before pause: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                    if manager.task(&id).unwrap().transferred >= 4096 {
+                        observed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(observed);
+        token.cancel();
+        assert_eq!(running.await.unwrap_err().code, "ABORTED");
+        first.task.abort();
+        manager
+            .update(&id, |task| task.status = "paused".into(), true)
+            .unwrap();
+
+        let resumed_from = part_size(&save_dir.join(part_file_for(&id))).await.unwrap();
+        assert!(resumed_from >= 4096 && resumed_from < total);
+        let tail = body[resumed_from as usize..].to_vec();
+        let second = MockServer::start(1, move |_, request| {
+            assert!(request
+                .to_ascii_lowercase()
+                .contains(&format!("range: bytes={resumed_from}-")));
+            Reply::ok(tail.clone()).with_status(206).header(
+                "Content-Range",
+                &format!("bytes {}-{}/{}", resumed_from, total - 1, total),
+            )
+        })
+        .await;
+        let reopened = TransferManager::open(manager.inner.core.clone()).unwrap();
+        let url = second.url.clone();
+        let tel = RunTelemetry::new(1, 1, false);
+        run_download_with_handoff(&reopened, &id, &CancellationToken::new(), &tel, move || {
+            let url = url.clone();
+            async move {
+                Ok(DownloadHandoff {
+                    url,
+                    headers: Vec::new(),
+                    size: Some(total),
+                    md5: None,
+                })
+            }
+        })
+        .await
+        .unwrap();
+
+        let final_path = reopened.task(&id).unwrap().local_path.unwrap();
+        assert_eq!(std::fs::read(final_path).unwrap(), body);
+        second.finish().await;
+    }
+
+    #[tokio::test]
     async fn a_truncated_connection_resumes_at_the_saved_byte_offset() {
         let temp = tempfile::tempdir().unwrap();
         let save_dir = temp.path().join("downloads");
@@ -1530,6 +2091,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checksum_mismatch_discards_bad_bytes_and_downloads_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let save_dir = temp.path().join("downloads");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let good = b"correct-body".to_vec();
+        let bad = b"corrupt-data".to_vec();
+        assert_eq!(good.len(), bad.len());
+        let expected = md5_hex(&good);
+        let first_good = good.clone();
+        let second_good = good.clone();
+        let server = MockServer::start(2, move |index, _| {
+            Reply::ok(if index == 0 {
+                bad.clone()
+            } else {
+                second_good.clone()
+            })
+        })
+        .await;
+        let (manager, id) = crate::manager::fixture(temp.path());
+        prepare_task(&manager, &id, &save_dir, "checksum.bin", json!({}));
+        let url = server.url.clone();
+        let size = good.len() as u64;
+        let tel = RunTelemetry::new(1, 1, false);
+        run_download_with_handoff(&manager, &id, &CancellationToken::new(), &tel, move || {
+            let url = url.clone();
+            let expected = expected.clone();
+            async move {
+                Ok(DownloadHandoff {
+                    url,
+                    headers: Vec::new(),
+                    size: Some(size),
+                    md5: Some(expected),
+                })
+            }
+        })
+        .await
+        .unwrap();
+
+        let task = manager.task(&id).unwrap();
+        assert_eq!(std::fs::read(task.local_path.unwrap()).unwrap(), first_good);
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn resumed_partial_is_fully_checked_before_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let save_dir = temp.path().join("downloads");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let good = b"0123456789ab".to_vec();
+        let expected = md5_hex(&good);
+        let good_tail = good[5..].to_vec();
+        let good_full = good.clone();
+        let server = MockServer::start(2, move |index, request| {
+            if index == 0 {
+                assert!(request.to_ascii_lowercase().contains("range: bytes=5-"));
+                Reply::ok(good_tail.clone())
+                    .with_status(206)
+                    .header("Content-Range", "bytes 5-11/12")
+            } else {
+                Reply::ok(good_full.clone())
+            }
+        })
+        .await;
+        let (manager, id) = crate::manager::fixture(temp.path());
+        std::fs::write(save_dir.join(part_file_for(&id)), b"xxxxx").unwrap();
+        let mut checkpoint = resume_checkpoint(&id, "resume-check.bin", Some(12));
+        checkpoint[CHECKPOINT_KEY]["md5"] = json!(expected);
+        prepare_task(&manager, &id, &save_dir, "resume-check.bin", checkpoint);
+        let url = server.url.clone();
+        let md5 = md5_hex(&good);
+        let tel = RunTelemetry::new(1, 1, false);
+        run_download_with_handoff(&manager, &id, &CancellationToken::new(), &tel, move || {
+            let url = url.clone();
+            let md5 = md5.clone();
+            async move {
+                Ok(DownloadHandoff {
+                    url,
+                    headers: Vec::new(),
+                    size: Some(12),
+                    md5: Some(md5),
+                })
+            }
+        })
+        .await
+        .unwrap();
+
+        let task = manager.task(&id).unwrap();
+        assert_eq!(std::fs::read(task.local_path.unwrap()).unwrap(), good);
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+        server.finish().await;
+    }
+
+    #[tokio::test]
     async fn cross_origin_redirect_does_not_forward_the_cookie_snapshot() {
         let target = MockServer::start(1, |_, request| {
             assert!(!request.to_ascii_lowercase().contains("\r\ncookie:"));
@@ -1556,6 +2211,7 @@ mod tests {
                     url,
                     headers: vec![("Cookie".into(), "fixture=secret".into())],
                     size: None,
+                    md5: None,
                 })
             }
         })
@@ -1568,6 +2224,225 @@ mod tests {
             std::fs::read(manager.task(&id).unwrap().local_path.unwrap()).unwrap(),
             b"redirected"
         );
+    }
+
+    #[tokio::test]
+    async fn real_manager_worker_completes_the_core_handoff_flow() {
+        let temp = tempfile::tempdir().unwrap();
+        let save_dir = temp.path().join("downloads");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let body = b"scheduled native download".to_vec();
+        let body_size = body.len();
+        let expected_md5 = md5_hex(&body);
+        let file = MockServer::start(1, move |_, request| {
+            assert!(request.starts_with("GET /file "));
+            Reply::ok(body.clone()).paused(4, Duration::from_millis(120))
+        })
+        .await;
+        let download_url = file.url.clone();
+        let api_body = json!({
+            "status": 200,
+            "code": 0,
+            "data": [{
+                "download_url": download_url,
+                "size": body_size.to_string(),
+                "md5": expected_md5,
+            }]
+        })
+        .to_string();
+        let api = MockServer::start(1, move |_, request| {
+            assert!(request.starts_with("POST /1/clouddrive/file/download "));
+            Reply::ok(api_body.clone().into_bytes()).header("Content-Type", "application/json")
+        })
+        .await;
+        let core = quark_core::Core::open_no_proxy(temp.path().join("profile")).unwrap();
+        core.replace_cookies(json!([{
+            "name": "fixture",
+            "value": "synthetic",
+            "domain": "quark.cn"
+        }]))
+        .unwrap();
+        let manager = TransferManager::open(core).unwrap();
+        manager.set_download_handoff_base(Some(api.url.clone()));
+
+        let ids = manager
+            .call(
+                "transfer.download",
+                json!({
+                    "fids": ["fid-e2e"],
+                    "localDir": save_dir,
+                    "names": ["scheduled.bin"],
+                    "sizes": [body_size]
+                }),
+            )
+            .await
+            .unwrap();
+        let id = ids[0].as_str().unwrap();
+        let mut finished = false;
+        let mut saw_downloading_phase = false;
+        for _ in 0..500 {
+            let task = manager.task(id).unwrap();
+            saw_downloading_phase |= task.phase.as_deref() == Some("downloading");
+            if task.status == "done" {
+                assert_eq!(task.phase, None);
+                assert!(task.local_path.is_some());
+                finished = true;
+                break;
+            }
+            if task.status == "error" {
+                panic!("scheduled download failed: {:?}", task.error);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(finished, "scheduled download did not finish");
+        assert!(saw_downloading_phase, "worker phase was not published");
+        assert_eq!(
+            std::fs::read(manager.task(id).unwrap().local_path.unwrap()).unwrap(),
+            b"scheduled native download"
+        );
+        api.finish().await;
+        file.finish().await;
+    }
+
+    async fn benchmark_concurrency(concurrency: usize) -> (Duration, u64) {
+        let temp = tempfile::tempdir().unwrap();
+        let save_dir = temp.path().join("downloads");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let body = vec![b'x'; 16 * 1024 * 1024];
+        let body_size = body.len() as u64;
+        let md5 = md5_hex(&body);
+        let mut files = Vec::new();
+        for index in 0..concurrency {
+            let content = body.clone();
+            files.push(
+                MockServer::start(1, move |_, _| {
+                    let _ = index;
+                    Reply::ok(content.clone())
+                })
+                .await,
+            );
+        }
+        let urls: Vec<String> = files.iter().map(|server| server.url.clone()).collect();
+        let api_index = Arc::new(AtomicUsize::new(0));
+        let api_seen = api_index.clone();
+        let api = MockServer::start(concurrency, move |_, _| {
+            let index = api_seen.fetch_add(1, Ordering::SeqCst);
+            let payload = json!({
+                "status": 200,
+                "code": 0,
+                "data": [{
+                    "download_url": urls[index].clone(),
+                    "size": body_size.to_string(),
+                    "md5": md5.clone(),
+                }]
+            });
+            Reply::ok(payload.to_string().into_bytes()).header("Content-Type", "application/json")
+        })
+        .await;
+        let core = quark_core::Core::open_no_proxy(temp.path().join("profile")).unwrap();
+        core.replace_cookies(json!([{
+            "name": "fixture",
+            "value": "synthetic",
+            "domain": "quark.cn"
+        }]))
+        .unwrap();
+        let manager = TransferManager::open(core).unwrap();
+        manager.set_download_handoff_base(Some(api.url.clone()));
+        manager
+            .inner
+            .core
+            .call("settings.set", json!({"downloadConcurrency": concurrency}))
+            .await
+            .unwrap();
+        let fids: Vec<String> = (0..concurrency)
+            .map(|index| format!("bench-{index}"))
+            .collect();
+        let names: Vec<String> = (0..concurrency)
+            .map(|index| format!("bench-{index}.bin"))
+            .collect();
+        let sizes = vec![body_size; concurrency];
+        let started = Instant::now();
+        let ids = manager
+            .call(
+                "transfer.download",
+                json!({
+                    "fids": fids,
+                    "localDir": save_dir,
+                    "names": names,
+                    "sizes": sizes
+                }),
+            )
+            .await
+            .unwrap();
+        let ids = ids.as_array().unwrap();
+        loop {
+            let tasks: Vec<_> = ids
+                .iter()
+                .map(|id| manager.task(id.as_str().unwrap()).unwrap())
+                .collect();
+            if tasks.iter().any(|task| task.status == "error") {
+                panic!("benchmark task failed");
+            }
+            if tasks.iter().all(|task| task.status == "done") {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(60));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let elapsed = started.elapsed();
+        api.finish().await;
+        for server in files {
+            server.finish().await;
+        }
+        (elapsed, body_size * concurrency as u64)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "local performance baseline; run explicitly with --ignored"]
+    async fn benchmark_local_download_concurrency() {
+        for concurrency in [1usize, 2, 4] {
+            let (elapsed, bytes) = benchmark_concurrency(concurrency).await;
+            let mib_s = bytes as f64 / 1024.0 / 1024.0 / elapsed.as_secs_f64();
+            eprintln!(
+                "download-bench concurrency={concurrency} bytes={bytes} elapsedMs={} throughputMiB/s={mib_s:.1}",
+                elapsed.as_millis()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_external_backend_checkpoint_is_ignored_without_touching_its_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let save_dir = temp.path().join("downloads");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let legacy_partial = save_dir.join("legacy.bin.aria2");
+        std::fs::write(&legacy_partial, b"external backend data").unwrap();
+        let server = MockServer::start(1, |_, _| Reply::ok(b"native body".to_vec())).await;
+        let (manager, id) = crate::manager::fixture(temp.path());
+        prepare_task(
+            &manager,
+            &id,
+            &save_dir,
+            "legacy.bin",
+            json!({
+                "motrixTaskId": "old-task",
+                "motrixIdempotencyKey": "old-key"
+            }),
+        );
+
+        download(&manager, &id, CancellationToken::new(), server.url.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read(&legacy_partial).unwrap(),
+            b"external backend data"
+        );
+        assert_eq!(
+            std::fs::read(manager.task(&id).unwrap().local_path.unwrap()).unwrap(),
+            b"native body"
+        );
+        server.finish().await;
     }
 
     #[tokio::test]

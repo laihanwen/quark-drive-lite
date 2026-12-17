@@ -396,7 +396,7 @@ mod tests {
         let target = dir.path().join("new data");
         fs::create_dir(&target).unwrap();
         let core = quark_core::Core::open(&original).unwrap();
-        core.call("settings.set", json!({"downloadParallel":7}))
+        core.call("settings.set", json!({"downloadConcurrency":7}))
             .await
             .unwrap();
         let lockfile = lock(&original.join(APP_LOCK)).unwrap();
@@ -423,7 +423,8 @@ mod tests {
             fs::read(target.join("session.bin")).unwrap()
         );
         let moved = quark_core::Core::open(&target).unwrap();
-        assert_eq!(moved.settings()["downloadParallel"], 7);
+        assert_eq!(moved.settings()["downloadConcurrency"], 7);
+        assert!(moved.settings().get("downloadParallel").is_none());
         assert_eq!(
             lock(&target.join(APP_LOCK)).unwrap_err().code,
             "PROFILE_IN_USE"

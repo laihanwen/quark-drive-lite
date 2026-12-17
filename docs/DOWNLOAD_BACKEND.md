@@ -9,8 +9,8 @@ loopback control port or sidecar process is required.
 once from `downloadConcurrency`. Each active file uses one HTTP connection.
 The backend does not split one file into parallel Range requests yet.
 
-The old `downloadParallel` and `downloadStrategy` profile fields remain accepted
-for backward-compatible settings files, but the native backend ignores them.
+Old profiles are migrated once on open: the retired `downloadParallel` and
+`downloadStrategy` fields are removed while unknown future fields are kept.
 
 ## Transfer flow
 
@@ -24,7 +24,8 @@ for backward-compatible settings files, but the native backend ignores them.
    `nativeDownload` checkpoint sidecar.
 4. Resume with `Range` and, when available, `If-Range`.
 5. Validate `Content-Range`, `Content-Length`, file size and ETag consistency.
-6. Publish with a no-overwrite operation and record the final path.
+6. Verify the server-provided MD5 when available, then publish with a
+   no-overwrite operation and record the final path.
 
 HTTP `206 Partial Content` resumes the saved offset. If a server answers a
 resume request with `200 OK`, the backend truncates the partial and writes the
@@ -38,6 +39,24 @@ Collisions use `name (1).ext`, `name (2).ext` and so on. Publication never
 overwrites an existing file: Windows uses a same-directory rename, while
 Unix-like systems create the destination with a hard link before removing the
 partial.
+
+The handoff and download client are shared by the transfer manager. File data
+is accumulated in a bounded 512 KiB buffer (smaller for low rate limits) and
+flushed at least every 250 ms, reducing disk writes and task-lock contention
+without making pause or cancel wait for a large buffer. One cumulative token
+bucket applies the per-task rate limit across retry attempts.
+
+Before creating a network request, the backend checks available space for the
+remaining bytes plus a bounded safety margin. It does not preallocate the
+partial file because that would add write amplification and filesystem
+compatibility differences; the regular write path still reports `StorageFull`
+if capacity changes while downloading.
+
+Server MD5 is carried in the same handshake response. A fresh uninterrupted
+download calculates it while writing. A resumed or retried transfer scans the
+partial once before publication. A mismatch deletes the task-owned partial and
+starts again instead of publishing corrupt data. If the service omits MD5, the
+size, range and validator checks remain the fallback.
 
 ## Pause, cancel, retry and restart
 
@@ -67,19 +86,26 @@ The backend never uses a checkpoint path as an arbitrary delete target. Cleanup
 reconstructs the deterministic part filename for the task id and requires a
 plain path component inside the task's download directory.
 
+Public task snapshots expose the current internal phase (`fetching`,
+`connecting`, `downloading`, `retrying`, `verifying` or `publishing`) and the
+offset from which the current attempt resumed. Transport diagnostics record
+handoff time, response-header wait, body read/write/hash time, first-byte time,
+retries, link refreshes and wire bytes without recording URLs or credentials.
+
 ## Current limitations and verification
 
 - One file uses one connection; multi-file concurrency is the supported speed
   control.
-- The server-provided size, range and validator are checked, but a separate
-  full-file checksum is not yet available from the download handshake.
+- Full-file checksum verification depends on the service returning MD5 for the
+  selected file; size, range and validator checks remain the fallback.
 - Rate limits apply to bytes received by the Rust process and are averaged per
   task.
 
 Protocol tests use a loopback HTTP server and synthetic tasks. They cover
 fresh downloads, collision numbering, Range resume, full-response fallback,
 expired-link refresh, `416` recovery, mid-stream cancellation and cleanup
-ownership. They never contact the real service.
+ownership. A real manager-worker test also drives the Core handoff path against
+the loopback service. They never contact the real service.
 
 Legacy Motrix checkpoint fields are ignored and never trigger an external
 process call. Existing files created by Motrix are not deleted or modified.

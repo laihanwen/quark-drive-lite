@@ -73,7 +73,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A short-lived download request snapshot for an external downloader.
+/// A short-lived download request snapshot for the in-process downloader.
 ///
 /// `headers` contains sensitive request data (including an account Cookie) and
 /// is deliberately neither serializable nor printable.
@@ -81,6 +81,7 @@ pub struct DownloadHandoff {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub size: Option<u64>,
+    pub md5: Option<String>,
 }
 
 fn fresh_binding() -> String {
@@ -246,7 +247,9 @@ impl Core {
         if document.as_object().is_some_and(|doc| doc.is_empty()) {
             document["settings"] = features::fresh_settings();
         }
-        if session::retire_legacy_auth(&mut document) {
+        let mut migrated = session::retire_legacy_auth(&mut document);
+        migrated |= session::retire_legacy_download_settings(&mut document);
+        if migrated {
             store.write(&document)?;
         }
         let tuning = tuning::TuningProfile::load_from_dir(&profile);
@@ -699,14 +702,22 @@ impl Core {
     }
 
     /// Mint a short-lived download URL together with the exact Cookie snapshot
-    /// that signed it. This is intended for an external downloader running on
-    /// the same machine. Never serialize or log the returned request headers.
+    /// that signed it. Never serialize or log the returned request headers.
     pub async fn download_handoff(&self, generation: u64, fid: &str) -> Result<DownloadHandoff> {
         if fid.trim().is_empty() {
             return Err(Error::new("INVALID_ARG", "缺少下载文件标识"));
         }
         self.ensure_session(generation)?;
         let url = api_url("/1/clouddrive/file/download", &[])?;
+        self.download_handoff_at_url(generation, fid, url).await
+    }
+
+    async fn download_handoff_at_url(
+        &self,
+        generation: u64,
+        fid: &str,
+        url: Url,
+    ) -> Result<DownloadHandoff> {
         let (envelope, cookie) = self
             .request_once_with_cookie(
                 generation,
@@ -717,6 +728,40 @@ impl Core {
             )
             .await?;
         parse_download_handoff(&envelope, &cookie)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn download_handoff_for_test(
+        &self,
+        generation: u64,
+        fid: &str,
+        base_url: &str,
+    ) -> Result<DownloadHandoff> {
+        if fid.trim().is_empty() {
+            return Err(Error::new("INVALID_ARG", "缺少下载文件标识"));
+        }
+        self.ensure_session(generation)?;
+        let base = Url::parse(base_url)
+            .map_err(|_| Error::new("INVALID_ARG", "测试服务地址格式无效"))?;
+        let loopback = matches!(
+            base.host_str(),
+            Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+        );
+        if base.scheme() != "http"
+            || !loopback
+            || !base.username().is_empty()
+            || base.password().is_some()
+        {
+            return Err(Error::new(
+                "INVALID_ARG",
+                "测试下载接口只能使用本机 HTTP 地址",
+            ));
+        }
+        let url = base
+            .join("/1/clouddrive/file/download")
+            .map_err(|_| Error::new("INVALID_ARG", "测试服务地址格式无效"))?;
+        self.download_handoff_at_url(generation, fid, url).await
     }
 
     async fn member_info(&self, generation: u64, timeout: Option<Duration>) -> Result<Value> {
@@ -2082,6 +2127,13 @@ fn parse_download_handoff(envelope: &Value, cookie: &str) -> Result<DownloadHand
         .as_u64()
         .or_else(|| item["size"].as_str().and_then(|value| value.parse().ok()))
         .filter(|size| *size > 0);
+    let md5 = item["md5"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| {
+            value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+        .map(str::to_ascii_lowercase);
     let mut headers = Vec::with_capacity(3);
     if !cookie.is_empty() {
         headers.push(("Cookie".to_owned(), cookie.to_owned()));
@@ -2092,6 +2144,7 @@ fn parse_download_handoff(envelope: &Value, cookie: &str) -> Result<DownloadHand
         url: raw.to_owned(),
         headers,
         size,
+        md5,
     })
 }
 
@@ -2418,13 +2471,14 @@ mod tests {
     async fn settings_are_durable_and_corruption_never_overwritten() {
         let dir = tempfile::tempdir().unwrap();
         let core = Core::open(dir.path()).unwrap();
-        core.call("settings.set", json!({"theme":"dark","downloadParallel":7}))
+        core.call("settings.set", json!({"theme":"dark","downloadConcurrency":7}))
             .await
             .unwrap();
         drop(core);
         let core = Core::open(dir.path()).unwrap();
         assert_eq!(core.settings()["theme"], "dark");
-        assert_eq!(core.settings()["downloadParallel"], 7);
+        assert_eq!(core.settings()["downloadConcurrency"], 7);
+        assert!(core.settings().get("downloadParallel").is_none());
         let file = dir.path().join("session.bin");
         let mut raw = std::fs::read(&file).unwrap();
         assert!(raw.starts_with(b"QCK2"));
@@ -2872,12 +2926,17 @@ fn download_handoff_keeps_only_a_validated_url_and_matching_request_headers() {
         "code": 0,
         "data": [{
             "download_url": "https://cdn.example.test/file?sign=synthetic",
-            "size": "4096"
+            "size": "4096",
+            "md5": "0123456789ABCDEF0123456789ABCDEF"
         }]
     });
     let handoff = parse_download_handoff(&envelope, "__pus=synthetic").unwrap();
     assert_eq!(handoff.url, "https://cdn.example.test/file?sign=synthetic");
     assert_eq!(handoff.size, Some(4096));
+    assert_eq!(
+        handoff.md5.as_deref(),
+        Some("0123456789abcdef0123456789abcdef")
+    );
     assert!(handoff.headers.iter().any(|(name, value)| {
         name == "Cookie" && value == "__pus=synthetic"
     }));
@@ -2885,6 +2944,19 @@ fn download_handoff_keeps_only_a_validated_url_and_matching_request_headers() {
         name == "Referer" && value == "https://pan.quark.cn/"
     }));
     assert!(handoff.headers.iter().any(|(name, _)| name == "User-Agent"));
+
+    let invalid_digest = json!({
+        "data": [{
+            "download_url": "https://cdn.example.test/file?sign=synthetic",
+            "md5": "not-an-md5"
+        }]
+    });
+    assert_eq!(
+        parse_download_handoff(&invalid_digest, "")
+            .unwrap()
+            .md5,
+        None
+    );
 
     let forbidden = json!({
         "data": [{"download_url": "file:///tmp/synthetic", "size": 1}]

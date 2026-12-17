@@ -244,6 +244,7 @@ npm run build                  # 构建当前平台公开源码版应用包
 - [Tauri 2 + Rust 架构说明（docs/TAURI_ARCHITECTURE.md）](docs/TAURI_ARCHITECTURE.md)
 - [渲染层桥接契约（docs/IPC_CONTRACT.md）](docs/IPC_CONTRACT.md)
 - [下载后端后续优化清单（docs/TODO.md）](docs/TODO.md)
+- [内置下载吞吐基线与复现方式（docs/DOWNLOAD_BENCHMARKS.md）](docs/DOWNLOAD_BENCHMARKS.md)
 - [Windows 实机验收清单（docs/WINDOWS_QA_CHECKLIST.md）](docs/WINDOWS_QA_CHECKLIST.md)
 
 ---

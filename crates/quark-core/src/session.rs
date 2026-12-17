@@ -516,9 +516,7 @@ pub(crate) fn settings(doc: &Value) -> Value {
             "askDownloadDir":false,
             "uploadConcurrency":3,
             "downloadConcurrency":2,
-            "downloadParallel":16,
             "backgroundMetadataTimeoutSeconds":6,
-            "downloadStrategy":"auto",
             "uploadPartConcurrency":4,
             "theme":"system",
             "themeExplicit":false,
@@ -571,7 +569,6 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
     for key in [
         "uploadConcurrency",
         "downloadConcurrency",
-        "downloadParallel",
         "uploadPartConcurrency",
     ] {
         if let Some(value) = p
@@ -584,13 +581,6 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
         {
             base[key] = json!((value.floor().clamp(1.0, 1_000_000.0) as i64).max(1));
         }
-    }
-    if let Some(strategy) = p
-        .get("downloadStrategy")
-        .and_then(Value::as_str)
-        .filter(|s| ["auto", "sequential", "parallel"].contains(s))
-    {
-        base["downloadStrategy"] = json!(strategy);
     }
     if let Some(theme @ ("light" | "dark" | "system")) = p.get("theme").and_then(Value::as_str) {
         base["theme"] = json!(theme);
@@ -635,6 +625,15 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
         base["sortBy"] = json!(sort_by);
     }
     base
+}
+
+pub(crate) fn retire_legacy_download_settings(doc: &mut Value) -> bool {
+    let Some(settings) = doc.get_mut("settings").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let removed_parallel = settings.remove("downloadParallel").is_some();
+    let removed_strategy = settings.remove("downloadStrategy").is_some();
+    removed_parallel || removed_strategy
 }
 pub(crate) fn merge_cached_user_info(info: &mut Value, cached: &Value) {
     // Reuse only normalized fields of this same generation, never raw API data.
@@ -846,7 +845,7 @@ mod tests {
             json!({"uploadConcurrency":999,"downloadParallel":0,"askDownloadDir":true,"downloadDir":false,"theme":"dark","cookie":"never"}),
         );
         assert_eq!(s["uploadConcurrency"], 999);
-        assert_eq!(s["downloadParallel"], 1);
+        assert!(s.get("downloadParallel").is_none());
         assert_eq!(s["askDownloadDir"], true);
         assert_eq!(s["theme"], "dark");
         assert_eq!(s["themeExplicit"], true);
@@ -907,16 +906,12 @@ mod tests {
     #[test]
     fn settings_strategies_and_stable_identity_have_no_credential_fallback() {
         let defaults = settings(&json!({}));
-        assert_eq!(defaults["downloadParallel"], 16);
+        assert!(defaults.get("downloadParallel").is_none());
         assert_eq!(defaults["uploadConcurrency"], 3);
         assert_eq!(defaults["uploadPartConcurrency"], 4);
-        assert_eq!(defaults["downloadStrategy"], "auto");
+        assert!(defaults.get("downloadStrategy").is_none());
         let patched = merge_settings(defaults, json!({"downloadStrategy":"parallel"}));
-        assert_eq!(patched["downloadStrategy"], "parallel");
-        assert_eq!(
-            merge_settings(patched.clone(), json!({"downloadStrategy":"arbitrary"}))["downloadStrategy"],
-            "parallel"
-        );
+        assert!(patched.get("downloadStrategy").is_none());
         let mut account = json!({"userId":""});
         merge_user_info(
             &mut account,
@@ -928,6 +923,24 @@ mod tests {
             &json!({"data":{"user_info":{"uid":"stable-user-id"}}}),
         );
         assert_eq!(account["userId"], "stable-user-id");
+    }
+
+    #[test]
+    fn retired_download_settings_are_removed_without_touching_future_fields() {
+        let mut doc = json!({
+            "settings": {
+                "downloadParallel": 32,
+                "downloadStrategy": "parallel",
+                "downloadConcurrency": 4,
+                "futureSetting": {"keep": true}
+            }
+        });
+        assert!(retire_legacy_download_settings(&mut doc));
+        assert!(doc["settings"].get("downloadParallel").is_none());
+        assert!(doc["settings"].get("downloadStrategy").is_none());
+        assert_eq!(doc["settings"]["downloadConcurrency"], 4);
+        assert_eq!(doc["settings"]["futureSetting"]["keep"], true);
+        assert!(!retire_legacy_download_settings(&mut doc));
     }
     #[test]
     fn download_url_cookie_scope_never_leaks_api_host_only_or_path_credentials() {

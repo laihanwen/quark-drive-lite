@@ -19,7 +19,9 @@
   var TASK_POLL_MS = 600;
   var TASK_POLL_MAX = 40;       // 最多轮询 40 次（约 24s）
   var DIR_CACHE_TTL = 45000;    // 目录 SWR 内存缓存 45 秒
-  var DIR_CACHE_MAX = 30;       // 最多缓存 30 个目录
+  var DIR_CACHE_MAX = 20;       // 最多缓存 20 个目录
+  var DIR_CACHE_MAX_ITEMS = 6000; // 所有目录缓存合计最多 6000 条文件对象
+  var DIR_CACHE_MAX_ENTRY_ITEMS = 2000; // 超大目录不入内存缓存，避免单目录占满预算
   var AUTO_REFRESH_MS = 60000;  // 文件列表每 60 秒后台静默刷新
   var QUOTA_REFRESH_MS = 90000; // 账号状态与剩余空间每 90 秒（1~2 分钟）后台同步一次
   var BULK_REFRESH_MS = 15000;  // 传输任务 >= 10 个时按 15 秒节流刷新
@@ -30,6 +32,11 @@
   var STATUS_TEXT = {
     pending: '等待中', running: '进行中', paused: '已暂停',
     error: '失败', done: '已完成', canceled: '已取消'
+  };
+  var PHASE_TEXT = {
+    fetching: '获取下载地址', connecting: '连接服务器',
+    downloading: '下载中', retrying: '等待重试',
+    verifying: '校验文件', publishing: '发布文件'
   };
 
   var state = {
@@ -186,6 +193,7 @@
   var profileRefresh = null;
   var quotaRefreshTicks = 0;
   var uploadQuotaTimer = null;
+  var backgroundMemoryTrimTimer = null;
   var uploadQuotaDue = false;
   var transferRefreshTimer = null;
   var transferRefreshLastAt = 0;
@@ -424,6 +432,10 @@
 
   function putCachedDir(fid, sortBy, data) {
     var key = dirCacheKey(fid, sortBy);
+    if (!Array.isArray(data.items) || data.items.length > DIR_CACHE_MAX_ENTRY_ITEMS) {
+      dirCache.delete(key);
+      return;
+    }
     if (dirCache.has(key)) dirCache.delete(key);
     while (dirCache.size >= DIR_CACHE_MAX) {
       var oldest = dirCache.keys().next().value;
@@ -436,6 +448,60 @@
       hasMore: data.hasMore,
       ts: Date.now()
     });
+    while (dirCache.size > 1) {
+      var totalItems = 0;
+      dirCache.forEach(function (entry) {
+        totalItems += Array.isArray(entry.items) ? entry.items.length : 0;
+      });
+      if (totalItems <= DIR_CACHE_MAX_ITEMS) break;
+      var oldest = dirCache.keys().next().value;
+      if (oldest === key) break;
+      dirCache.delete(oldest);
+    }
+  }
+
+  function trimInactiveCaches() {
+    var currentDirKey = dirCacheKey(state.fid, state.sortBy);
+    Array.from(dirCache.keys()).forEach(function (key) {
+      if (key !== currentDirKey) dirCache.delete(key);
+    });
+    var currentFid = String(state.fid);
+    Array.from(dirDetailCache.keys()).forEach(function (key) {
+      if (String(key) !== currentFid) dirDetailCache.delete(key);
+    });
+    Array.from(scrollPosMap.keys()).forEach(function (key) {
+      if (String(key) !== currentFid) scrollPosMap.delete(key);
+    });
+    rowPool.length = 0;
+    recentToasts.clear();
+  }
+
+  function scheduleBackgroundMemoryTrim() {
+    if (backgroundMemoryTrimTimer) clearTimeout(backgroundMemoryTrimTimer);
+    backgroundMemoryTrimTimer = setTimeout(function () {
+      backgroundMemoryTrimTimer = null;
+      if (document.hidden) trimInactiveCaches();
+    }, 30000);
+  }
+
+  function uiMemorySnapshot() {
+    var cachedDirItems = 0;
+    dirCache.forEach(function (entry) {
+      cachedDirItems += Array.isArray(entry.items) ? entry.items.length : 0;
+    });
+    var heapMb = null;
+    try {
+      if (performance && performance.memory && Number(performance.memory.usedJSHeapSize) > 0) {
+        heapMb = Math.round(performance.memory.usedJSHeapSize / 1048576);
+      }
+    } catch (_) {}
+    return {
+      heapMb: heapMb,
+      domNodes: document.getElementsByTagName('*').length,
+      dirCacheEntries: dirCache.size,
+      dirCacheItems: cachedDirItems,
+      detailCacheEntries: dirDetailCache.size
+    };
   }
 
   function isArchiveItem(item) {
@@ -5527,7 +5593,7 @@
   }
 
   function transferRowSig(t) {
-    return [t.status, t.transferred, t.size, t.speed, t.eta, t.error || '', t.errorCode || '', t.attempts || 0, t.name || '', t.localDir || '', !!t.persistenceWarning, t.webDownloadable !== false ? 1 : 0].join('|');
+    return [t.status, t.phase || '', t.transferred, t.size, t.speed, t.eta, t.resumedFrom || 0, t.error || '', t.errorCode || '', t.attempts || 0, t.name || '', t.localDir || '', !!t.persistenceWarning, t.webDownloadable !== false ? 1 : 0].join('|');
   }
 
   function createTransferRow(t) {
@@ -5628,24 +5694,30 @@
     r.select.hidden = !selectable;
     r.select.setAttribute('aria-label', '选择任务 ' + t.name);
     var stText = STATUS_TEXT[t.status] || t.status;
+    if (t.status === 'running' && t.phase) {
+      stText = PHASE_TEXT[t.phase] || t.phase;
+      if (t.phase === 'retrying' && t.attempts > 1) stText += ' · 第 ' + t.attempts + ' 次';
+    }
     if (r.stateEl.textContent !== stText) r.stateEl.textContent = stText;
     row.dataset.status = t.status;
 
     var bytes = (t.sizeKnown === false || t.size == null)
       ? (fmtSize(t.transferred) + ' / 未知大小')
       : (fmtSize(t.transferred) + ' / ' + fmtSize(t.size));
+    if (t.resumedFrom > 0) bytes += ' · 已续传 ' + fmtSize(t.resumedFrom);
     if (r.bytesEl.textContent !== bytes) r.bytesEl.textContent = bytes;
 
-    var sp = t.status === 'running' ? fmtSpeed(t.speed) : '';
+    var showRate = t.status === 'running' && (!t.phase || t.phase === 'downloading' || t.phase === 'retrying');
+    var sp = showRate ? fmtSpeed(t.speed) : '';
     if (r.spEl.textContent !== sp) r.spEl.textContent = sp;
 
-    var eta = t.status === 'running' ? fmtEta(t.eta) : '';
+    var eta = showRate ? fmtEta(t.eta) : '';
     if (r.etaEl.textContent !== eta) r.etaEl.textContent = eta;
 
     var errText = t.status === 'error'
       ? ('失败：' + friendlyErrorMessage({ code: t.errorCode, message: t.error }, '未知错误') +
         (t.errorCode ? '（' + t.errorCode + '）' : '') +
-        (t.attempts ? ' · 已重试 ' + t.attempts + ' 次' : ''))
+        (t.attempts ? ' · 已尝试 ' + t.attempts + ' 次' : ''))
       : '';
     if (t.persistenceWarning) errText += (errText ? ' · ' : '') + '任务状态尚未保存，请检查应用资料目录和磁盘空间';
     var showErr = !!errText;
@@ -7491,6 +7563,13 @@
         head.append(icon('shield', 'dlg-ic'), h('h3', 'dlg-title', '运行诊断'));
         var body = h('div', 'dlg-body');
         body.appendChild(h('p', 'dlg-msg', '本次启动以来的操作统计。耗时包括等待网络的时间，取消单独统计。'));
+        var memory = uiMemorySnapshot();
+        var memoryParts = [];
+        if (memory.heapMb != null) memoryParts.push('JS 堆 ' + memory.heapMb + ' MB');
+        memoryParts.push('DOM ' + memory.domNodes + ' 节点');
+        memoryParts.push('目录缓存 ' + memory.dirCacheEntries + ' 个 / ' + memory.dirCacheItems + ' 条');
+        memoryParts.push('详情缓存 ' + memory.detailCacheEntries + ' 条');
+        body.appendChild(h('p', 'dlg-msg', '界面内存：' + memoryParts.join(' · ')));
         var metrics = h('div', 'diag-metrics');
         [['count','调用'],['successCount','成功'],['errorCount','失败'],['cancelCount','取消'],['slowCount','慢调用']].forEach(function (pair) {
           var cell = h('div', null, pair[1]);
@@ -8772,7 +8851,16 @@
     });
     window.addEventListener('blur', function () { closeCtx(); closeCrumbMenu(); });
     document.addEventListener('visibilitychange', function () {
-      if (document.hidden) { stopAutoRefreshLoop(true); dirPrefetchQueue.length = 0; return; }
+      if (document.hidden) {
+        stopAutoRefreshLoop(true);
+        dirPrefetchQueue.length = 0;
+        scheduleBackgroundMemoryTrim();
+        return;
+      }
+      if (backgroundMemoryTrimTimer) {
+        clearTimeout(backgroundMemoryTrimTimer);
+        backgroundMemoryTrimTimer = null;
+      }
       startAutoRefreshLoop();
       if (state.view === 'files') { lastRenderKey = ''; scheduleRows(); }
       if (pendingFilesRefresh) {

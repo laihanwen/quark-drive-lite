@@ -324,6 +324,28 @@ impl RunTelemetry {
         self.download_header_wait_us
             .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
     }
+    pub(crate) fn add_download_read_time(&self, elapsed: std::time::Duration) {
+        self.download_read_wait_us
+            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    }
+    pub(crate) fn add_download_write_time(&self, elapsed: std::time::Duration) {
+        self.download_write_wait_us
+            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    }
+    pub(crate) fn add_download_hash_time(&self, elapsed: std::time::Duration) {
+        self.download_hash_work_us
+            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    }
+    pub(crate) fn record_download_protocol(&self, version: reqwest::Version) {
+        let flag = match version {
+            reqwest::Version::HTTP_10 => 1,
+            reqwest::Version::HTTP_11 => 2,
+            reqwest::Version::HTTP_2 => 4,
+            reqwest::Version::HTTP_3 => 8,
+            _ => 16,
+        };
+        self.download_protocols.fetch_or(flag, Ordering::Relaxed);
+    }
     pub(crate) fn add_download_checkpoint_time(&self, elapsed: std::time::Duration) {
         self.download_checkpoint_us
             .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
@@ -382,21 +404,10 @@ impl RunTelemetry {
         write_wait: std::time::Duration,
         hash_work: std::time::Duration,
     ) {
-        let flag = match version {
-            reqwest::Version::HTTP_10 => 1,
-            reqwest::Version::HTTP_11 => 2,
-            reqwest::Version::HTTP_2 => 4,
-            reqwest::Version::HTTP_3 => 8,
-            _ => 16,
-        };
-        self.download_protocols.fetch_or(flag, Ordering::Relaxed);
-        for (counter, elapsed) in [
-            (&self.download_read_wait_us, read_wait),
-            (&self.download_write_wait_us, write_wait),
-            (&self.download_hash_work_us, hash_work),
-        ] {
-            counter.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
-        }
+        self.record_download_protocol(version);
+        self.add_download_read_time(read_wait);
+        self.add_download_write_time(write_wait);
+        self.add_download_hash_time(hash_work);
     }
     pub(crate) fn add_publish_ms(&self, ms: u64) {
         self.publish_ms.fetch_add(ms, Ordering::Relaxed);
@@ -668,6 +679,8 @@ pub(crate) struct Task {
     pub(crate) self_delivery: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
     #[serde(skip)]
     pub sample: Option<(std::time::Instant, u64)>,
     #[serde(skip)]
@@ -735,6 +748,9 @@ impl Drop for WorkerCleanupGuard {
 type TelemetryObserver = Arc<dyn Fn(Value) + Send + Sync>;
 pub(crate) struct Inner {
     pub core: Core,
+    pub(crate) download_client: reqwest::Client,
+    #[cfg(test)]
+    pub(crate) download_handoff_base: Mutex<Option<String>>,
     tasks: Mutex<Vec<Task>>,
     active: Mutex<HashMap<String, Active>>,
     controls: AsyncMutex<()>,
@@ -1482,10 +1498,14 @@ impl TransferManager {
             }
         }
         let initial_seq = u64::from(changed);
+        let download_client = crate::download::make_client(core.is_no_proxy())?;
         let result = Self {
             expected_generation: None,
             inner: Arc::new(Inner {
                 core,
+                download_client,
+                #[cfg(test)]
+                download_handoff_base: Mutex::new(None),
                 tasks: Mutex::new(tasks),
                 active: Mutex::new(HashMap::new()),
                 controls: AsyncMutex::new(()),
@@ -1615,6 +1635,10 @@ impl TransferManager {
     }
     pub fn engine_kind(&self) -> &'static str {
         "native+libquarkpan"
+    }
+    #[cfg(test)]
+    pub(crate) fn set_download_handoff_base(&self, base: Option<String>) {
+        *self.inner.download_handoff_base.lock().unwrap() = base;
     }
     pub fn set_observer(&self, observer: Arc<dyn Fn(Value) + Send + Sync>) {
         if let Ok(mut guard) = self.inner.observer.lock() {
@@ -2194,6 +2218,29 @@ impl TransferManager {
         }
         Ok(())
     }
+    pub(crate) fn set_download_phase(&self, id: &str, phase: &'static str) -> Result<()> {
+        self.update(
+            id,
+            |task| {
+                if task.kind == "download" {
+                    task.phase = Some(phase.to_owned());
+                }
+            },
+            false,
+        )
+    }
+    pub(crate) fn note_download_retry(&self, id: &str) -> Result<()> {
+        self.update(
+            id,
+            |task| {
+                if task.kind == "download" {
+                    task.phase = Some("retrying".into());
+                    task.attempts = task.attempts.saturating_add(1);
+                }
+            },
+            false,
+        )
+    }
     /// Persist per-task crash-recovery checkpoint to its own sidecar file so ongoing
     /// transfers avoid O(N^2) rewrites of the full queue file while staying crash-safe.
     pub(crate) fn checkpoint(&self, id: &str, checkpoint: Value) -> Result<()> {
@@ -2317,6 +2364,7 @@ impl TransferManager {
             task.persistence_warning = false;
             task.error = None;
             task.error_code = None;
+            task.phase = None;
             task.attempts += 1;
             task.sample = None;
             task.view_revision = self.next_revision();
@@ -2395,6 +2443,7 @@ impl TransferManager {
                                     t.checkpoint = compact_completed_checkpoint(&t.kind, &t.checkpoint);
                                     t.share_context = None;
                                     t.self_delivery = None;
+                                    t.phase = None;
                                     outcome_opt = Some(("done", None));
                                 }
                             }
@@ -2417,6 +2466,7 @@ impl TransferManager {
                                     t.status = "error".into();
                                     t.error = Some(e.message.clone());
                                     t.error_code = Some(e.code.clone());
+                                    t.phase = None;
                                     if matches!(
                                         e.code.as_str(),
                                         "SHARE_EXPIRED"
@@ -2640,6 +2690,7 @@ impl TransferManager {
                             self_delivery: None,
                             channel: None,
                             fallback_reason: None,
+                            phase: None,
                             sample: None,
                             view_revision: 0,
                             persistence_warning: false,
@@ -2875,6 +2926,7 @@ impl TransferManager {
                             self_delivery: None,
                             channel: None,
                             fallback_reason: None,
+                            phase: None,
                             sample: None,
                             view_revision: 0,
                             persistence_warning: false,
@@ -3129,6 +3181,7 @@ impl TransferManager {
             }
             t.speed = 0;
             t.eta = -1;
+            t.phase = None;
             t.updated_at = now();
             t.view_revision = self.next_revision();
             (t.kind.clone(), self.cancel_worker(id))
@@ -3243,6 +3296,7 @@ impl TransferManager {
                     t.error_code = None;
                     t.channel = None;
                     t.fallback_reason = None;
+                    t.phase = None;
                     t.sample = None;
                 })
             }).await.map_err(|_| err("LOCAL_IO", "无法保存恢复后的任务列表"))??;
@@ -3478,9 +3532,21 @@ fn public_task(task: &Task, account_match: bool) -> Value {
         ("localPath", &task.local_path), ("localDir", &task.local_dir), ("fid", &task.fid),
         ("pdirFid", &task.pdir_fid), ("error", &task.error), ("errorCode", &task.error_code),
         ("channel", &task.channel), ("fallbackReason", &task.fallback_reason),
+        ("phase", &task.phase),
     ] {
         if let Some(text) = text {
             value[key] = json!(text);
+        }
+    }
+    if task.kind == "download" {
+        if let Some(resume_from) = task
+            .checkpoint
+            .get("nativeDownload")
+            .and_then(|state| state.get("resumeFrom"))
+            .and_then(Value::as_u64)
+            .filter(|bytes| *bytes > 0)
+        {
+            value["resumedFrom"] = json!(resume_from);
         }
     }
     if task.persistence_warning {
@@ -3850,6 +3916,7 @@ mod tests {
             self_delivery: None,
             channel: None,
             fallback_reason: None,
+            phase: None,
             sample: None,
             view_revision: 0,
             persistence_warning: false,
@@ -3934,6 +4001,7 @@ mod tests {
             self_delivery: None,
             channel: None,
             fallback_reason: None,
+            phase: None,
             sample: None,
             view_revision: 0,
             persistence_warning: false,
@@ -4489,6 +4557,7 @@ mod tests {
             self_delivery: None,
             channel: None,
             fallback_reason: None,
+            phase: None,
             sample: None,
             view_revision: 0,
             persistence_warning: false,
@@ -4574,6 +4643,7 @@ mod tests {
             self_delivery: None,
             channel: None,
             fallback_reason: None,
+            phase: None,
             sample: None,
             view_revision: 0,
             persistence_warning: false,
@@ -4644,6 +4714,7 @@ mod tests {
             self_delivery: None,
             channel: Some("standard".into()),
             fallback_reason: Some("cdn_412".into()),
+            phase: None,
             sample: None,
             view_revision: 0,
             persistence_warning: false,
@@ -4810,6 +4881,7 @@ mod tests {
             self_delivery: None,
             channel: None,
             fallback_reason: None,
+            phase: None,
             sample: None,
             view_revision: 0,
             persistence_warning: false,

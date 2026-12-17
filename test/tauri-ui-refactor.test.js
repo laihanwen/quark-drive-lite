@@ -10,6 +10,7 @@ const renderer = path.join(root, 'src', 'renderer');
 const html = fs.readFileSync(path.join(renderer, 'index.html'), 'utf8');
 const css = fs.readFileSync(path.join(renderer, 'ui-refactor.css'), 'utf8');
 const app = fs.readFileSync(path.join(renderer, 'app.js'), 'utf8');
+const preview = fs.readFileSync(path.join(renderer, 'feature-preview.js'), 'utf8');
 const themeInit = fs.readFileSync(path.join(renderer, 'theme-init.js'), 'utf8');
 
 test('UI refactor stylesheet stays local and loads after the legacy theme', () => {
@@ -100,6 +101,19 @@ test('native transfers, notifications, account popover and docked bulk actions a
   assert.doesNotMatch(css, /motrix/i);
   assert.match(css, /\.bulkbar\s*\{[^}]*position:\s*static/);
   assert.match(css, /\.settings-row-filtered,\s*\.settings-card-filtered/);
+});
+
+test('native download phases and WebView memory budgets are present', () => {
+  assert.match(app, /verifying: '校验文件'/);
+  assert.match(app, /publishing: '发布文件'/);
+  assert.match(app, /DIR_CACHE_MAX_ITEMS = 6000/);
+  assert.match(app, /DIR_CACHE_MAX_ENTRY_ITEMS = 2000/);
+  assert.match(app, /function trimInactiveCaches\(\)/);
+  assert.match(app, /scheduleBackgroundMemoryTrim\(\)/);
+  assert.match(app, /界面内存：/);
+  assert.match(preview, /player\.destroy\(\)/);
+  assert.match(preview, /media\.removeAttribute\('src'\)/);
+  assert.match(preview, /stage\.replaceChildren\(\)/);
 });
 
 test('transfer center exposes a scan-friendly four-metric summary', () => {

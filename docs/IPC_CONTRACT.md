@@ -59,7 +59,8 @@ interface TransferTask {
   status: TransferStatus;
   error?: string;         // 人类可读错误
   errorCode?: string;     // 原始错误码，便于判断是否需重新登录
-  attempts: number;       // 已重试次数
+  attempts: number;       // 当前任务累计尝试次数，包含内部续传重试
+  phase?: string;         // 下载阶段：fetching/connecting/downloading/retrying/verifying/publishing
   createdAt: number;
   updatedAt: number;
   // upload
@@ -68,6 +69,7 @@ interface TransferTask {
   // download
   fid?: string;
   localDir?: string;
+  resumedFrom?: number;   // 当前尝试实际从哪个字节开始断点续传
   // 实时指标（由主进程计算）
   speed: number;          // 字节/秒，0 表示无
   eta: number;            // 秒，-1 表示未知
@@ -85,7 +87,7 @@ interface AccountState {
 }
 
 interface QuotaInfo { total: number; used: number; free: number }
-interface Settings { downloadDir: string; uploadConcurrency: number; downloadConcurrency: number; downloadParallel: number; downloadStrategy: 'auto' | 'sequential' | 'parallel'; uploadPartConcurrency: number; theme: 'light' | 'dark' | 'system' }
+interface Settings { downloadDir: string; uploadConcurrency: number; downloadConcurrency: number; uploadPartConcurrency: number; theme: 'light' | 'dark' | 'system' }
 ```
 
 ## 2. `window.qk.auth`
