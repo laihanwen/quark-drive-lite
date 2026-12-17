@@ -1513,6 +1513,17 @@ async fn cleanup_download_backend(task: &Task) -> Result<()> {
     }
 }
 
+/// Clear transient download state while retaining the backend selected when the
+/// task entered the queue. A canceled task can be retried later, and its retry
+/// must not silently switch backends when application settings have changed.
+fn reset_download_checkpoint(task: &mut Task) {
+    task.checkpoint = if crate::motrix::is_motrix_task(task) {
+        json!({"downloadBackend": "motrix"})
+    } else {
+        json!({})
+    };
+}
+
 impl TransferManager {
     pub fn open(core: Core) -> Result<Self> {
         let path = core.profile_dir().join("transfer-tasks.json");
@@ -3328,7 +3339,7 @@ impl TransferManager {
                     let task_id = id.to_owned();
                     let cleared = tokio::task::spawn_blocking(move || {
                         manager.update_durable(&task_id, |task| {
-                            task.checkpoint = json!({});
+                            reset_download_checkpoint(task);
                         })
                     })
                     .await
@@ -3394,7 +3405,7 @@ impl TransferManager {
                 manager.inner.core.ensure_session(generation)?;
                 manager.update_durable(&task_id, |t| {
                     if t.status == "canceled" && t.kind == "download" {
-                        t.checkpoint = json!({});
+                        reset_download_checkpoint(t);
                         t.local_path = None;
                         t.transferred = 0;
                         t.size = 0;
@@ -5218,4 +5229,57 @@ async fn motrix_backend_is_fixed_at_admission_and_skips_fast_and_share_tasks() {
     let shared = manager.task(ids[0].as_str().unwrap()).unwrap();
     assert!(shared.checkpoint.get("downloadBackend").is_none());
     assert!(shared.was_share);
+}
+
+#[tokio::test]
+async fn canceled_motrix_download_keeps_admission_backend_when_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::open_no_proxy(dir.path().join("profile")).unwrap();
+    core.replace_cookies(json!([{
+        "name": "fixture",
+        "value": "synthetic",
+        "domain": "quark.cn"
+    }]))
+    .unwrap();
+    core.set_settings(json!({"downloadBackend": "motrix"}))
+        .unwrap();
+    let manager = TransferManager::open(core).unwrap();
+    manager.inner.started.store(true, Ordering::SeqCst);
+
+    let ids = manager
+        .call(
+            "transfer.download",
+            json!({
+                "fids": ["personal"],
+                "localDir": dir.path(),
+                "names": ["personal.bin"],
+                "sizes": [12]
+            }),
+        )
+        .await
+        .unwrap();
+    let id = ids[0].as_str().unwrap().to_owned();
+
+    manager
+        .call("transfer.cancel", json!({"id": id}))
+        .await
+        .unwrap();
+    let canceled = manager.task(&id).unwrap();
+    assert_eq!(canceled.status, "canceled");
+    assert_eq!(canceled.checkpoint, json!({"downloadBackend": "motrix"}));
+
+    // Retrying must use the backend fixed at admission, not the new setting.
+    manager
+        .inner
+        .core
+        .set_settings(json!({"downloadBackend": "builtin"}))
+        .unwrap();
+    manager
+        .call("transfer.retry", json!({"id": id}))
+        .await
+        .unwrap();
+    let retried = manager.task(&id).unwrap();
+    assert_eq!(retried.status, "pending");
+    assert_eq!(retried.checkpoint, json!({"downloadBackend": "motrix"}));
+    assert!(crate::motrix::is_motrix_task(&retried));
 }

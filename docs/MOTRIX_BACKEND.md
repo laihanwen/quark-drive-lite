@@ -79,6 +79,11 @@ inside that task. Retrying a failed task in Quark Drive Lite creates a new
 Motrix task with a newly minted URL. Partial-file reuse then depends on
 Motrix/Aria2's own file-conflict behavior.
 
+Canceling a task removes its Motrix task and transient checkpoint data, but
+retains the backend fixed when the task entered the queue. Retrying a canceled
+Motrix download therefore creates a new Motrix task even if the application's
+default download backend was changed in the meantime.
+
 ## MDXP methods used
 
 - `download/add`
