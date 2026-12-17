@@ -1,4 +1,7 @@
-# Quark Drive Lite 官方预编译完整发行版软件使用许可（EULA）
+# 上游历史资料：官方预编译完整发行版软件使用许可（EULA）
+
+> [!IMPORTANT]
+> 本文件仅用于保留上游项目 `xiaodianshiuwu/quark-drive-lite` 历史预编译发行物的许可范围，不适用于本 fork 或从本分支源码构建的产物。当前公开分支不包含下文所述的核心专有传输引擎；其下载与上传实现均由仓库内可审计源码完成。详见根目录 [`LICENSING.md`](../LICENSING.md)。
 
 **适用对象**：由项目作者 `xiaodianshiuwu` 通过 GitHub Releases（`xiaodianshiuwu/quark-drive-lite`）或官方更新通道发布的 **Quark Drive Lite 官方预编译完整安装包 / 便携版二进制发行物**（以下简称「官方完整发行版」）。
 
