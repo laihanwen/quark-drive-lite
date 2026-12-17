@@ -698,7 +698,7 @@
       downloadParallel: 16,
       downloadStrategy: 'auto',
       uploadPartConcurrency: 3,
-      theme: 'light',
+      theme: 'system',
       aiBetaEnabled: false,
       serverOptIn: false,
       serverPrompted: true,

@@ -409,7 +409,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
             if (fixture.crumbFailure) throw {code:'NETWORK',message:'路径服务暂不可用'};
             if (fixture.selfOnlyCrumbs && p.fid==='folder-deep') return [{fid:'folder-deep',name:'二级目录'}];
             if (fixture.ancestorCrumbs && p.fid==='folder-deep') return [{fid:'0',name:'全部文件'},{fid:'folder-A',name:'一级目录'}];
-            if (p.fid==='folder-4') return [{fid:'0',name:'全部文件'},{fid:'folder-1',name:'新建文件夹'},{fid:'folder-2',name:'新建文件夹2'},{fid:'folder-3',name:'新建文件夹3'},{fid:'folder-4',name:'新建文件夹4'}];
+            if (p.fid==='folder-4') return [{fid:'0',name:'全部文件'},{fid:'folder-1',name:'新建文件夹'},{fid:'folder-2',name:'新建文件夹2'},{fid:'folder-3',name:'新建文件夹3'},{fid:'folder-4',name:'课程线上教你学做高质量视频的完整目录名称'}];
             return [{fid:'0',name:'全部文件'}];
           }
           case 'fs.info': {
@@ -938,6 +938,25 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await until('!document.getElementById("manual-download-parallel").hidden', 'manual limits only in parallel mode');
     await click('[data-theme="dark"].seg');
     await until('__fixture.settings.uploadPartConcurrency===5 && __fixture.settings.downloadParallel===12 && __fixture.settings.downloadStrategy==="parallel" && __fixture.settings.backgroundMetadataTimeoutSeconds===0 && document.documentElement.dataset.theme==="dark"', 'settings saved');
+    await click('[data-theme="system"].seg');
+    await until('__fixture.settings.theme==="system" && document.documentElement.dataset.themePreference==="system"', 'system theme preference saved');
+    assert.equal(await evaluate('document.querySelector("#set-theme .seg.active").dataset.theme'), 'system');
+    await cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
+    await until('document.documentElement.dataset.theme==="dark"', 'system theme follows dark appearance');
+    await cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] });
+    await until('document.documentElement.dataset.theme==="light"', 'system theme follows light appearance');
+    await click('[data-theme="light"].seg');
+    await until('__fixture.settings.theme==="light" && document.documentElement.dataset.themePreference==="light"', 'explicit light theme restored');
+    assert.equal(await evaluate('document.querySelector("#set-theme .seg.active").dataset.theme'), 'light');
+    await cdp('Emulation.setEmulatedMedia', { features: [] });
+    if (process.env.QCK_AUDIT_SCREENSHOTS) {
+      await evaluate('document.querySelectorAll(".toast-close").forEach(b=>b.click())');
+      await evaluate('document.getElementById("set-theme").scrollIntoView({block:"center"})');
+      await new Promise(r => setTimeout(r, 180));
+      fs.mkdirSync(process.env.QCK_AUDIT_SCREENSHOTS, { recursive: true });
+      const shot = await cdp('Page.captureScreenshot', { format: 'png' });
+      fs.writeFileSync(path.join(process.env.QCK_AUDIT_SCREENSHOTS, 'theme-settings.png'), Buffer.from(shot.data, 'base64'));
+    }
     await click('[data-view="files"]');
   });
 
@@ -1218,6 +1237,15 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await click('.row[data-fid="1"] input[type="checkbox"]');
     await click('.row[data-fid="2"] input[type="checkbox"]');
     assert.equal(await evaluate('QKUI.state.selected.size'), 2, 'checkbox clicks must be additive multi-select');
+    const bulkDelete = await evaluate('(() => { const b=document.querySelector(\'#bulkbar [data-bulk="remove"]\'); const s=getComputedStyle(b); return {text:b.textContent.trim(),color:s.color,background:s.backgroundColor,width:b.getBoundingClientRect().width}; })()');
+    assert.ok(bulkDelete.text.includes('删除'), 'bulk delete action keeps its label');
+    assert.ok(bulkDelete.width > 40, 'bulk delete action keeps a usable width');
+    assert.notEqual(bulkDelete.color, bulkDelete.background, 'bulk delete text must remain visible against its background');
+    if (process.env.QCK_AUDIT_SCREENSHOTS) {
+      fs.mkdirSync(process.env.QCK_AUDIT_SCREENSHOTS, { recursive: true });
+      const shot = await cdp('Page.captureScreenshot', { format: 'png' });
+      fs.writeFileSync(path.join(process.env.QCK_AUDIT_SCREENSHOTS, 'bulk-actions.png'), Buffer.from(shot.data, 'base64'));
+    }
 
     // 右侧详情面板展示已选汇总 / 单选详情
     await click('#btn-inspector');
@@ -1303,17 +1331,21 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(await evaluate('document.querySelector("[data-view=\\"backup\\"]")'), null, 'backup nav must be removed');
     assert.equal(await evaluate('document.getElementById("view-backup")'), null, 'backup view must be removed');
 
-    // 2. 深层目录面包屑：全部文件常驻 + 「···」下拉菜单一键直达中间祖先
+    // 2. 深层目录面包屑：收敛为「···」+ 当前目录，祖先统一放进下拉菜单
     await evaluate('__fixture.deepMode=true;QKUI.navigate("folder-4","新建文件夹4")');
     await until('QKUI.state.crumbs.length===5', '5-level deep crumbs loaded');
-    assert.equal(await evaluate('document.querySelector("#crumbs .crumb-root").textContent'), '全部文件', 'root crumb must stay pinned');
+    const currentCrumb = await evaluate('(() => { const b=document.querySelector("#crumbs .crumb-item.current"); const c=document.querySelector("#crumbs"); const s=c.closest(".crumbs-shell"); const n=document.querySelector("#directory-nav"); return {width:b.getBoundingClientRect().width,crumbs:c.getBoundingClientRect().width,shell:s.getBoundingClientRect().width,nav:n.getBoundingClientRect().width,text:b.textContent,title:b.title}; })()');
+    assert.ok(currentCrumb.width >= 150, 'deep current crumb uses the available path width: ' + JSON.stringify(currentCrumb));
+    assert.equal(currentCrumb.title, '课程线上教你学做高质量视频的完整目录名称', 'current crumb preserves the full directory name in its tooltip');
+    await capture('deep-crumbs-long');
     assert.ok(await evaluate('!!document.querySelector("#crumbs .crumb-ellipsis")'), 'ellipsis popover button rendered for 4+ levels');
     await click('#crumbs .crumb-ellipsis');
     await until('!document.getElementById("crumb-menu").hidden', 'crumb popover opened');
-    assert.equal(await evaluate('document.querySelectorAll("#crumb-menu .ctx-item").length'), 3, 'collapsed ancestors listed in popover');
+    assert.equal(await evaluate('document.querySelectorAll("#crumb-menu .ctx-item").length'), 4, 'all collapsed ancestors listed in popover');
+    assert.ok((await evaluate('document.querySelector("#crumb-menu .ctx-item").textContent')).includes('全部文件'), 'root remains one click away in the path menu');
     await capture('deep-crumbs-popover');
     // 点击折叠菜单中的「新建文件夹2」直接跳回
-    await click('#crumb-menu .ctx-item:nth-of-type(2)');
+    await click('#crumb-menu .ctx-item:nth-of-type(3)');
     await until('QKUI.state.fid==="folder-2"', 'jumped via collapsed crumb popover');
     assert.equal(await evaluate('document.getElementById("crumb-menu").hidden'), true, 'popover closes after jump');
     await evaluate('__fixture.deepMode=false;QKUI.navigate("0")');

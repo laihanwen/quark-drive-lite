@@ -19,9 +19,11 @@
   --primary-hover: #1d4ed8;
   --primary-soft: #e8f0ff;
   --primary-ring: rgba(37, 99, 235, .22);
+  --on-primary: #ffffff;
   --danger: #cc2232;
   --danger-hover: #b41b2a;
   --danger-soft: #fff0f1;
+  --on-danger: #ffffff;
   --ok: #0b7a57;
   --ok-soft: #e8f7f1;
   --warn: #a35f00;
@@ -71,9 +73,11 @@
   --primary-hover: #85a8ff;
   --primary-soft: rgba(107, 150, 255, .15);
   --primary-ring: rgba(107, 150, 255, .28);
+  --on-primary: #0b1324;
   --danger: #ff7076;
   --danger-hover: #ff898e;
   --danger-soft: rgba(255, 112, 118, .14);
+  --on-danger: #25090d;
   --ok: #45d19c;
   --ok-soft: rgba(69, 209, 156, .13);
   --warn: #f0b44c;
@@ -303,6 +307,10 @@ body {
   color: var(--text);
   padding: 4px 9px;
 }
+.crumbs.crumbs-deep .crumb-item.current {
+  /* Keep ancestor crumbs compact, but let the current directory use the full path lane. */
+  max-width: min(280px, 100%);
+}
 .crumb-sep { opacity: .5; }
 
 .topbar-tools { gap: 7px; }
@@ -322,6 +330,13 @@ body {
 .search-kbd {
   border-radius: 4px;
   background: var(--panel);
+}
+
+@media (max-width: 1320px) {
+  .topbar-tools .search { width: 142px; }
+  .topbar-tools .search:focus-within { width: 168px; }
+  /* Sidebar already carries quota/account context; give long paths room at laptop widths. */
+  .topbar-tools .acct-meta { display: none; }
 }
 
 /* Controls */
@@ -362,7 +377,7 @@ body {
 .btn-primary {
   background: var(--primary);
   border-color: var(--primary);
-  color: #fff;
+  color: var(--on-primary);
   box-shadow: 0 1px 2px color-mix(in srgb, var(--primary) 28%, transparent);
 }
 .btn-primary:hover:not(:disabled) {
@@ -372,7 +387,7 @@ body {
 .btn-danger {
   background: var(--danger);
   border-color: var(--danger);
-  color: #fff;
+  color: var(--on-danger);
 }
 .btn-danger:hover:not(:disabled) {
   background: var(--danger-hover);
@@ -594,7 +609,16 @@ body {
   -webkit-backdrop-filter: none;
   box-shadow: var(--shadow-float);
 }
-.bulk-actions .btn { background: var(--panel); }
+.bulk-actions .btn:not(.btn-danger):not(.btn-primary) { background: var(--panel); }
+.bulk-actions .btn-danger {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: var(--on-danger);
+}
+.bulk-actions .btn-danger:hover:not(:disabled) {
+  background: var(--danger-hover);
+  border-color: var(--danger-hover);
+}
 
 .inspector {
   border-radius: 12px;
@@ -977,6 +1001,7 @@ body {
   border-bottom-color: var(--border);
   animation-duration: var(--motion-base);
 }
+[data-theme="dark"] .banner .btn-primary { color: var(--on-primary); }
 .beta-badge {
   padding: 1px 6px;
   border-radius: 5px;

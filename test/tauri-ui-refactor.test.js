@@ -10,6 +10,7 @@ const renderer = path.join(root, 'src', 'renderer');
 const html = fs.readFileSync(path.join(renderer, 'index.html'), 'utf8');
 const css = fs.readFileSync(path.join(renderer, 'ui-refactor.css'), 'utf8');
 const app = fs.readFileSync(path.join(renderer, 'app.js'), 'utf8');
+const themeInit = fs.readFileSync(path.join(renderer, 'theme-init.js'), 'utf8');
 
 test('UI refactor stylesheet stays local and loads after the legacy theme', () => {
   const legacyIndex = html.indexOf('<link rel="stylesheet" href="styles.css">');
@@ -40,6 +41,7 @@ test('light and dark semantic text tokens meet normal-text contrast', () => {
     ['panel', 'text'], ['panel', 'text-2'], ['panel', 'text-3'],
     ['panel', 'primary'], ['panel', 'ok'], ['panel', 'warn'], ['panel', 'danger'],
     ['primary-soft', 'primary'], ['ok-soft', 'ok'], ['warn-soft', 'warn'], ['danger-soft', 'danger'],
+    ['primary', 'on-primary'], ['danger', 'on-danger'],
   ];
   for (const [background, foreground] of lightPairs) {
     const ratio = contrast(token(root, background), token(root, foreground));
@@ -50,11 +52,31 @@ test('light and dark semantic text tokens meet normal-text contrast', () => {
     const ratio = contrast(token(dark, 'panel'), token(dark, foreground));
     assert.ok(ratio >= 4.5, `dark ${foreground}/panel contrast is ${ratio.toFixed(2)}`);
   }
+  for (const [background, foreground] of [['primary', 'on-primary'], ['danger', 'on-danger']]) {
+    const ratio = contrast(token(dark, background), token(dark, foreground));
+    assert.ok(ratio >= 4.5, `dark ${foreground}/${background} contrast is ${ratio.toFixed(2)}`);
+  }
 });
 
 test('renderer exposes keyboard access to the main workspace', () => {
   assert.match(html, /<a class="skip-link" href="#main-content">跳到主要内容<\/a>/);
   assert.match(html, /<main class="main" id="main-content" tabindex="-1">/);
+});
+
+test('theme preference supports light, dark and live system changes without a first-paint flash', () => {
+  const initIndex = html.indexOf('<script src="theme-init.js"></script>');
+  const styleIndex = html.indexOf('<link rel="stylesheet" href="styles.css">');
+  assert.ok(initIndex >= 0 && initIndex < styleIndex, 'theme-init runs before stylesheets');
+  assert.match(themeInit, /matchMedia\('\(prefers-color-scheme: dark\)'\)/);
+  for (const preference of ['system', 'light', 'dark']) {
+    assert.match(html, new RegExp(`data-theme="${preference}"[^>]*role="radio"`));
+  }
+  assert.match(app, /systemThemeMedia\.addEventListener\('change', syncSystemTheme\)/);
+  assert.match(app, /data-theme-preference/);
+});
+
+test('bulk delete keeps a visible semantic danger action', () => {
+  assert.match(css, /\.bulk-actions \.btn-danger\s*\{[^}]*background:\s*var\(--danger\);[^}]*color:\s*var\(--on-danger\)/);
 });
 
 test('transfer center exposes a scan-friendly four-metric summary', () => {

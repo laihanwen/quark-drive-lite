@@ -34,6 +34,9 @@
     check(visible ? 'visible interface' : 'visible interface ' + JSON.stringify(layout()), visible);
     const settings = await window.qk.settings.get();
     check('Rust settings command', typeof settings.downloadDir === 'string');
+    check('theme defaults to system appearance', settings.theme === 'system' &&
+      document.documentElement.dataset.themePreference === 'system' &&
+      ['light', 'dark'].includes(document.documentElement.dataset.theme));
     check('AI Beta defaults off', settings.aiBetaEnabled === false);
     check('fresh profile is minimal and optional assets are unloaded', settings.featurePreset === 'minimal' &&
       settings.shareLinksEnabled === false && settings.cloudArchiveEnabled === false &&

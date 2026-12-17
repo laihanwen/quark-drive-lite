@@ -520,7 +520,8 @@ pub(crate) fn settings(doc: &Value) -> Value {
             "backgroundMetadataTimeoutSeconds":6,
             "downloadStrategy":"auto",
             "uploadPartConcurrency":4,
-            "theme":"light",
+            "theme":"system",
+            "themeExplicit":false,
             "aiBetaEnabled":false,
             "floatingTransferBall":false,
             "floatingUnarchiveWindow":false,
@@ -535,7 +536,19 @@ pub(crate) fn settings(doc: &Value) -> Value {
             "sortBy":"file_type:asc,updated_at:desc"
         });
     crate::features::legacy_defaults(&mut defaults);
-    merge_settings(defaults, doc["settings"].clone())
+    let mut stored = doc["settings"].clone();
+    // Older builds persisted the light default whenever any unrelated setting changed.
+    // Treat that unmarked legacy value as system, while preserving explicit dark choices.
+    let legacy_default_light = stored.as_object().is_some_and(|settings| {
+        settings.get("theme").and_then(Value::as_str) == Some("light")
+            && !settings.contains_key("themeExplicit")
+    });
+    if legacy_default_light {
+        if let Some(settings) = stored.as_object_mut() {
+            settings.remove("theme");
+        }
+    }
+    merge_settings(defaults, stored)
 }
 pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
     let Some(p) = patch.as_object() else {
@@ -579,8 +592,9 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
     {
         base["downloadStrategy"] = json!(strategy);
     }
-    if let Some(theme) = p.get("theme") {
-        base["theme"] = json!(if theme == "dark" { "dark" } else { "light" });
+    if let Some(theme @ ("light" | "dark" | "system")) = p.get("theme").and_then(Value::as_str) {
+        base["theme"] = json!(theme);
+        base["themeExplicit"] = json!(true);
     }
     if let Some(channel @ ("stable" | "beta")) = p.get("updateChannel").and_then(Value::as_str) {
         base["updateChannel"] = json!(channel);
@@ -826,6 +840,7 @@ mod tests {
     }
     #[test]
     fn settings_bounds_and_unknown_field_rejection() {
+        assert_eq!(settings(&json!({}))["theme"], "system");
         let s = merge_settings(
             settings(&json!({})),
             json!({"uploadConcurrency":999,"downloadParallel":0,"askDownloadDir":true,"downloadDir":false,"theme":"dark","cookie":"never"}),
@@ -834,8 +849,17 @@ mod tests {
         assert_eq!(s["downloadParallel"], 1);
         assert_eq!(s["askDownloadDir"], true);
         assert_eq!(s["theme"], "dark");
+        assert_eq!(s["themeExplicit"], true);
         assert!(s.get("cookie").is_none());
         assert!(s["downloadDir"].is_string());
+        let system = merge_settings(settings(&json!({})), json!({"theme":"system"}));
+        assert_eq!(system["theme"], "system");
+        let legacy_light = settings(&json!({"settings":{"theme":"light","downloadParallel":8}}));
+        assert_eq!(legacy_light["theme"], "system");
+        let legacy_dark = settings(&json!({"settings":{"theme":"dark"}}));
+        assert_eq!(legacy_dark["theme"], "dark");
+        let explicit_light = settings(&json!({"settings":{"theme":"light","themeExplicit":true}}));
+        assert_eq!(explicit_light["theme"], "light");
     }
     #[test]
     fn scoped_cookie_rotation_does_not_destroy_sibling_or_specific_path_cookie() {

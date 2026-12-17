@@ -25,6 +25,8 @@
 - 深色主题使用深石墨/午夜蓝表面，不使用纯黑加霓虹色。
 - 图标只承担紧凑语义，不单独依赖颜色表达状态。
 - 保留所有现有功能、IPC 方法、快捷键和深浅主题行为。
+- 主题默认跟随系统外观；允许固定浅色或深色，并在系统外观变化时即时同步。
+- Windows 使用系统标题栏，不额外安装原生“文件”菜单栏。
 - `prefers-reduced-motion` 下禁用非必要动画。
 - 桌面最小窗口为 `760×520`，窄窗口不得出现页面级横向滚动。
 
@@ -91,6 +93,8 @@
 - Active item uses primary-soft fill and a short 2px indicator.
 - No icon-only unlabeled navigation.
 - Badges use text/numbers and tabular numerals.
+- Deep directory paths collapse ancestors into one `···` menu and reserve the remaining width for the current folder name.
+- At laptop widths, secondary account metadata collapses before the directory path.
 
 ### File Workspace
 

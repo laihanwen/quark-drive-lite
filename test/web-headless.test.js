@@ -106,6 +106,8 @@ test('Web server serves the desktop renderer and protects its headless RPC', { t
   assert.deepEqual((await rpc('transfer.list')).result, []);
   assert.equal((await rpc('settings.set', { theme: 'dark' })).result.theme, 'dark');
   assert.equal((await rpc('settings.get')).result.theme, 'dark');
+  assert.equal((await rpc('settings.set', { theme: 'system' })).result.theme, 'system');
+  assert.equal((await rpc('settings.get')).result.theme, 'system');
   assert.equal((await rpc('settings.set', { telemetryOptIn: true })).error.code, 'INVALID_ARG');
   assert.equal((await post('/api/rpc', { method: 'settings.set', params: { theme: 'light' } },
     { Cookie, Origin: 'http://localhost:1234' })).status, 403);

@@ -68,7 +68,7 @@
       downloadStrategy: 'auto',
       backgroundMetadataTimeoutSeconds: 6,
       uploadPartConcurrency: 4,
-      theme: 'light',
+      theme: 'system',
       aiBetaEnabled: false,
       serverOptIn: false,
       telemetryOptIn: false,
@@ -170,6 +170,7 @@
   var transferRefreshAgain = false;
   var transferSyncSupported = true;
   var transferSelected = new Set();
+  var systemThemeMedia = null;
   var transferPage = 1;
   var TRANSFER_PAGE_SIZE = 120;
   var prevTaskStatus = new Map();  // id -> previous status (驱动下载/上传完成自动刷新)
@@ -1288,6 +1289,7 @@
     renderSettingsAccountHint();
     var box = el.account;
     box.textContent = '';
+    box.removeAttribute('title');
     var a = state.account;
 
     if (!API.injected) {
@@ -1352,6 +1354,11 @@
       meta.appendChild(bar);
     }
     box.appendChild(meta);
+    box.title = [
+      a.nickname || '已登录',
+      a.memberLabel || '会员等级暂不可用',
+      (q && q.total > 0) ? ('剩余可用 ' + fmtSize(freeBytesOf(q))) : ''
+    ].filter(Boolean).join(' · ');
 
     var out = h('button', 'btn btn-icon btn-ghost');
     out.type = 'button';
@@ -2070,20 +2077,18 @@
     }
     var list = state.crumbs;
     box.classList.toggle('crumbs-deep', list.length >= 4);
-    // 深层目录（>= 4 级）常驻「全部文件 › ··· › 当前目录」，中间所有祖先收纳到「···」下拉菜单；
-    // 兼顾窄顶栏零遮挡与 Windows/Mac 鼠标用户一键直达任意层级
+    // 深层目录（>= 4 级）收敛为「··· › 当前目录」，祖先统一放入菜单。
+    // 把路径空间优先留给当前目录名，避免长名称只剩几十像素。
     if (list.length >= 4) {
-      box.appendChild(makeCrumbBtn(list[0], false, 'crumb-root'));
-      box.appendChild(icon('chevron', 'crumb-sep'));
       var hiddenCrumbs = [];
-      for (var k = 1; k <= list.length - 2; k++) {
+      for (var k = 0; k <= list.length - 2; k++) {
         hiddenCrumbs.push({ depth: k, crumb: list[k] });
       }
       var ell = h('button', 'crumb-ellipsis', '···');
       ell.type = 'button';
       ell.setAttribute('aria-haspopup', 'menu');
       ell.setAttribute('aria-expanded', 'false');
-      ell.setAttribute('aria-label', '展开已折叠的上级目录');
+      ell.setAttribute('aria-label', '展开全部上级目录');
       ell.title = '点击展开全部上级路径：' + hiddenCrumbs.map(function (x) { return x.crumb.name; }).join(' › ');
       ell.addEventListener('click', function (e) {
         e.stopPropagation();
@@ -6521,13 +6526,24 @@
     }
   }
 
+  function normalizeThemePreference(theme) {
+    return theme === 'light' || theme === 'dark' || theme === 'system' ? theme : 'system';
+  }
+
   function applyTheme(theme) {
-    var t = theme === 'dark' ? 'dark' : 'light';
-    document.documentElement.setAttribute('data-theme', t);
-    try { if (typeof localStorage !== 'undefined') localStorage.setItem('qk-theme', t); } catch (_) {}
+    var preference = normalizeThemePreference(theme);
+    if (!systemThemeMedia && typeof window.matchMedia === 'function') {
+      systemThemeMedia = window.matchMedia('(prefers-color-scheme: dark)');
+    }
+    var resolved = preference === 'system'
+      ? (systemThemeMedia && systemThemeMedia.matches ? 'dark' : 'light')
+      : preference;
+    document.documentElement.setAttribute('data-theme', resolved);
+    document.documentElement.setAttribute('data-theme-preference', preference);
+    try { if (typeof localStorage !== 'undefined') localStorage.setItem('qk-theme', preference); } catch (_) {}
     if (el.themeSeg) {
       Array.prototype.forEach.call(el.themeSeg.querySelectorAll('.seg'), function (b) {
-        var on = b.dataset.theme === t;
+        var on = b.dataset.theme === preference;
         b.classList.toggle('active', on);
         b.setAttribute('aria-checked', on ? 'true' : 'false');
       });
@@ -6687,7 +6703,7 @@
           backgroundMetadataTimeoutSeconds: s.backgroundMetadataTimeoutSeconds == null ? 6 : minInt(s.backgroundMetadataTimeoutSeconds, 0, 6),
           downloadStrategy: ['auto', 'sequential', 'parallel'].indexOf(s.downloadStrategy) >= 0 ? s.downloadStrategy : 'auto',
           uploadPartConcurrency: Math.max(1, Number(s.uploadPartConcurrency) || 4),
-          theme: s.theme === 'dark' ? 'dark' : 'light',
+          theme: normalizeThemePreference(s.theme),
           aiBetaEnabled: s.aiBetaEnabled === true,
           serverOptIn: s.serverOptIn === true,
           telemetryOptIn: s.telemetryOptIn === true,
@@ -7719,6 +7735,19 @@
   }
 
   function bindEvents() {
+    if (typeof window.matchMedia === 'function') {
+      systemThemeMedia = window.matchMedia('(prefers-color-scheme: dark)');
+      var syncSystemTheme = function () {
+        if (state.settings.theme === 'system') applyTheme('system');
+      };
+      if (typeof systemThemeMedia.addEventListener === 'function') {
+        systemThemeMedia.addEventListener('change', syncSystemTheme);
+        unsubs.push(function () { systemThemeMedia.removeEventListener('change', syncSystemTheme); });
+      } else if (typeof systemThemeMedia.addListener === 'function') {
+        systemThemeMedia.addListener(syncSystemTheme);
+        unsubs.push(function () { systemThemeMedia.removeListener(syncSystemTheme); });
+      }
+    }
     // 导航
     el.nav.addEventListener('click', function (e) {
       var btn = e.target.closest ? e.target.closest('.nav-item') : null;
@@ -8881,7 +8910,7 @@
     try {
       if (typeof localStorage !== 'undefined') {
         var cachedTheme = localStorage.getItem('qk-theme');
-        if (cachedTheme === 'dark' || cachedTheme === 'light') {
+        if (cachedTheme === 'dark' || cachedTheme === 'light' || cachedTheme === 'system') {
           state.settings.theme = cachedTheme;
           applyTheme(cachedTheme);
         }

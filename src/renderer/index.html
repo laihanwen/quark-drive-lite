@@ -11,6 +11,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file: 'unsafe-inline'; img-src 'self' qdl-media: http://qdl-media.localhost https://qdl-media.localhost file: data:; font-src 'self' file:; connect-src ipc: http://ipc.localhost https://ipc.localhost; media-src 'self' blob: qdl-media: http://qdl-media.localhost https://qdl-media.localhost; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="color-scheme" content="light dark">
 <title>夸克网盘 · 极简版</title>
+<script src="theme-init.js"></script>
 <link rel="stylesheet" href="styles.css">
 <link rel="stylesheet" href="ui-refactor.css">
 </head>
@@ -684,10 +685,11 @@
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">主题外观</div>
-            <div class="sethint">下次启动沿用当前选择。</div>
+            <div class="sethint">默认跟随 Windows/macOS 外观，也可固定为浅色或深色；切换后立即生效。</div>
           </div>
           <div class="setcontrol">
             <div class="segmented" id="set-theme" role="radiogroup" aria-label="主题">
+              <button type="button" class="seg" data-theme="system" role="radio" aria-checked="false">跟随系统</button>
               <button type="button" class="seg" data-theme="light" role="radio" aria-checked="false">浅色</button>
               <button type="button" class="seg" data-theme="dark" role="radio" aria-checked="false">深色</button>
             </div>

@@ -394,6 +394,17 @@ fn read_clipboard_text_native() -> String {
         .unwrap_or_default()
 }
 
+fn apply_native_theme(app: &tauri::AppHandle, theme: &str) {
+    let requested = match theme {
+        "dark" => Some(tauri::Theme::Dark),
+        "light" => Some(tauri::Theme::Light),
+        _ => None,
+    };
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_theme(requested);
+    }
+}
+
 async fn qk_call_inner(
     window: &tauri::WebviewWindow,
     app: &tauri::AppHandle,
@@ -835,6 +846,7 @@ async fn qk_call_inner(
                 sync_floating_window(app, "float-unarchive", unarch);
             }
             if let Some(theme) = saved.get("theme").and_then(|v| v.as_str()) {
+                apply_native_theme(app, theme);
                 let _ = app.emit_to("float-ball", "qk:theme-changed", theme);
                 let _ = app.emit_to("float-unarchive", "qk:theme-changed", theme);
             }
@@ -1846,6 +1858,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![qk_call, preview_bytes, smoke_report])
         .setup(move |app| {
+            #[cfg(not(target_os = "windows"))]
             let install_menu = || -> tauri::Result<()> {
                 #[cfg(target_os = "macos")]
                 let file_label = desktop_locale::macos_text("MenuCommands", "File", native_text("file"));
@@ -1877,6 +1890,7 @@ fn main() {
                     .build()?;
                 app.set_menu(app_menu).map(|_| ())
             };
+            #[cfg(not(target_os = "windows"))]
             if install_menu().is_err() {
                 exit_startup_gracefully(app, false, native_text("desktop_init"));
             }
@@ -1943,6 +1957,12 @@ fn main() {
                 Ok(c) => c,
                 Err(e) => exit_startup_gracefully(app, false, &format!("{} ({})", native_text("core_init"), e.code)),
             };
+            let initial_theme = core
+                .settings()
+                .get("theme")
+                .and_then(Value::as_str)
+                .unwrap_or("system")
+                .to_owned();
             let queue_start = std::time::Instant::now();
             let transfers = match TransferManager::open(core.clone()) {
                 Ok(t) => t,
@@ -2003,6 +2023,7 @@ fn main() {
             let main_window = app
                 .get_webview_window("main")
                 .unwrap_or_else(|| exit_startup_gracefully(app, false, native_text("desktop_init")));
+            apply_native_theme(app.handle(), &initial_theme);
             let close_handle = app.handle().clone();
             main_window.on_window_event(move |event| {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
