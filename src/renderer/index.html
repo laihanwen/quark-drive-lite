@@ -699,10 +699,24 @@
           </div>
         </div>
 
+        <div class="setrow">
+          <label class="setlabel" for="set-close-action">
+            <span class="setname">关闭主窗口时</span>
+            <span class="sethint">每次询问，或记住直接退出、保留在系统托盘。选择“每次询问”可清除之前的记住设置。</span>
+          </label>
+          <div class="setcontrol">
+            <select id="set-close-action" class="input">
+              <option value="ask">每次询问</option>
+              <option value="tray">保留在托盘</option>
+              <option value="quit">退出应用</option>
+            </select>
+          </div>
+        </div>
+
         <label class="setrow" for="set-release-webview">
           <span class="setlabel">
             <span class="setname">后台释放界面内存</span>
-            <span class="sethint">最小化或关闭到托盘约 3 秒后销毁 WebView，仅保留 Rust 下载与账号进程；点击托盘图标重新打开并恢复当前目录。</span>
+            <span class="sethint">最小化约 3 秒或保留到托盘后销毁 WebView，仅保留 Rust 下载与账号进程；点击托盘图标重新打开并恢复当前目录。</span>
           </span>
           <input type="checkbox" role="switch" aria-label="后台释放界面内存" id="set-release-webview">
         </label>

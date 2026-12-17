@@ -74,6 +74,7 @@
       downloadConcurrency: 2,
       downloadSegments: 1,
       releaseWebViewInBackground: false,
+      closeAction: 'ask',
       backgroundMetadataTimeoutSeconds: 6,
       uploadPartConcurrency: 4,
       theme: 'system',
@@ -1909,6 +1910,76 @@
           var ok = api.panel.querySelector('.dlg-foot .btn:last-child');
           if (ok) ok.click();
         }
+      });
+    });
+  }
+
+  /** 主窗口关闭确认：明确区分退出、取消与保留托盘，并可记住本次选择。 */
+  function closeActionDialog(options) {
+    var o = options || {};
+    return new Promise(function (resolve) {
+      openOverlay(function (ui) {
+        ui.setResolve(resolve);
+        ui.panel.classList.add('dlg-close-choice');
+        ui.panel.setAttribute('aria-labelledby', 'close-choice-title');
+        ui.panel.setAttribute('aria-describedby', 'close-choice-message close-choice-note');
+
+        var head = h('div', 'dlg-head');
+        head.appendChild(icon('info', 'dlg-ic'));
+        var title = h('h3', 'dlg-title', '关闭夸克网盘极简版？');
+        title.id = 'close-choice-title';
+        head.appendChild(title);
+        ui.panel.appendChild(head);
+
+        var body = h('div', 'dlg-body');
+        var message = h('p', 'dlg-msg', '请选择退出应用，或保留在系统托盘继续运行。');
+        message.id = 'close-choice-message';
+        body.appendChild(message);
+        var note = h(
+          'p',
+          'dlg-detail close-choice-note',
+          o.backgroundRelease
+            ? '选择保留在托盘后，当前界面内存将按设置释放；下载、上传和账号会话继续运行。'
+            : '保留在托盘后，下载、上传和账号会话继续运行。可在设置中开启“后台释放界面内存”。'
+        );
+        note.id = 'close-choice-note';
+        body.appendChild(note);
+
+        var rememberRow = h('label', 'close-choice-remember');
+        rememberRow.setAttribute('for', 'close-choice-remember');
+        var remember = h('input');
+        remember.type = 'checkbox';
+        remember.id = 'close-choice-remember';
+        rememberRow.appendChild(remember);
+        var rememberText = h('span');
+        rememberText.appendChild(h('strong', null, '记住我的选择'));
+        rememberText.appendChild(document.createTextNode('下次点击 X 时不再询问，可在设置中更改'));
+        rememberRow.appendChild(rememberText);
+        body.appendChild(rememberRow);
+        ui.panel.appendChild(body);
+
+        var foot = h('div', 'dlg-foot');
+        var quit = h('button', 'btn btn-danger close-choice-exit', '退出应用');
+        quit.type = 'button';
+        quit.id = 'close-choice-quit';
+        quit.addEventListener('click', function () {
+          ui.close({ action: 'quit', remember: remember.checked });
+        });
+        var cancel = h('button', 'btn', '取消');
+        cancel.type = 'button';
+        cancel.id = 'close-choice-cancel';
+        cancel.addEventListener('click', function () { ui.close(null); });
+        var tray = h('button', 'btn btn-primary', '保留在托盘');
+        tray.type = 'button';
+        tray.id = 'close-choice-tray';
+        tray.dataset.autofocus = '1';
+        tray.addEventListener('click', function () {
+          ui.close({ action: 'tray', remember: remember.checked });
+        });
+        foot.appendChild(quit);
+        foot.appendChild(cancel);
+        foot.appendChild(tray);
+        ui.panel.appendChild(foot);
       });
     });
   }
@@ -7090,6 +7161,7 @@
           downloadConcurrency: Math.max(1, Number(s.downloadConcurrency) || 2),
           downloadSegments: Math.max(1, Math.min(4, Number(s.downloadSegments) || 1)),
           releaseWebViewInBackground: s.releaseWebViewInBackground === true,
+          closeAction: s.closeAction === 'tray' || s.closeAction === 'quit' ? s.closeAction : 'ask',
           backgroundMetadataTimeoutSeconds: s.backgroundMetadataTimeoutSeconds == null ? 6 : minInt(s.backgroundMetadataTimeoutSeconds, 0, 6),
           uploadPartConcurrency: Math.max(1, Number(s.uploadPartConcurrency) || 4),
           theme: normalizeThemePreference(s.theme),
@@ -7358,6 +7430,7 @@
     el.downConc.value = state.settings.downloadConcurrency;
     if (el.downSegments) el.downSegments.value = state.settings.downloadSegments;
     if (el.releaseWebView) el.releaseWebView.checked = !!state.settings.releaseWebViewInBackground;
+    if (el.closeAction) el.closeAction.value = state.settings.closeAction || 'ask';
     if (el.upPart) el.upPart.value = state.settings.uploadPartConcurrency;
     if (el.metadataTimeout) el.metadataTimeout.value = state.settings.backgroundMetadataTimeoutSeconds;
     updatePerfWarning();
@@ -8922,6 +8995,11 @@
         saveSettings({ releaseWebViewInBackground: el.releaseWebView.checked });
       });
     }
+    if (el.closeAction) {
+      el.closeAction.addEventListener('change', function () {
+        saveSettings({ closeAction: el.closeAction.value });
+      });
+    }
     if (el.metadataTimeout) el.metadataTimeout.addEventListener('change', function () {
       saveSettings({ backgroundMetadataTimeoutSeconds: minInt(el.metadataTimeout.value, 0, 6) });
     });
@@ -9480,6 +9558,7 @@
     el.downConc = $('set-down-conc');
     el.downSegments = $('set-down-segments');
     el.releaseWebView = $('set-release-webview');
+    el.closeAction = $('set-close-action');
     el.upPart = $('set-up-part');
     el.metadataTimeout = $('set-metadata-timeout');
     el.btnQrLogin2 = $('btn-qr-login-2');
@@ -9593,6 +9672,32 @@
     unsubs.push(API.onNeedLogin(function () { showExpiredBanner(); }));
   }
 
+  var closeRequestPending = false;
+
+  function handleCloseRequested(options) {
+    if (closeRequestPending) return;
+    closeRequestPending = true;
+    closeActionDialog(options || {}).then(function (choice) {
+      if (!choice) {
+        closeRequestPending = false;
+        return;
+      }
+      var previous = state.settings.closeAction || 'ask';
+      if (choice.remember) state.settings.closeAction = choice.action;
+      return API.app.closeChoice(choice).then(function (result) {
+        if (choice.remember && result && result.settings) acceptSettings(result.settings);
+        closeRequestPending = false;
+      }).catch(function (err) {
+        if (choice.remember) state.settings.closeAction = previous;
+        closeRequestPending = false;
+        reportError(err, '关闭窗口失败');
+      });
+    }).catch(function (err) {
+      closeRequestPending = false;
+      reportError(err, '显示关闭选项失败');
+    });
+  }
+
   async function boot() {
     var bootStartedAt = performance.now();
     cacheEls();
@@ -9621,6 +9726,7 @@
       });
     }
     bindEvents();
+    unsubs.push(API.app.onCloseRequested(handleCloseRequested));
     deferUnusedSettingsPanels('storage');
     deferFeedbackView();
     setupDragDrop();

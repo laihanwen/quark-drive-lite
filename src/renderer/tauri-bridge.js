@@ -44,6 +44,7 @@
     platform: platform, runtime: web ? 'web' : 'tauri',
     app: {
       quit: function () { return call('app.quit'); },
+      closeChoice: method('app.closeChoice'),
       info: function () { return call('app.info'); },
       profileInfo: method('app.profileInfo'),
       scheduleProfileMove: method('app.scheduleProfileMove'),
@@ -51,6 +52,7 @@
       unarchiveSession: method('float.unarchiveSession'),
       unarchiveProgress: method('float.unarchiveProgress'),
       onOpenView: function (cb) { return listen('qk:open-view', cb); },
+      onCloseRequested: function (cb) { return listen('qk:close-requested', cb); },
       onSettingsSync: function (cb) { return listen('qk:settings-sync', cb); }
     },
     onToast: function (cb) { return listen('qk:toast', cb); },

@@ -1244,6 +1244,50 @@ body {
   background: var(--danger-soft);
   color: var(--danger);
 }
+.dlg-close-choice { width: min(500px, 100%); }
+.close-choice-note {
+  margin: 8px 0 14px;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.close-choice-remember {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: 48px;
+  padding: 10px 11px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel-2);
+  cursor: pointer;
+}
+.close-choice-remember:hover { border-color: var(--border-strong); }
+.close-choice-remember input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  accent-color: var(--primary);
+}
+.close-choice-remember > span {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--text-3);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.close-choice-remember strong {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 650;
+}
+.close-choice-exit { margin-right: auto; }
+@media (max-width: 520px) {
+  .dlg-close-choice .dlg-foot { align-items: stretch; }
+  .close-choice-exit { margin-right: 0; }
+}
 .ctx-menu {
   border-color: var(--border-strong);
   border-radius: 10px;

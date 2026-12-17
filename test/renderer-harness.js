@@ -486,7 +486,7 @@ const CONFIGURED_CHAT = Object.assign({}, UNCONFIGURED_CHAT, {
 async function bootApp(opts = {}) {
   const calls = [];
   const doc = new Document(html);
-  const listeners = { chat: [], auth: [] };
+  const listeners = { chat: [], auth: [], closeRequested: [] };
   let confirmed = opts.confirmResult !== false;
 
   const agentStatus = opts.agentStatus === undefined
@@ -525,11 +525,26 @@ async function bootApp(opts = {}) {
     const settingsState = Object.assign({
     downloadDir: '/tmp/dl', askDownloadDir: false, uploadConcurrency: 2, downloadConcurrency: 2,
     downloadSegments: 1, releaseWebViewInBackground: false, uploadPartConcurrency: 3,
+    closeAction: 'ask',
       theme: 'light', aiBetaEnabled: !!opts.aiBetaEnabled,
       serverOptIn: !!opts.serverOptIn, serverPrompted: opts.serverPrompted !== false,
       tutorialSeen: opts.tutorialSeen !== false,
       viewMode: 'list', sortBy: 'file_type:asc,updated_at:desc'
     }, opts.settings || {});
+    qk.app = qk.app || {};
+    qk.app.closeChoice = (...args) => {
+      calls.push({ ns: 'app', name: 'closeChoice', args });
+      if (args[0] && args[0].remember) settingsState.closeAction = args[0].action;
+      return Promise.resolve({ ok: true, settings: clone(settingsState) });
+    };
+    qk.app.onCloseRequested = (cb) => {
+      if (typeof cb !== 'function') return function () {};
+      listeners.closeRequested.push(cb);
+      return () => {
+        const i = listeners.closeRequested.indexOf(cb);
+        if (i >= 0) listeners.closeRequested.splice(i, 1);
+      };
+    };
     qk.settings.get = (...args) => {
       calls.push({ ns: 'settings', name: 'get', args });
       return Promise.resolve(clone(settingsState));
@@ -884,6 +899,11 @@ async function bootApp(opts = {}) {
       listeners.chat.slice().forEach((cb) => { try { cb(ev); } catch (e) { /* 订阅者异常不影响测试 */ } });
     },
     chatListeners: () => listeners.chat.length,
+    emitCloseRequested: (payload) => {
+      listeners.closeRequested.slice().forEach((cb) => {
+        try { cb(payload); } catch (e) { /* 订阅者异常不影响测试 */ }
+      });
+    },
     openSettings: async (section) => {
       ui.setView('settings');
       await flush();

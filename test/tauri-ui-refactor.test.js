@@ -120,11 +120,18 @@ test('native download phases and WebView memory budgets are present', () => {
 test('background WebView release, segmented downloads and lazy settings are wired', () => {
   assert.match(html, /id="set-down-segments"/);
   assert.match(html, /id="set-release-webview"/);
+  assert.match(html, /id="set-close-action"/);
+  assert.match(html, /value="ask">每次询问/);
   assert.match(app, /function deferUnusedSettingsPanels/);
   assert.match(app, /function deferFeedbackView/);
+  assert.match(app, /function closeActionDialog\(/);
+  assert.match(app, /API\.app\.onCloseRequested\(handleCloseRequested\)/);
+  assert.match(app, /API\.app\.closeChoice\(choice\)/);
   assert.match(app, /window\.__qdlPrepareBackground = prepareBackgroundRelease/);
   assert.match(nativeMain, /fn setup_tray\(/);
   assert.match(nativeMain, /fn schedule_main_release\(/);
+  assert.match(nativeMain, /CloseDisposition::Ask/);
+  assert.match(nativeMain, /app\.closeChoice/);
   assert.match(nativeMain, /window\.__qdlPrepareBackground/);
 });
 

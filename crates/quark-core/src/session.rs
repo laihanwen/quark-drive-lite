@@ -520,6 +520,7 @@ pub(crate) fn settings(doc: &Value) -> Value {
             "backgroundMetadataTimeoutSeconds":6,
             "uploadPartConcurrency":4,
             "releaseWebViewInBackground":false,
+            "closeAction":"ask",
             "theme":"system",
             "themeExplicit":false,
             "aiBetaEnabled":false,
@@ -573,6 +574,11 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
         .and_then(Value::as_bool)
     {
         base["releaseWebViewInBackground"] = json!(release);
+    }
+    if let Some(action @ ("ask" | "tray" | "quit")) =
+        p.get("closeAction").and_then(Value::as_str)
+    {
+        base["closeAction"] = json!(action);
     }
     for key in [
         "uploadConcurrency",
@@ -929,15 +935,23 @@ mod tests {
         assert_eq!(defaults["uploadPartConcurrency"], 4);
         assert_eq!(defaults["downloadSegments"], 1);
         assert_eq!(defaults["releaseWebViewInBackground"], false);
+        assert_eq!(defaults["closeAction"], "ask");
         assert!(defaults.get("downloadStrategy").is_none());
         let patched = merge_settings(defaults, json!({"downloadStrategy":"parallel"}));
         assert!(patched.get("downloadStrategy").is_none());
         let options = merge_settings(
             settings(&json!({})),
-            json!({"downloadSegments": 9, "releaseWebViewInBackground": true}),
+            json!({
+                "downloadSegments": 9,
+                "releaseWebViewInBackground": true,
+                "closeAction": "tray"
+            }),
         );
         assert_eq!(options["downloadSegments"], 4);
         assert_eq!(options["releaseWebViewInBackground"], true);
+        assert_eq!(options["closeAction"], "tray");
+        let invalid = merge_settings(options, json!({"closeAction": "destroy"}));
+        assert_eq!(invalid["closeAction"], "tray");
         let mut account = json!({"userId":""});
         merge_user_info(
             &mut account,

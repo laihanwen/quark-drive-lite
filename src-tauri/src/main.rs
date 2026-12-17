@@ -105,11 +105,35 @@ fn background_release_enabled(app: &tauri::AppHandle) -> bool {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseDisposition {
+    Ask,
+    Quit,
+    Tray,
+}
+
+impl CloseDisposition {
+    fn from_settings(settings: &Value) -> Self {
+        match settings.get("closeAction").and_then(Value::as_str) {
+            Some("tray") => Self::Tray,
+            Some("quit") => Self::Quit,
+            _ => Self::Ask,
+        }
+    }
+}
+
 fn destroy_floating_windows(app: &tauri::AppHandle) {
     for label in ["float-ball", "float-unarchive"] {
         if let Some(window) = app.get_webview_window(label) {
             let _ = window.destroy();
         }
+    }
+}
+
+fn hide_main_to_tray(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    let _ = window.hide();
+    if background_release_enabled(app) {
+        schedule_main_release(app, Duration::from_millis(160), false);
     }
 }
 
@@ -119,12 +143,39 @@ fn attach_main_window_handlers(window: &tauri::WebviewWindow, app: &tauri::AppHa
     let resize_window = window.clone();
     window.on_window_event(move |event| match event {
         tauri::WindowEvent::CloseRequested { api, .. } => {
+            if close_app
+                .try_state::<State>()
+                .is_some_and(|state| state.shutting_down.load(Ordering::SeqCst))
+            {
+                return;
+            }
             api.prevent_close();
-            if background_release_enabled(&close_app) {
-                let _ = resize_window.hide();
-                schedule_main_release(&close_app, Duration::from_millis(160), false);
-            } else {
+            let Some(state) = close_app.try_state::<State>() else {
                 close_app.exit(0);
+                return;
+            };
+            let tray_available = state.tray_available.load(Ordering::SeqCst);
+            let settings = state.core.settings();
+            let disposition = if tray_available {
+                CloseDisposition::from_settings(&settings)
+            } else {
+                CloseDisposition::Quit
+            };
+            match disposition {
+                CloseDisposition::Quit => close_app.exit(0),
+                CloseDisposition::Tray => hide_main_to_tray(&close_app, &resize_window),
+                CloseDisposition::Ask => {
+                    let _ = close_app.emit_to(
+                        "main",
+                        "qk:close-requested",
+                        json!({
+                            "trayAvailable": tray_available,
+                            "backgroundRelease": settings["releaseWebViewInBackground"]
+                                .as_bool()
+                                .unwrap_or(false)
+                        }),
+                    );
+                }
             }
         }
         tauri::WindowEvent::Resized(_)
@@ -635,6 +686,35 @@ async fn qk_call_inner(
     if method == "app.quit" {
         app.exit(0);
         return Ok(Value::Null);
+    }
+    if method == "app.closeChoice" {
+        let action = params
+            .get("action")
+            .and_then(Value::as_str)
+            .filter(|action| matches!(*action, "quit" | "tray"))
+            .ok_or_else(|| Error::new("INVALID_ARG", "请选择退出应用或保留在托盘"))?;
+        let remember = params
+            .get("remember")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if action == "tray" && !state.tray_available.load(Ordering::SeqCst) {
+            return Err(Error::new("TRAY_UNAVAILABLE", "系统托盘当前不可用"));
+        }
+        let mut settings = Value::Null;
+        if remember {
+            settings = state
+                .core
+                .set_settings(json!({ "closeAction": action }))?;
+        }
+        if action == "quit" {
+            app.exit(0);
+            return Ok(json!({ "ok": true, "settings": settings }));
+        }
+        let Some(window) = app.get_webview_window("main") else {
+            return Err(Error::new("WINDOW_UNAVAILABLE", "主窗口当前不可用"));
+        };
+        hide_main_to_tray(app, &window);
+        return Ok(json!({ "ok": true, "settings": settings }));
     }
     if method == "clipboard.readText" {
         if !state.core.feature_enabled(quark_core::features::Feature::Clipboard) {
@@ -2419,8 +2499,29 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{windows_explorer_exit_ok, windows_explorer_select_arg};
+    use super::{windows_explorer_exit_ok, windows_explorer_select_arg, CloseDisposition};
+    use serde_json::json;
     use std::path::Path;
+
+    #[test]
+    fn close_disposition_defaults_to_asking_and_only_accepts_known_actions() {
+        assert_eq!(
+            CloseDisposition::from_settings(&json!({})),
+            CloseDisposition::Ask
+        );
+        assert_eq!(
+            CloseDisposition::from_settings(&json!({"closeAction": "unknown"})),
+            CloseDisposition::Ask
+        );
+        assert_eq!(
+            CloseDisposition::from_settings(&json!({"closeAction": "tray"})),
+            CloseDisposition::Tray
+        );
+        assert_eq!(
+            CloseDisposition::from_settings(&json!({"closeAction": "quit"})),
+            CloseDisposition::Quit
+        );
+    }
 
     #[test]
     fn explorer_select_arg_handles_spaces_commas_trailing_slashes_roots_and_rejects_bad_chars() {

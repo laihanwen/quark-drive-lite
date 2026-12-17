@@ -265,7 +265,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     window.__fixtureEmit = (name, payload) => (window.__fixtureListeners[name] || []).forEach(cb => cb({payload:structuredClone(payload)}));
     window.__fixture = {
       account:{loggedIn:true,expired:false,nickname:'Fixture',userId:'fixture-user'},
-      settings:{downloadDir:'/fixture',askDownloadDir:false,uploadConcurrency:2,downloadConcurrency:2,downloadSegments:1,releaseWebViewInBackground:false,uploadPartConcurrency:3,theme:'light',aiBetaEnabled:false,serverOptIn:hubBeforeAuth,serverPrompted:true,tutorialSeen:true},
+      settings:{downloadDir:'/fixture',askDownloadDir:false,uploadConcurrency:2,downloadConcurrency:2,downloadSegments:1,releaseWebViewInBackground:false,closeAction:'ask',uploadPartConcurrency:3,theme:'light',aiBetaEnabled:false,serverOptIn:hubBeforeAuth,serverPrompted:true,tutorialSeen:true},
       tasks:[], names:{}, serial:0, customSaveDir:null, deltaTransfers: deltaTransfersOnBoot,
       hubLatest:{
         ok:true,hasUpdate:true,currentVersion:'1.0.0',latestVersion:'1.0.1',
@@ -692,6 +692,9 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
           case 'app.scheduleProfileMove':
             fixture.profile.pending=p.target;
             return snapshot(fixture.profile);
+          case 'app.closeChoice':
+            if (p.remember) fixture.settings.closeAction=p.action;
+            return {ok:true,settings:snapshot(fixture.settings)};
           case 'app.info': return {version:'1.0.0',runtime:'Tauri 2 + Rust (Fixture)',platform:'test',arch:'x64'};
           case 'dialog.openPath': case 'dialog.showInFolder': case 'app.quit': return null;
           default: throw {code:'FIXTURE_UNEXPECTED',message:request.method};
@@ -938,13 +941,14 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(await evaluate('document.getElementById("set-metadata-timeout").value'), '6');
     assert.equal(await evaluate('document.getElementById("set-down-segments").value'), '1');
     assert.equal(await evaluate('document.getElementById("set-release-webview").checked'), false);
-    for (const [id, value] of [['set-up-part', '5'], ['set-down-segments', '4'], ['set-metadata-timeout', '0']]) {
+    assert.equal(await evaluate('document.getElementById("set-close-action").value'), 'ask');
+    for (const [id, value] of [['set-up-part', '5'], ['set-down-segments', '4'], ['set-metadata-timeout', '0'], ['set-close-action', 'tray']]) {
       await evaluate('document.getElementById(' + JSON.stringify(id) + ').value=' + JSON.stringify(value) + ';document.getElementById(' + JSON.stringify(id) + ').dispatchEvent(new Event("change",{bubbles:true}))');
     }
     await click('#set-release-webview');
     await click('#settings-tab-appearance');
     await click('[data-theme="dark"].seg');
-    await until('__fixture.settings.uploadPartConcurrency===5 && __fixture.settings.downloadSegments===4 && __fixture.settings.releaseWebViewInBackground===true && __fixture.settings.backgroundMetadataTimeoutSeconds===0 && document.documentElement.dataset.theme==="dark"', 'settings saved');
+    await until('__fixture.settings.uploadPartConcurrency===5 && __fixture.settings.downloadSegments===4 && __fixture.settings.releaseWebViewInBackground===true && __fixture.settings.closeAction==="tray" && __fixture.settings.backgroundMetadataTimeoutSeconds===0 && document.documentElement.dataset.theme==="dark"', 'settings saved');
     await click('[data-theme="system"].seg');
     await until('__fixture.settings.theme==="system" && document.documentElement.dataset.themePreference==="system"', 'system theme preference saved');
     assert.equal(await evaluate('document.querySelector("#set-theme .seg.active").dataset.theme'), 'system');
@@ -955,6 +959,9 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await click('[data-theme="light"].seg');
     await until('__fixture.settings.theme==="light" && document.documentElement.dataset.themePreference==="light"', 'explicit light theme restored');
     assert.equal(await evaluate('document.querySelector("#set-theme .seg.active").dataset.theme'), 'light');
+    await click('#settings-tab-transfer');
+    await evaluate('document.getElementById("set-close-action").value="ask";document.getElementById("set-close-action").dispatchEvent(new Event("change",{bubbles:true}))');
+    await until('__fixture.settings.closeAction==="ask"', 'remembered close choice can be reset to ask');
     assert.equal(await evaluate(`(() => {
       localStorage.setItem('qdl-background-ui-v1', JSON.stringify({
         accountId: QKUI.state.account.userId,
@@ -981,6 +988,34 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       fs.writeFileSync(path.join(process.env.QCK_AUDIT_SCREENSHOTS, 'theme-settings.png'), Buffer.from(shot.data, 'base64'));
     }
     await click('[data-view="files"]');
+  });
+
+  await t.test('native close requests offer quit or tray and can remember one choice', async () => {
+    await evaluate('__fixture.settings.closeAction="ask";window.__fixtureEmit("qk:close-requested",{trayAvailable:true,backgroundRelease:true})');
+    await until('!!document.querySelector(".dlg-close-choice")', 'close choice dialog opens');
+    assert.equal(await evaluate('document.querySelector(".dlg-close-choice").getAttribute("role")'), 'dialog');
+    assert.equal(await evaluate('document.querySelector(".dlg-close-choice").getAttribute("aria-modal")'), 'true');
+    assert.equal(await evaluate('document.getElementById("close-choice-note").textContent.includes("界面内存将按设置释放")'), true);
+    await until('document.activeElement?.id==="close-choice-tray"', 'safe tray action receives focus');
+
+    await evaluate('document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}))');
+    await until('!document.querySelector(".dlg-close-choice")', 'escape returns to the application');
+    assert.equal(await evaluate('__fixtureCalls.some(c=>c.method==="app.closeChoice")'), false);
+
+    await evaluate('window.__fixtureEmit("qk:close-requested",{trayAvailable:true,backgroundRelease:false})');
+    await until('!!document.querySelector(".dlg-close-choice")', 'second close choice dialog opens');
+    await click('#close-choice-remember');
+    await click('#close-choice-tray');
+    await until('__fixtureCalls.filter(c=>c.method==="app.closeChoice").at(-1)?.params.action==="tray"', 'tray choice reaches native app');
+    assert.equal(await evaluate('__fixtureCalls.filter(c=>c.method==="app.closeChoice").at(-1).params.remember'), true);
+    assert.equal(await evaluate('__fixture.settings.closeAction'), 'tray');
+
+    await evaluate('__fixture.settings.closeAction="ask";window.__fixtureEmit("qk:close-requested",{trayAvailable:true,backgroundRelease:false})');
+    await until('!!document.querySelector(".dlg-close-choice")', 'unchecking allows another close prompt');
+    await click('#close-choice-quit');
+    await until('__fixtureCalls.filter(c=>c.method==="app.closeChoice").at(-1)?.params.action==="quit"', 'quit choice reaches native app');
+    assert.equal(await evaluate('__fixtureCalls.filter(c=>c.method==="app.closeChoice").at(-1).params.remember'), false);
+    assert.equal(await evaluate('__fixture.settings.closeAction'), 'ask');
   });
 
   await t.test('profile settings expose the actual directory and stage or cancel a move', async () => {

@@ -87,7 +87,16 @@ interface AccountState {
 }
 
 interface QuotaInfo { total: number; used: number; free: number }
-interface Settings { downloadDir: string; uploadConcurrency: number; downloadConcurrency: number; downloadSegments: 1 | 2 | 3 | 4; releaseWebViewInBackground: boolean; uploadPartConcurrency: number; theme: 'light' | 'dark' | 'system' }
+interface Settings {
+  downloadDir: string;
+  uploadConcurrency: number;
+  downloadConcurrency: number;
+  downloadSegments: 1 | 2 | 3 | 4;
+  releaseWebViewInBackground: boolean;
+  closeAction: 'ask' | 'tray' | 'quit';
+  uploadPartConcurrency: number;
+  theme: 'light' | 'dark' | 'system';
+}
 ```
 
 ## 2. `window.qk.auth`
@@ -160,6 +169,12 @@ interface Settings { downloadDir: string; uploadConcurrency: number; downloadCon
 | `dialog.showInFolder(p)` | `(path: string) => Promise<void>` | 在资源管理器中定位 |
 | `settings.get()` | `() => Promise<Settings>` | 读取设置 |
 | `settings.set(patch)` | `(patch: Partial<Settings>) => Promise<Settings>` | 写入设置 |
+
+### 主窗口关闭
+
+- 用户点击主窗口关闭按钮时，`closeAction` 决定动作：`ask` 向主窗口发送 `qk:close-requested`，`tray` 保留在系统托盘，`quit` 进入优雅退出。
+- `app.closeChoice({ action, remember })` 仅由受信任的主界面调用；`remember=true` 会把 `tray` 或 `quit` 持久化为下次关闭动作。
+- 关闭确认可以取消。选择保留托盘后，是否随后销毁 WebView 仍由 `releaseWebViewInBackground` 控制；托盘不可用时关闭操作安全退回退出流程。
 
 ### 功能管理
 
