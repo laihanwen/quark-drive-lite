@@ -86,7 +86,6 @@ struct ChatState {
     context_trimmed_count: usize,
 }
 
-
 /// busy 标志的 RAII 复位（避免每个错误分支手写复位而漏掉）。
 struct BusyGuard<'a>(&'a AtomicBool);
 
@@ -100,7 +99,10 @@ struct CancelSlotGuard<'a>(&'a StdMutex<Option<tokio::sync::watch::Sender<bool>>
 
 impl Drop for CancelSlotGuard<'_> {
     fn drop(&mut self) {
-        let mut slot = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot = None;
     }
 }
@@ -153,7 +155,10 @@ impl AgentChat {
 
     pub fn cancel(&self) -> Value {
         let tx = {
-            let slot = self.cancel_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let slot = self
+                .cancel_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             slot.clone()
         };
         let cancelled = if let Some(tx) = tx {
@@ -176,28 +181,45 @@ impl AgentChat {
             return Err(AgentToolError::new(AgentError::InvalidArg, "消息不能为空"));
         }
         if input.chars().count() > MAX_INPUT_CHARS {
-            return Err(AgentToolError::new(AgentError::InvalidArg, "单条消息过长（上限 8000 字）"));
+            return Err(AgentToolError::new(
+                AgentError::InvalidArg,
+                "单条消息过长（上限 8000 字）",
+            ));
         }
-        if self.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-            return Err(AgentToolError::new(AgentError::Conflict, "上一条消息还在处理中")
-                .with_hint("请等待当前回复结束"));
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(
+                AgentToolError::new(AgentError::Conflict, "上一条消息还在处理中")
+                    .with_hint("请等待当前回复结束"),
+            );
         }
         let _guard = BusyGuard(&self.busy);
         // busy 抢占发生在配置检查之前：与 qck 的检查顺序一致（忙时优先报 CONFLICT）。
         let cfg = self.config.internal();
         if cfg.base_url.is_empty() || cfg.api_key.is_empty() || cfg.model.is_empty() {
-            return Err(AgentToolError::new(AgentError::InvalidArg, "尚未配置大模型")
-                .with_hint("请在「对话」页面填写 Base URL、API Key 与模型名"));
+            return Err(
+                AgentToolError::new(AgentError::InvalidArg, "尚未配置大模型")
+                    .with_hint("请在「对话」页面填写 Base URL、API Key 与模型名"),
+            );
         }
         let turn_id = self.turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, cancel_rx) = tokio::sync::watch::channel(false);
         {
-            let mut slot = self.cancel_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slot = self
+                .cancel_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = Some(tx);
         }
         let _cancel_guard = CancelSlotGuard(&self.cancel_tx);
         let generation = {
-            let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let current_gen = self.source.generation();
             st.last_error.clear();
             st.transcript.push(json!({
@@ -207,27 +229,54 @@ impl AgentChat {
                 "toolCalls": [],
             }));
             let sys = system_message(&cfg);
-            if st.messages.first().and_then(|m| m.get("role")).and_then(|r| r.as_str()) == Some("system") {
+            if st
+                .messages
+                .first()
+                .and_then(|m| m.get("role"))
+                .and_then(|r| r.as_str())
+                == Some("system")
+            {
                 st.messages[0] = sys;
             } else {
                 st.messages.insert(0, sys);
             }
-            st.messages.push(json!({ "role": "user", "content": input }));
+            st.messages
+                .push(json!({ "role": "user", "content": input }));
             let drained = trim_history(&mut st.messages);
             st.context_trimmed_count = st.context_trimmed_count.saturating_add(drained);
             current_gen
         };
         let started = Instant::now();
         let mut tool_calls: Vec<Value> = Vec::new();
-        match self.run_loop(&cfg, started, &mut tool_calls, on_event.as_ref(), generation, turn_id, cancel_rx).await {
+        match self
+            .run_loop(
+                &cfg,
+                started,
+                &mut tool_calls,
+                on_event.as_ref(),
+                generation,
+                turn_id,
+                cancel_rx,
+            )
+            .await
+        {
             Ok(outcome) => Ok(outcome),
             Err(e) => {
                 // 在持锁临界区内检查 generation，与 reset_for_account_change() 严格互斥，消除 TOCTOU。
                 {
-                    let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut st = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if self.source.generation() == generation {
                         // S08: 首轮调用未返回助手消息即失败时回滚未配对 user，防止下次重试出现连续两条 user。
-                        if st.messages.last().and_then(|m| m.get("role")).and_then(|r| r.as_str()) == Some("user") {
+                        if st
+                            .messages
+                            .last()
+                            .and_then(|m| m.get("role"))
+                            .and_then(|r| r.as_str())
+                            == Some("user")
+                        {
                             st.messages.pop();
                         }
                         st.last_error = e.message.clone();
@@ -280,7 +329,10 @@ impl AgentChat {
             if round > cfg.max_rounds {
                 break 'rounds;
             }
-            emit(on_event, json!({ "type": "round", "round": round, "maxRounds": cfg.max_rounds, "turnId": turn_id }));
+            emit(
+                on_event,
+                json!({ "type": "round", "round": round, "maxRounds": cfg.max_rounds, "turnId": turn_id }),
+            );
             let elapsed = started.elapsed().as_millis() as u64;
             // 剩余不足 1 秒就不再发起新请求：总时长上限是硬约束。
             if TOTAL_TIMEOUT_MS.saturating_sub(elapsed) <= 1000 {
@@ -311,9 +363,13 @@ impl AgentChat {
                     .unwrap_or_else(|| "（模型没有返回内容）".to_string());
                 let ms = started.elapsed().as_millis() as u64;
                 {
-                    let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut st = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     self.ensure_generation(generation)?;
-                    st.messages.push(json!({ "role": "assistant", "content": reply }));
+                    st.messages
+                        .push(json!({ "role": "assistant", "content": reply }));
                     let drained = trim_history(&mut st.messages);
                     st.context_trimmed_count = st.context_trimmed_count.saturating_add(drained);
                     st.transcript.push(json!({
@@ -353,7 +409,10 @@ impl AgentChat {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
             {
-                emit(on_event, json!({ "type": "assistant_note", "text": note, "turnId": turn_id }));
+                emit(
+                    on_event,
+                    json!({ "type": "assistant_note", "text": note, "turnId": turn_id }),
+                );
             }
 
             // 回填 assistant 消息：tool_calls 的 id 必须与后续 tool 响应一一对应。
@@ -398,7 +457,10 @@ impl AgentChat {
                     assistant.insert("tool_calls".into(), json!(normalized_calls));
                 }
                 {
-                    let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut st = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     self.ensure_generation(generation)?;
                     st.messages.push(Value::Object(assistant));
                 }
@@ -412,7 +474,10 @@ impl AgentChat {
                     .unwrap_or_else(|| "模型未返回有效的工具调用或回复内容。".to_string());
                 let ms = started.elapsed().as_millis() as u64;
                 {
-                    let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut st = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     self.ensure_generation(generation)?;
                     st.transcript.push(json!({
                         "role": "assistant",
@@ -540,22 +605,38 @@ impl AgentChat {
                 end_event["type"] = json!("tool_end");
                 end_event["turnId"] = json!(turn_id);
                 emit(on_event, end_event);
-                let call_id = call.get("id").and_then(|v| v.as_str()).map(|x| x.to_string());
+                let call_id = call
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|x| x.to_string());
                 {
-                    let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut st = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     self.ensure_generation(generation)?;
                     st.messages
                         .push(tool_message(call_id.as_deref(), &name, packed));
                 }
                 if cancelled || timed_out {
-                    aborted_at = Some((idx + 1, if cancelled { "ABORTED" } else { "TIMEOUT" }, "未执行"));
+                    aborted_at = Some((
+                        idx + 1,
+                        if cancelled { "ABORTED" } else { "TIMEOUT" },
+                        "未执行",
+                    ));
                     break;
                 }
             }
             if let Some((start_idx, err_code, note)) = aborted_at {
                 for call in executable_calls.iter().skip(start_idx) {
-                    let call_id = call.get("id").and_then(|v| v.as_str()).map(|x| x.to_string());
-                    let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let call_id = call
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(|x| x.to_string());
+                    let mut st = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     self.ensure_generation(generation)?;
                     st.messages.push(tool_message(
                         call_id.as_deref(),
@@ -568,7 +649,10 @@ impl AgentChat {
                     ));
                 }
                 tool_calls.extend(records);
-                let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 self.ensure_generation(generation)?;
                 let drained = trim_history(&mut st.messages);
                 st.context_trimmed_count = st.context_trimmed_count.saturating_add(drained);
@@ -578,8 +662,14 @@ impl AgentChat {
             // assistant.tool_calls 里每一条都有对应的 role:'tool' 消息，缺一条下一轮请求直接 400
             // （qck 测试实测抓出：保留 20 条 tool_calls 只回 8 条 tool 消息）。
             for call in executable_calls.iter().skip(MAX_TOOL_CALLS_PER_ROUND) {
-                let call_id = call.get("id").and_then(|v| v.as_str()).map(|x| x.to_string());
-                let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let call_id = call
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|x| x.to_string());
+                let mut st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 self.ensure_generation(generation)?;
                 st.messages.push(tool_message(
                     call_id.as_deref(),
@@ -593,7 +683,10 @@ impl AgentChat {
             }
             tool_calls.extend(records);
             {
-                let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 self.ensure_generation(generation)?;
                 let drained = trim_history(&mut st.messages);
                 st.context_trimmed_count = st.context_trimmed_count.saturating_add(drained);
@@ -620,9 +713,13 @@ impl AgentChat {
         };
         let ms = started.elapsed().as_millis() as u64;
         {
-            let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.ensure_generation(generation)?;
-            st.messages.push(json!({ "role": "assistant", "content": reply }));
+            st.messages
+                .push(json!({ "role": "assistant", "content": reply }));
             let drained = trim_history(&mut st.messages);
             st.context_trimmed_count = st.context_trimmed_count.saturating_add(drained);
             st.transcript.push(json!({
@@ -664,7 +761,10 @@ impl AgentChat {
         generation: u64,
     ) -> Result<Value, AgentToolError> {
         let messages = {
-            let st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.ensure_generation(generation)?;
             st.messages.clone()
         };
@@ -679,8 +779,10 @@ impl AgentChat {
         remaining_ms: u64,
     ) -> Result<Value, AgentToolError> {
         if cfg.base_url.is_empty() || cfg.api_key.is_empty() || cfg.model.is_empty() {
-            return Err(AgentToolError::new(AgentError::InvalidArg, "尚未配置大模型")
-                .with_hint("请在「对话」页面填写 Base URL、API Key 与模型名"));
+            return Err(
+                AgentToolError::new(AgentError::InvalidArg, "尚未配置大模型")
+                    .with_hint("请在「对话」页面填写 Base URL、API Key 与模型名"),
+            );
         }
         let timeout_ms = remaining_ms.min(cfg.timeout_ms).max(1000);
         let body = json!({
@@ -696,7 +798,10 @@ impl AgentChat {
             .client
             .post(endpoint_for(&cfg.base_url))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", cfg.api_key))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {}", cfg.api_key),
+            )
             .timeout(Duration::from_millis(timeout_ms))
             .json(&body)
             .send()
@@ -718,7 +823,8 @@ impl AgentChat {
         let status = response.status();
         if !status.is_success() {
             // 错误响应里通常含服务端说明（例如 key 无效、模型名不存在），带给用户便于排查。
-            let detail = String::from_utf8_lossy(&read_model_body(response,64*1024).await?).replace(&cfg.api_key,"[已脱敏]");
+            let detail = String::from_utf8_lossy(&read_model_body(response, 64 * 1024).await?)
+                .replace(&cfg.api_key, "[已脱敏]");
             let detail: String = detail.chars().take(500).collect();
             let code = if status == reqwest::StatusCode::UNAUTHORIZED
                 || status == reqwest::StatusCode::FORBIDDEN
@@ -737,11 +843,11 @@ impl AgentChat {
                     .with_hint(hint),
             );
         }
-        let bytes=read_model_body(response,4*1024*1024).await?;
+        let bytes = read_model_body(response, 4 * 1024 * 1024).await?;
         let mut json: Value = serde_json::from_slice(&bytes).map_err(|_| {
             AgentToolError::new(AgentError::Upstream, "大模型返回的内容不是合法 JSON")
         })?;
-        redact_known_secret(&mut json,&cfg.api_key);
+        redact_known_secret(&mut json, &cfg.api_key);
         let message = json
             .get("choices")
             .and_then(|c| c.as_array())
@@ -754,8 +860,14 @@ impl AgentChat {
             )
             .with_hint("确认 Base URL 指向兼容 OpenAI 的接口"));
         };
-        let has_content = message.get("content").map(|v| v.is_string()).unwrap_or(false);
-        let has_calls = message.get("tool_calls").map(|v| v.is_array()).unwrap_or(false);
+        let has_content = message
+            .get("content")
+            .map(|v| v.is_string())
+            .unwrap_or(false);
+        let has_calls = message
+            .get("tool_calls")
+            .map(|v| v.is_array())
+            .unwrap_or(false);
         if !has_content && !has_calls {
             return Err(AgentToolError::new(
                 AgentError::Upstream,
@@ -770,7 +882,12 @@ impl AgentChat {
     ///
     /// 早退分支返回 `Err(AgentToolError)`（而不是把错误塞进 payload）：
     /// 上层统一用 [`pack_tool_error`] 打包，这样 code/hint 才不会丢。
-    async fn run_tool(&self, name: &str, raw_args: &Value, generation: u64) -> Result<(Value, &'static str), AgentToolError> {
+    async fn run_tool(
+        &self,
+        name: &str,
+        raw_args: &Value,
+        generation: u64,
+    ) -> Result<(Value, &'static str), AgentToolError> {
         let tools = self.registry.tools();
         let tool_name = match tools.iter().find(|t| t.name == name) {
             Some(t) => t.name,
@@ -795,7 +912,10 @@ impl AgentChat {
             }
         }
         if !args.is_object() {
-            return Err(AgentToolError::new(AgentError::InvalidArg, "工具参数必须是对象"));
+            return Err(AgentToolError::new(
+                AgentError::InvalidArg,
+                "工具参数必须是对象",
+            ));
         }
         let started = Instant::now();
         let ctx = ToolContext {
@@ -809,7 +929,11 @@ impl AgentChat {
         let args_summary = crate::gateway::summarize_args(&args);
         match result {
             Ok(v) => {
-                let normalized = if v.is_null() { json!({ "ok": true }) } else { v };
+                let normalized = if v.is_null() {
+                    json!({ "ok": true })
+                } else {
+                    v
+                };
                 let outcome_status = crate::tools::classify_tool_outcome(&normalized);
                 self.audit(
                     "tool_call",
@@ -860,7 +984,10 @@ impl AgentChat {
                 if description.chars().count() > MAX_TOOL_DESC_CHARS {
                     description = format!(
                         "{}…",
-                        description.chars().take(MAX_TOOL_DESC_CHARS).collect::<String>()
+                        description
+                            .chars()
+                            .take(MAX_TOOL_DESC_CHARS)
+                            .collect::<String>()
                     );
                 }
                 json!({
@@ -875,12 +1002,16 @@ impl AgentChat {
             .collect()
     }
 
-    fn resolve_probe_config(&self, overrides: Option<&Value>) -> Result<ChatConfig, AgentToolError> {
+    fn resolve_probe_config(
+        &self,
+        overrides: Option<&Value>,
+    ) -> Result<ChatConfig, AgentToolError> {
         let mut cfg = self.config.internal();
         if let Some(ov) = overrides.and_then(|v| v.as_object()) {
-            if let Some(base_val) = ov.get("baseUrl").filter(|v| {
-                v.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false)
-            }) {
+            if let Some(base_val) = ov
+                .get("baseUrl")
+                .filter(|v| v.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false))
+            {
                 cfg.base_url = crate::chat_config::normalize_base_url(Some(base_val))?;
             }
             if let Some(key_s) = ov.get("apiKey").and_then(|v| v.as_str()) {
@@ -912,8 +1043,15 @@ impl AgentChat {
         self.test_connection_with(None).await
     }
 
-    pub async fn test_connection_with(&self, overrides: Option<&Value>) -> Result<Value, AgentToolError> {
-        if self.testing.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+    pub async fn test_connection_with(
+        &self,
+        overrides: Option<&Value>,
+    ) -> Result<Value, AgentToolError> {
+        if self
+            .testing
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             return Err(AgentToolError::new(
                 AgentError::Conflict,
                 "正在测试模型连接，请稍候",
@@ -925,7 +1063,9 @@ impl AgentChat {
             system_message(&cfg),
             json!({ "role": "user", "content": "回复两个字：可用" }),
         ];
-        let message = self.call_model_with(&cfg, &probe, cfg.timeout_ms.min(30_000)).await?;
+        let message = self
+            .call_model_with(&cfg, &probe, cfg.timeout_ms.min(30_000))
+            .await?;
         let text = message
             .get("content")
             .and_then(|v| v.as_str())
@@ -945,7 +1085,10 @@ impl AgentChat {
         self.list_models_with(None).await
     }
 
-    pub async fn list_models_with(&self, overrides: Option<&Value>) -> Result<Value, AgentToolError> {
+    pub async fn list_models_with(
+        &self,
+        overrides: Option<&Value>,
+    ) -> Result<Value, AgentToolError> {
         let cfg = self.resolve_probe_config(overrides)?;
         if cfg.base_url.is_empty() || cfg.api_key.is_empty() {
             return Err(AgentToolError::new(
@@ -957,7 +1100,10 @@ impl AgentChat {
         let response = self
             .client
             .get(&url)
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", cfg.api_key))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {}", cfg.api_key),
+            )
             .timeout(Duration::from_millis(20_000))
             .send()
             .await
@@ -972,7 +1118,8 @@ impl AgentChat {
             })?;
         let status = response.status();
         if !status.is_success() {
-            let detail = String::from_utf8_lossy(&read_model_body(response,64*1024).await?).replace(&cfg.api_key,"[已脱敏]");
+            let detail = String::from_utf8_lossy(&read_model_body(response, 64 * 1024).await?)
+                .replace(&cfg.api_key, "[已脱敏]");
             let detail: String = detail.chars().take(300).collect();
             let code = if status == reqwest::StatusCode::UNAUTHORIZED
                 || status == reqwest::StatusCode::FORBIDDEN
@@ -986,29 +1133,34 @@ impl AgentChat {
             } else {
                 sanitize_text(&detail)
             };
-            return Err(
-                AgentToolError::new(code, format!("获取模型列表失败（HTTP {}）", status.as_u16()))
-                    .with_hint(hint),
-            );
+            return Err(AgentToolError::new(
+                code,
+                format!("获取模型列表失败（HTTP {}）", status.as_u16()),
+            )
+            .with_hint(hint));
         }
-        let bytes=read_model_body(response,4*1024*1024).await?;
-        let mut json: Value = serde_json::from_slice(&bytes).map_err(|_| {
-            AgentToolError::new(AgentError::Upstream, "模型列表响应不是合法 JSON")
-        })?;
-        redact_known_secret(&mut json,&cfg.api_key);
+        let bytes = read_model_body(response, 4 * 1024 * 1024).await?;
+        let mut json: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| AgentToolError::new(AgentError::Upstream, "模型列表响应不是合法 JSON"))?;
+        redact_known_secret(&mut json, &cfg.api_key);
         let arr = if let Some(a) = json.as_array() {
             a.clone()
         } else {
-            json.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default()
+            json.get("data")
+                .and_then(|d| d.as_array())
+                .cloned()
+                .unwrap_or_default()
         };
         let mut seen: HashSet<String> = HashSet::new();
         let mut models: Vec<String> = Vec::new();
         for item in arr {
             let id = match &item {
                 Value::String(s) => s.clone(),
-                Value::Object(o) => {
-                    o.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string()
-                }
+                Value::Object(o) => o
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 _ => String::new(),
             };
             let trimmed = id.trim().to_string();
@@ -1024,8 +1176,15 @@ impl AgentChat {
     /// 状态：配置快照 + 运行态 + 授权范围摘要（只回数量，不回具体路径）。
     pub fn status(&self) -> Value {
         let (last_error, history_count, trimmed_count) = {
-            let st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            (st.last_error.clone(), st.transcript.len(), st.context_trimmed_count)
+            let st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                st.last_error.clone(),
+                st.transcript.len(),
+                st.context_trimmed_count,
+            )
         };
         let scope = self.source.scope();
         let mut out = self.config.snapshot();
@@ -1052,7 +1211,10 @@ impl AgentChat {
             None | Some(0) => 100,
             Some(n) => n.clamp(1, 500),
         };
-        let st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let start = st.transcript.len().saturating_sub(n);
         st.transcript[start..].to_vec()
     }
@@ -1063,7 +1225,10 @@ impl AgentChat {
             None | Some(0) => 100,
             Some(n) => n.clamp(1, 500),
         };
-        let st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let total = st.transcript.len();
         let end = before.unwrap_or(total).min(total);
         let start = end.saturating_sub(n);
@@ -1077,39 +1242,99 @@ impl AgentChat {
         })
     }
 
-    fn ensure_generation(&self,generation:u64)->Result<(),AgentToolError> {
-        if self.source.generation()!=generation {return Err(AgentToolError::new(AgentError::Conflict,"账号已切换，本轮对话已停止，请重新发送"));}
+    fn ensure_generation(&self, generation: u64) -> Result<(), AgentToolError> {
+        if self.source.generation() != generation {
+            return Err(AgentToolError::new(
+                AgentError::Conflict,
+                "账号已切换，本轮对话已停止，请重新发送",
+            ));
+        }
         Ok(())
     }
-    pub fn with_idle<T>(&self,action:impl FnOnce()->Result<T,AgentToolError>)->Result<T,AgentToolError> {
-        self.busy.compare_exchange(false,true,Ordering::SeqCst,Ordering::SeqCst).map_err(|_|AgentToolError::new(AgentError::Conflict,"对话正在处理中，请等待结束后再修改或清空"))?;
-        let _guard=BusyGuard(&self.busy);action()
+    pub fn with_idle<T>(
+        &self,
+        action: impl FnOnce() -> Result<T, AgentToolError>,
+    ) -> Result<T, AgentToolError> {
+        self.busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| {
+                AgentToolError::new(
+                    AgentError::Conflict,
+                    "对话正在处理中，请等待结束后再修改或清空",
+                )
+            })?;
+        let _guard = BusyGuard(&self.busy);
+        action()
     }
-    pub fn clear(&self)->Result<Value,AgentToolError> {
-        self.with_idle(||{let mut st=self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);st.messages.clear();st.transcript.clear();st.last_error.clear();st.context_trimmed_count=0;Ok(json!({"ok":true}))})
+    pub fn clear(&self) -> Result<Value, AgentToolError> {
+        self.with_idle(|| {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.messages.clear();
+            st.transcript.clear();
+            st.last_error.clear();
+            st.context_trimmed_count = 0;
+            Ok(json!({"ok":true}))
+        })
     }
 
     /// 账号登出或切换时无条件清空对话上下文与界面历史（不要求 busy=false，
     /// 正在进行的回合会在 generation 校验点自动中止且不再回写 transcript）。
     pub fn reset_for_account_change(&self) {
-        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.messages.clear();
         st.transcript.clear();
         st.last_error.clear();
         st.context_trimmed_count = 0;
     }
-
 }
 
-fn redact_known_secret(value:&mut Value,key:&str) {
-    if key.is_empty(){return;}
-    match value {Value::String(s)=>*s=s.replace(key,"[已脱敏]"),Value::Array(a)=>for v in a{redact_known_secret(v,key)},Value::Object(o)=>for v in o.values_mut(){redact_known_secret(v,key)},_=>{}}
+fn redact_known_secret(value: &mut Value, key: &str) {
+    if key.is_empty() {
+        return;
+    }
+    match value {
+        Value::String(s) => *s = s.replace(key, "[已脱敏]"),
+        Value::Array(a) => {
+            for v in a {
+                redact_known_secret(v, key)
+            }
+        }
+        Value::Object(o) => {
+            for v in o.values_mut() {
+                redact_known_secret(v, key)
+            }
+        }
+        _ => {}
+    }
 }
-async fn read_model_body(mut response:reqwest::Response,limit:usize)->Result<Vec<u8>,AgentToolError> {
-    if response.content_length().is_some_and(|n|n>limit as u64){return Err(AgentToolError::new(AgentError::Upstream,"大模型响应超过大小限制"));}
-    let mut body=Vec::new();
-    while let Some(chunk)=response.chunk().await.map_err(|_|AgentToolError::new(AgentError::Upstream,"读取大模型响应失败"))? {
-        if body.len()+chunk.len()>limit{return Err(AgentToolError::new(AgentError::Upstream,"大模型响应超过大小限制"));}
+async fn read_model_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, AgentToolError> {
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(AgentToolError::new(
+            AgentError::Upstream,
+            "大模型响应超过大小限制",
+        ));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| AgentToolError::new(AgentError::Upstream, "读取大模型响应失败"))?
+    {
+        if body.len() + chunk.len() > limit {
+            return Err(AgentToolError::new(
+                AgentError::Upstream,
+                "大模型响应超过大小限制",
+            ));
+        }
         body.extend_from_slice(&chunk);
     }
     Ok(body)
@@ -1274,7 +1499,13 @@ fn extract_preserved_plan_meta(v: &Value) -> Option<String> {
     let mut meta = serde_json::Map::new();
     meta.insert("_preserved_meta".into(), json!(true));
     meta.insert("plan_id".into(), plan_id);
-    for k in ["revision", "content_hash", "status", "summary", "entries_total"] {
+    for k in [
+        "revision",
+        "content_hash",
+        "status",
+        "summary",
+        "entries_total",
+    ] {
         if let Some(val) = pick(k) {
             meta.insert(k.into(), val);
         }
@@ -1420,7 +1651,12 @@ mod tests {
         } else {
             serde_json::from_slice(body_bytes).unwrap_or(Value::Null)
         };
-        Some(Recorded { method, path, headers, body })
+        Some(Recorded {
+            method,
+            path,
+            headers,
+            body,
+        })
     }
 
     fn write_http_response(stream: &mut TcpStream, status: u16, body: &str) {
@@ -1448,44 +1684,46 @@ mod tests {
             let requests = Arc::new(Mutex::new(Vec::new()));
             let script = Arc::new(Mutex::new(VecDeque::new()));
             let stop = Arc::new(AtomicBool::new(false));
-            let thread = {
-                let requests = requests.clone();
-                let script = script.clone();
-                let stop = stop.clone();
-                std::thread::spawn(move || {
-                    while !stop.load(Ordering::SeqCst) {
-                        match listener.accept() {
-                            Ok((mut stream, _)) => {
-                                let _ = stream.set_nonblocking(false);
-                                if let Some(recorded) = read_http_request(&mut stream) {
-                                    requests.lock().unwrap().push(recorded);
-                                }
-                                let scripted = script
-                                    .lock()
-                                    .unwrap()
-                                    .pop_front()
-                                    .unwrap_or(Scripted::Http {
-                                        status: 500,
-                                        body: "{\"error\":\"no scripted response\"}".to_string(),
-                                    });
-                                match scripted {
-                                    Scripted::Json(v) => {
-                                        write_http_response(&mut stream, 200, &v.to_string())
+            let thread =
+                {
+                    let requests = requests.clone();
+                    let script = script.clone();
+                    let stop = stop.clone();
+                    std::thread::spawn(move || {
+                        while !stop.load(Ordering::SeqCst) {
+                            match listener.accept() {
+                                Ok((mut stream, _)) => {
+                                    let _ = stream.set_nonblocking(false);
+                                    if let Some(recorded) = read_http_request(&mut stream) {
+                                        requests.lock().unwrap().push(recorded);
                                     }
-                                    Scripted::Http { status, body } => {
-                                        write_http_response(&mut stream, status, &body)
+                                    let scripted = script.lock().unwrap().pop_front().unwrap_or(
+                                        Scripted::Http {
+                                            status: 500,
+                                            body: "{\"error\":\"no scripted response\"}"
+                                                .to_string(),
+                                        },
+                                    );
+                                    match scripted {
+                                        Scripted::Json(v) => {
+                                            write_http_response(&mut stream, 200, &v.to_string())
+                                        }
+                                        Scripted::Http { status, body } => {
+                                            write_http_response(&mut stream, status, &body)
+                                        }
+                                        Scripted::Raw(raw) => {
+                                            write_http_response(&mut stream, 200, &raw)
+                                        }
                                     }
-                                    Scripted::Raw(raw) => write_http_response(&mut stream, 200, &raw),
                                 }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                                Err(_) => break,
                             }
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(Duration::from_millis(5));
-                            }
-                            Err(_) => break,
                         }
-                    }
-                })
-            };
+                    })
+                };
             Self {
                 base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
                 addr,
@@ -1527,7 +1765,10 @@ mod tests {
 
     impl ConfigSource for MockSource {
         fn access(&self) -> crate::gateway::AccessSnapshot {
-            crate::gateway::AccessSnapshot { enabled: true, token: "tok".into() }
+            crate::gateway::AccessSnapshot {
+                enabled: true,
+                token: "tok".into(),
+            }
         }
         fn scope(&self) -> ScopeSnapshot {
             self.scope.clone()
@@ -1627,7 +1868,14 @@ mod tests {
         let llm = FakeLlm::start();
         let chat = AgentChat::new(source, registry, config.clone(), Some(journal.clone()));
         let events = Arc::new(Mutex::new(Vec::new()));
-        ChatFixture { _tmp: tmp, chat, llm, config, journal, events }
+        ChatFixture {
+            _tmp: tmp,
+            chat,
+            llm,
+            config,
+            journal,
+            events,
+        }
     }
 
     impl ChatFixture {
@@ -1696,7 +1944,12 @@ mod tests {
         f.llm.push(final_round("完成"));
         let out = f.chat.send("触发畸形调用", None).await.unwrap();
         // 只执行了 1 个有效调用
-        assert_eq!(out.tool_calls.len(), 1, "无 name 调用应被丢弃: {}", serde_json::to_string(&out.tool_calls).unwrap());
+        assert_eq!(
+            out.tool_calls.len(),
+            1,
+            "无 name 调用应被丢弃: {}",
+            serde_json::to_string(&out.tool_calls).unwrap()
+        );
         // history 中不应有指向已丢弃 id 的孤儿 tool 消息，assistant.tool_calls 不含空 name
         let st = f.chat.state.lock().unwrap();
         for m in &st.messages {
@@ -1709,20 +1962,25 @@ mod tests {
                 if let Some(tc) = m.get("tool_calls").and_then(|v| v.as_array()) {
                     for c in tc {
                         let n = c["function"]["name"].as_str().unwrap_or("");
-                        assert!(!n.trim().is_empty(), "assistant.tool_calls 不应含空 name: {c}");
+                        assert!(
+                            !n.trim().is_empty(),
+                            "assistant.tool_calls 不应含空 name: {c}"
+                        );
                     }
                 }
             }
         }
     }
 
-#[tokio::test]
+    #[tokio::test]
     async fn two_round_flow_asserts_openai_request_shape_and_events() {
         let f = new_fixture("two-round");
         f.configure(4);
-        f.llm.push(tool_calls_round(json!([
-            one_call("call_1", "list_dir", "{\"pdir_fid\":\"root1\"}"),
-        ])));
+        f.llm.push(tool_calls_round(json!([one_call(
+            "call_1",
+            "list_dir",
+            "{\"pdir_fid\":\"root1\"}"
+        ),])));
         f.llm.push(final_round("完成：根目录有 a.txt"));
         let events = event_cb(&f.events);
         let outcome = f
@@ -1772,8 +2030,14 @@ mod tests {
         assert_eq!(last["role"], "tool");
         assert_eq!(last["tool_call_id"], "call_1");
         assert_eq!(last["name"], "list_dir");
-        assert!(last["content"].as_str().unwrap().contains("\"actor\":\"chat\""));
-        assert!(last["content"].as_str().unwrap().contains("\"generation\":3"));
+        assert!(last["content"]
+            .as_str()
+            .unwrap()
+            .contains("\"actor\":\"chat\""));
+        assert!(last["content"]
+            .as_str()
+            .unwrap()
+            .contains("\"generation\":3"));
         // 事件序列：round → tool_start → tool_end → round → done
         assert_eq!(
             f.types(),
@@ -1805,7 +2069,9 @@ mod tests {
         assert!(rows
             .iter()
             .any(|r| r["kind"] == "tool_call" && r["actor"] == "chat" && r["tool"] == "list_dir"));
-        assert!(!serde_json::to_string(&rows).unwrap().contains("sk-fake-for-test"));
+        assert!(!serde_json::to_string(&rows)
+            .unwrap()
+            .contains("sk-fake-for-test"));
         // 历史/状态绝不泄漏 Key
         let status_text = serde_json::to_string(&f.chat.status()).unwrap();
         assert!(!status_text.contains("sk-fake-for-test"));
@@ -1848,9 +2114,8 @@ mod tests {
                 f.config.clone(),
                 Some(f.journal.clone()),
             );
-            f.llm.push(tool_calls_round(json!([
-                one_call("c1", "list_dir", "{}"),
-            ])));
+            f.llm
+                .push(tool_calls_round(json!([one_call("c1", "list_dir", "{}"),])));
             f.llm.push(final_round("好"));
             let outcome = chat.send("看看", None).await.unwrap();
             assert_eq!(outcome.reply, "好");
@@ -1892,9 +2157,11 @@ mod tests {
         let f = new_fixture("max-rounds");
         f.configure(2);
         for i in 0..3 {
-            f.llm.push(tool_calls_round(json!([
-                one_call(&format!("c{i}"), "list_dir", "{}"),
-            ])));
+            f.llm.push(tool_calls_round(json!([one_call(
+                &format!("c{i}"),
+                "list_dir",
+                "{}"
+            ),])));
         }
         let events = event_cb(&f.events);
         let outcome = f.chat.send("一直查", Some(events)).await.unwrap();
@@ -1929,12 +2196,24 @@ mod tests {
         assert_eq!(outcome.reply, "完");
         assert_eq!(outcome.tool_calls.len(), MAX_TOOL_CALLS_PER_ROUND);
         assert_eq!(f.events_of("tool_start").len(), MAX_TOOL_CALLS_PER_ROUND);
-        let msgs = f.llm.requests()[1].body["messages"].as_array().unwrap().clone();
+        let msgs = f.llm.requests()[1].body["messages"]
+            .as_array()
+            .unwrap()
+            .clone();
         let tool_msgs: Vec<&Value> = msgs.iter().filter(|m| m["role"] == "tool").collect();
-        assert_eq!(tool_msgs.len(), 10, "10 个 tool_calls 必须有 10 条 tool 响应");
+        assert_eq!(
+            tool_msgs.len(),
+            10,
+            "10 个 tool_calls 必须有 10 条 tool 响应"
+        );
         let overflow: Vec<&&Value> = tool_msgs
             .iter()
-            .filter(|m| m["content"].as_str().unwrap().contains("单轮工具调用数已达上限"))
+            .filter(|m| {
+                m["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("单轮工具调用数已达上限")
+            })
             .collect();
         assert_eq!(overflow.len(), 2);
         // assistant.tool_calls 的每个 id 都有对应 tool 响应
@@ -1972,15 +2251,17 @@ mod tests {
         let err = f.chat.send("你好", Some(events)).await.unwrap_err();
         assert_eq!(err.code, AgentError::Unauthorized);
         assert!(err.message.contains("HTTP 401"));
-        assert!(err.hint.as_deref().unwrap_or("").contains("invalid api key"));
+        assert!(err
+            .hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("invalid api key"));
         let err_events = f.events_of("error");
         assert_eq!(err_events.len(), 1);
         assert_eq!(err_events[0]["code"], "AGENT_UNAUTHORIZED");
         // transcript 记录失败说明
         let history = f.chat.history(None);
-        assert!(history
-            .last()
-            .unwrap()["text"]
+        assert!(history.last().unwrap()["text"]
             .as_str()
             .unwrap()
             .starts_with('❌'));
@@ -2059,7 +2340,10 @@ mod tests {
             .unwrap()
             .contains("目录只读"));
         assert_eq!(outcome.tool_calls[1]["ok"], false);
-        let msgs = f.llm.requests()[1].body["messages"].as_array().unwrap().clone();
+        let msgs = f.llm.requests()[1].body["messages"]
+            .as_array()
+            .unwrap()
+            .clone();
         let tool_msgs: Vec<&Value> = msgs.iter().filter(|m| m["role"] == "tool").collect();
         // packToolError 保留 code/hint，模型才能解释原因
         assert!(tool_msgs[0]["content"]
@@ -2181,7 +2465,10 @@ mod tests {
         assert_eq!(msgs[1]["content"], "回复两个字：可用");
         assert!(f.chat.history(None).is_empty());
         // 错误路径：HTTP 500
-        f.llm.push(Scripted::Http { status: 500, body: "boom".to_string() });
+        f.llm.push(Scripted::Http {
+            status: 500,
+            body: "boom".to_string(),
+        });
         let err = f.chat.test_connection().await.unwrap_err();
         assert_eq!(err.code, AgentError::Upstream);
         assert!(err.message.contains("HTTP 500"));
@@ -2207,8 +2494,14 @@ mod tests {
 
     #[test]
     fn endpoint_for_tolerates_full_completion_url() {
-        assert_eq!(endpoint_for("https://x/v1"), "https://x/v1/chat/completions");
-        assert_eq!(endpoint_for("https://x/v1/"), "https://x/v1/chat/completions");
+        assert_eq!(
+            endpoint_for("https://x/v1"),
+            "https://x/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint_for("https://x/v1/"),
+            "https://x/v1/chat/completions"
+        );
         assert_eq!(
             endpoint_for("https://x/v1/chat/completions"),
             "https://x/v1/chat/completions"
@@ -2245,41 +2538,85 @@ mod tests {
     }
     #[tokio::test]
     async fn clear_and_config_changes_are_rejected_during_a_running_turn() {
-        let f=new_fixture("clear-busy");
-        f.chat.state.lock().unwrap().transcript.push(json!({"role":"user","text":"keep"}));
-        f.chat.busy.store(true,Ordering::SeqCst);
-        assert_eq!(f.chat.clear().unwrap_err().code,AgentError::Conflict);
-        assert!(f.chat.with_idle(||f.config.clear()).is_err());
-        assert_eq!(f.chat.history(None).len(),1);
-        f.chat.busy.store(false,Ordering::SeqCst);
-        f.chat.clear().unwrap();assert!(f.chat.history(None).is_empty());
+        let f = new_fixture("clear-busy");
+        f.chat
+            .state
+            .lock()
+            .unwrap()
+            .transcript
+            .push(json!({"role":"user","text":"keep"}));
+        f.chat.busy.store(true, Ordering::SeqCst);
+        assert_eq!(f.chat.clear().unwrap_err().code, AgentError::Conflict);
+        assert!(f.chat.with_idle(|| f.config.clear()).is_err());
+        assert_eq!(f.chat.history(None).len(), 1);
+        f.chat.busy.store(false, Ordering::SeqCst);
+        f.chat.clear().unwrap();
+        assert!(f.chat.history(None).is_empty());
     }
 
     #[tokio::test]
     async fn provider_echoed_api_key_is_never_returned_in_error_or_reply() {
-        let f=new_fixture("key-echo");f.configure(2);let key=f.config.internal().api_key;
-        f.llm.push(Scripted::Http{status:401,body:format!("invalid credential {key}")});
-        let error=f.chat.send("test",None).await.unwrap_err();assert!(!error.to_json().to_string().contains(&key));
-        f.llm.push(final_round(&format!("echo {key}")));let reply=f.chat.send("test",None).await.unwrap();assert!(!reply.reply.contains(&key));
+        let f = new_fixture("key-echo");
+        f.configure(2);
+        let key = f.config.internal().api_key;
+        f.llm.push(Scripted::Http {
+            status: 401,
+            body: format!("invalid credential {key}"),
+        });
+        let error = f.chat.send("test", None).await.unwrap_err();
+        assert!(!error.to_json().to_string().contains(&key));
+        f.llm.push(final_round(&format!("echo {key}")));
+        let reply = f.chat.send("test", None).await.unwrap();
+        assert!(!reply.reply.contains(&key));
     }
 
     #[tokio::test]
     async fn changing_login_during_model_wait_stops_the_turn_before_tools_execute() {
         struct Source(std::sync::Arc<std::sync::atomic::AtomicU64>);
         impl ConfigSource for Source {
-            fn access(&self)->crate::gateway::AccessSnapshot{crate::gateway::AccessSnapshot{enabled:true,token:"test-only".into()}}
-            fn scope(&self)->ScopeSnapshot{ScopeSnapshot::default()}
-            fn generation(&self)->u64{self.0.load(Ordering::SeqCst)}
+            fn access(&self) -> crate::gateway::AccessSnapshot {
+                crate::gateway::AccessSnapshot {
+                    enabled: true,
+                    token: "test-only".into(),
+                }
+            }
+            fn scope(&self) -> ScopeSnapshot {
+                ScopeSnapshot::default()
+            }
+            fn generation(&self) -> u64 {
+                self.0.load(Ordering::SeqCst)
+            }
         }
-        let mut f=new_fixture("generation-change");f.configure(2);
-        let generation=Arc::new(std::sync::atomic::AtomicU64::new(0));f.chat.source=Arc::new(Source(generation.clone()));
-        f.llm.push(tool_calls_round(json!([one_call("call-1","list_dir","{}")])));
-        let events=Arc::new(Mutex::new(Vec::new()));let captured=events.clone();
-        let callback:EventCallback=Arc::new(move|event|{if event["type"]=="round"{generation.store(1,Ordering::SeqCst);}captured.lock().unwrap().push(event);});
-        assert_eq!(f.chat.send("test",Some(callback)).await.unwrap_err().code,AgentError::Conflict);
-        assert!(!events.lock().unwrap().iter().any(|event|event["type"]=="tool_start"));
+        let mut f = new_fixture("generation-change");
+        f.configure(2);
+        let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        f.chat.source = Arc::new(Source(generation.clone()));
+        f.llm.push(tool_calls_round(json!([one_call(
+            "call-1", "list_dir", "{}"
+        )])));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let callback: EventCallback = Arc::new(move |event| {
+            if event["type"] == "round" {
+                generation.store(1, Ordering::SeqCst);
+            }
+            captured.lock().unwrap().push(event);
+        });
+        assert_eq!(
+            f.chat.send("test", Some(callback)).await.unwrap_err().code,
+            AgentError::Conflict
+        );
+        assert!(!events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event["type"] == "tool_start"));
         // 账号切换期间出错不应往新账号 transcript 写残留错误
-        assert!(f.chat.history(None).iter().all(|m| m.get("error") != Some(&json!(true))));
+        assert!(f
+            .chat
+            .history(None)
+            .iter()
+            .all(|m| m.get("error") != Some(&json!(true))));
     }
 
     #[tokio::test]
@@ -2305,5 +2642,4 @@ mod tests {
             json!("TOP_SECRET_PRIVATE_BODY_999".len())
         );
     }
-
 }

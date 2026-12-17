@@ -72,7 +72,14 @@ pub struct AgentToolError {
 
 impl AgentToolError {
     pub fn new(code: AgentError, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), hint: None, upstream_message: None, upstream_code: None, raw_code: None }
+        Self {
+            code,
+            message: message.into(),
+            hint: None,
+            upstream_message: None,
+            upstream_code: None,
+            raw_code: None,
+        }
     }
 
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
@@ -84,8 +91,18 @@ impl AgentToolError {
     /// `raw_message` 为服务端原始 message（会被上游脱敏层再处理）。
     pub fn from_upstream(code: &str, message: impl Into<String>, raw: Option<&Value>) -> Self {
         let known = [
-            "NEED_LOGIN", "ABORTED", "TIMEOUT", "RATE_LIMIT", "FORBIDDEN", "NOT_FOUND", "CONFLICT",
-            "INVALID_ARG", "LINK_EXPIRED", "TASK_FAILED", "NETWORK", "SERVER",
+            "NEED_LOGIN",
+            "ABORTED",
+            "TIMEOUT",
+            "RATE_LIMIT",
+            "FORBIDDEN",
+            "NOT_FOUND",
+            "CONFLICT",
+            "INVALID_ARG",
+            "LINK_EXPIRED",
+            "TASK_FAILED",
+            "NETWORK",
+            "SERVER",
         ];
         let mut e = Self::new(AgentError::Upstream, message);
         // 已知上游语义（NEED_LOGIN/NOT_FOUND/…）透传原始 code：调用方据此触发
@@ -138,10 +155,16 @@ impl std::error::Error for AgentToolError {}
 /// 拒绝 NUL 字节等非法输入，要求非空。
 pub fn assert_plain_path(value: &str, label: &str) -> Result<String, AgentToolError> {
     if value.trim().is_empty() {
-        return Err(AgentToolError::new(AgentError::InvalidArg, format!("{label}不能为空")));
+        return Err(AgentToolError::new(
+            AgentError::InvalidArg,
+            format!("{label}不能为空"),
+        ));
     }
     if value.contains('\0') {
-        return Err(AgentToolError::new(AgentError::InvalidArg, format!("{label}包含非法字符")));
+        return Err(AgentToolError::new(
+            AgentError::InvalidArg,
+            format!("{label}包含非法字符"),
+        ));
     }
     Ok(value.to_string())
 }
@@ -191,13 +214,19 @@ pub fn resolve_real(target: &Path) -> Result<PathBuf, AgentToolError> {
                         return Ok(out);
                     }
                 };
-                let last = current.file_name().map(|s| s.to_os_string()).unwrap_or_default();
+                let last = current
+                    .file_name()
+                    .map(|s| s.to_os_string())
+                    .unwrap_or_default();
                 tail.push(last);
                 current = parent;
             }
         }
     }
-    Err(AgentToolError::new(AgentError::InvalidArg, "本地路径层级过深，已拒绝"))
+    Err(AgentToolError::new(
+        AgentError::InvalidArg,
+        "本地路径层级过深，已拒绝",
+    ))
 }
 
 /// 平台相关比较归一化：NFC + macOS/Windows 大小写折叠（只用于比较，不改返回值）。
@@ -239,11 +268,17 @@ pub fn assert_local_path(
     let raw = assert_plain_path(target, label)?;
     let p = Path::new(&raw);
     if !p.is_absolute() {
-        return Err(AgentToolError::new(AgentError::InvalidArg, format!("{label}必须是绝对路径")));
+        return Err(AgentToolError::new(
+            AgentError::InvalidArg,
+            format!("{label}必须是绝对路径"),
+        ));
     }
     // 拒绝 `..` 组件（resolve_real 前的快速失败；真实解析仍以 canonicalize 为准）。
     if p.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(AgentToolError::new(AgentError::OutOfScope, format!("{label}不允许包含 .. 路径段")));
+        return Err(AgentToolError::new(
+            AgentError::OutOfScope,
+            format!("{label}不允许包含 .. 路径段"),
+        ));
     }
     let real = resolve_real(p)?;
 
@@ -271,8 +306,10 @@ pub fn assert_local_path(
         )
         .with_hint("请在客户端把该目录改为「可读写」，或改用已授权的可写目录"));
     }
-    Err(AgentToolError::new(AgentError::OutOfScope, format!("{label}不在授权目录内"))
-        .with_hint("请在客户端「设置 → Agent 接入」中添加该目录"))
+    Err(
+        AgentToolError::new(AgentError::OutOfScope, format!("{label}不在授权目录内"))
+            .with_hint("请在客户端「设置 → Agent 接入」中添加该目录"),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -310,7 +347,9 @@ pub fn normalize_remote_roots(value: &Value) -> Vec<String> {
 
 /// 判断（已解析出的）目录链是否命中授权范围：自身或任一祖先在授权根内。
 pub fn matches_remote_scope(fid: &str, ancestors: &[String], roots: &[String]) -> bool {
-    roots.iter().any(|r| !r.is_empty() && (r == fid || ancestors.iter().any(|a| a == r)))
+    roots
+        .iter()
+        .any(|r| !r.is_empty() && (r == fid || ancestors.iter().any(|a| a == r)))
 }
 
 // ---------------------------------------------------------------------------
@@ -356,7 +395,13 @@ pub fn canonical_json(value: &Value) -> String {
             keys.sort();
             let parts: Vec<String> = keys
                 .iter()
-                .map(|k| format!("{}:{}", serde_json::to_string(k).unwrap_or_default(), canonical_json(&o[*k])))
+                .map(|k| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).unwrap_or_default(),
+                        canonical_json(&o[*k])
+                    )
+                })
                 .collect();
             format!("{{{}}}", parts.join(","))
         }
@@ -404,7 +449,10 @@ mod tests {
     fn local_path_requires_absolute_and_inside_root() {
         let root = std::env::temp_dir().join("qk-agent-policy-test");
         std::fs::create_dir_all(&root).unwrap();
-        let roots = vec![LocalRoot { path: root.clone(), access: "rw" }];
+        let roots = vec![LocalRoot {
+            path: root.clone(),
+            access: "rw",
+        }];
         // 相对路径拒绝
         assert!(assert_local_path("rel/path", &roots, false, "本地路径").is_err());
         // 授权根内允许
@@ -414,15 +462,20 @@ mod tests {
         // 越界拒绝
         let outside = std::env::temp_dir().join("qk-agent-outside");
         std::fs::create_dir_all(&outside).unwrap();
-        let err = assert_local_path(&outside.to_string_lossy(), &roots, false, "本地路径").unwrap_err();
+        let err =
+            assert_local_path(&outside.to_string_lossy(), &roots, false, "本地路径").unwrap_err();
         assert_eq!(err.code, AgentError::OutOfScope);
         // 前缀陷阱：/root-evil 不应命中 /root
         let evil = std::env::temp_dir().join("qk-agent-policy-test-evil");
         std::fs::create_dir_all(&evil).unwrap();
-        let err2 = assert_local_path(&evil.to_string_lossy(), &roots, false, "本地路径").unwrap_err();
+        let err2 =
+            assert_local_path(&evil.to_string_lossy(), &roots, false, "本地路径").unwrap_err();
         assert_eq!(err2.code, AgentError::OutOfScope);
         // 只读根写操作 → READ_ONLY
-        let ro = vec![LocalRoot { path: root.clone(), access: "r" }];
+        let ro = vec![LocalRoot {
+            path: root.clone(),
+            access: "r",
+        }];
         let err3 = assert_local_path(&inside.to_string_lossy(), &ro, true, "本地路径").unwrap_err();
         assert_eq!(err3.code, AgentError::ReadOnly);
         // `..` 组件直接拒绝
@@ -439,9 +492,17 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
-        let roots = vec![LocalRoot { path: dir.clone(), access: "rw" }];
-        let err = assert_local_path(&dir.join("link").join("f").to_string_lossy(), &roots, false, "本地路径")
-            .unwrap_err();
+        let roots = vec![LocalRoot {
+            path: dir.clone(),
+            access: "rw",
+        }];
+        let err = assert_local_path(
+            &dir.join("link").join("f").to_string_lossy(),
+            &roots,
+            false,
+            "本地路径",
+        )
+        .unwrap_err();
         assert_eq!(err.code, AgentError::OutOfScope);
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&outside);
@@ -451,7 +512,11 @@ mod tests {
     fn remote_scope_matches_self_and_ancestors_but_requires_explicit_root() {
         let roots = vec!["fid-a".to_string()];
         assert!(matches_remote_scope("fid-a", &[], &roots));
-        assert!(matches_remote_scope("fid-child", &["fid-a".into(), "0".into()], &roots));
+        assert!(matches_remote_scope(
+            "fid-child",
+            &["fid-a".into(), "0".into()],
+            &roots
+        ));
         assert!(!matches_remote_scope("fid-x", &["fid-b".into()], &roots));
         // 根 "0" 未显式授权时不命中
         assert!(!matches_remote_scope("fid-child", &["0".into()], &[]));
@@ -460,7 +525,10 @@ mod tests {
     #[test]
     fn normalize_remote_roots_dedups_and_ignores_implicit_root() {
         let v = serde_json::json!(["a", "a", {"fid": " b "}, "", "0"]);
-        assert_eq!(normalize_remote_roots(&v), vec!["a".to_string(), "b".to_string(), "0".to_string()]);
+        assert_eq!(
+            normalize_remote_roots(&v),
+            vec!["a".to_string(), "b".to_string(), "0".to_string()]
+        );
     }
 
     #[test]
@@ -473,10 +541,17 @@ mod tests {
 
     #[test]
     fn upstream_error_preserves_code_and_raw_message() {
-        let raw = serde_json::json!({"message": "move file fail:[不能移动至相同目录]", "code": 23003});
+        let raw =
+            serde_json::json!({"message": "move file fail:[不能移动至相同目录]", "code": 23003});
         let e = AgentToolError::from_upstream("NEED_LOGIN", "请先登录", Some(&raw));
-        assert_eq!(e.upstream_code.as_ref().and_then(|v| v.as_str()), Some("NEED_LOGIN"));
-        assert_eq!(e.upstream_message.as_deref(), Some("move file fail:[不能移动至相同目录]"));
+        assert_eq!(
+            e.upstream_code.as_ref().and_then(|v| v.as_str()),
+            Some("NEED_LOGIN")
+        );
+        assert_eq!(
+            e.upstream_message.as_deref(),
+            Some("move file fail:[不能移动至相同目录]")
+        );
         let j = e.to_json();
         // NEED_LOGIN 在白名单内：顶层 code 透传原始值（规格 §2.2 / qck passthrough）
         assert_eq!(j["code"], "NEED_LOGIN");
@@ -486,9 +561,18 @@ mod tests {
     }
     #[test]
     fn canonical_scope_does_not_case_fold_distinct_siblings() {
-        assert!(!is_inside(Path::new("/volume/Allowed"),Path::new("/volume/allowed/private")));
-        assert!(is_inside(Path::new("/volume/Allowed"),Path::new("/volume/Allowed/file")));
-        assert!(!is_inside(Path::new("/volume/Allowed"),Path::new("/volume/AllowedSibling/file")));
+        assert!(!is_inside(
+            Path::new("/volume/Allowed"),
+            Path::new("/volume/allowed/private")
+        ));
+        assert!(is_inside(
+            Path::new("/volume/Allowed"),
+            Path::new("/volume/Allowed/file")
+        ));
+        assert!(!is_inside(
+            Path::new("/volume/Allowed"),
+            Path::new("/volume/AllowedSibling/file")
+        ));
     }
 
     #[cfg(unix)]
@@ -506,13 +590,18 @@ mod tests {
         // 把 locked_dir 设为 0o000，使 hidden_root 的 canonicalize 返回 EACCES（非 root 用户）。
         std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
         let roots = vec![
-            LocalRoot { path: hidden_root, access: "rw" },
-            LocalRoot { path: valid_root, access: "rw" },
+            LocalRoot {
+                path: hidden_root,
+                access: "rw",
+            },
+            LocalRoot {
+                path: valid_root,
+                access: "rw",
+            },
         ];
         let res = assert_local_path(&target.to_string_lossy(), &roots, true, "target");
         // 先恢复权限以便 tempdir 清理
         let _ = std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o700));
         assert!(res.is_ok(), "不可达根不应阻断后续合法根校验: {res:?}");
     }
-
 }

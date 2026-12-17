@@ -92,10 +92,16 @@ impl ProfileLocation {
             return Err(error("当前由环境变量指定资料目录"));
         }
         let target = target.map(|p| self.validate_target(p)).transpose()?;
-        let mut pending = self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.save(&self.active, target.as_deref())?;
         *pending = target;
-        *self.warning.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .warning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         Ok(())
     }
 
@@ -115,7 +121,11 @@ impl ProfileLocation {
     }
 
     pub fn apply_pending(&mut self, active_lock: File) -> File {
-        let pending = self.pending.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let pending = self
+            .pending
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let Some(target) = pending else {
             return active_lock;
         };
@@ -124,11 +134,17 @@ impl ProfileLocation {
         match self.copy_and_apply(&target) {
             Ok(target_lock) => {
                 self.active = target;
-                *self.pending.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *self
+                    .pending
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 target_lock
             }
             Err(err) => {
-                *self.warning.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(err.message);
+                *self
+                    .warning
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(err.message);
                 active_lock
             }
         }
@@ -302,7 +318,8 @@ fn copy_tree(source: &Path, target: &Path, root: bool) -> Result<()> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&destination, fs::Permissions::from_mode(0o700)).map_err(io_error)?;
+                fs::set_permissions(&destination, fs::Permissions::from_mode(0o700))
+                    .map_err(io_error)?;
             }
             copy_tree(&entry.path(), &destination, false)?;
         } else if meta.is_file() {

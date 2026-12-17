@@ -10,17 +10,17 @@
 //! 2. 输出一律裁剪：不透传上游 `raw`、Cookie、鉴权头、带签名的下载直链。
 //! 3. 完整性信息必须显式：分页截断、递归截断、部分失败、待核对状态都要如实返回。
 
-pub mod policy;
-pub mod config;
-pub mod journal;
-pub mod registry;
-pub mod plans;
-pub mod gateway;
 pub mod chat;
 pub mod chat_config;
-pub mod tools;
-pub mod runtime;
+pub mod config;
+pub mod gateway;
 pub mod host;
+pub mod journal;
+pub mod plans;
+pub mod policy;
+pub mod registry;
+pub mod runtime;
+pub mod tools;
 
 pub use plans::PlanStore;
 pub use policy::{AgentError, AgentToolError};

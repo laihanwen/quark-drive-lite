@@ -29,6 +29,7 @@
   var HUB_POLL_TICK_MS = 30 * 1000;
   var DEFAULT_SORT = 'file_type:asc,updated_at:desc';
   var BACKGROUND_UI_KEY = 'qdl-background-ui-v1';
+  var DIRECTORY_SNAPSHOT_MAX_ITEMS = window.QDLSnapshotStore.maxItems;
 
   var STATUS_TEXT = {
     pending: '等待中', running: '进行中', paused: '已暂停',
@@ -510,6 +511,83 @@
     };
   }
 
+  var restoredFromDirectorySnapshot = false;
+  var restoredSnapshotScroll = 0;
+
+  function clearDirectorySnapshots() {
+    window.QDLSnapshotStore.clear(localStorage);
+    restoredSnapshotScroll = 0;
+    restoredFromDirectorySnapshot = false;
+  }
+
+  function saveDirectorySnapshot() {
+    try {
+      if (!state.account || !state.account.loggedIn || state.mode !== 'browse') return false;
+      var items = (state.items || []).slice(0, DIRECTORY_SNAPSHOT_MAX_ITEMS).map(function (item) {
+        return {
+          fid: String(item.fid || ''),
+          name: String(item.name || '').slice(0, 512),
+          dir: item.dir === true,
+          size: Number.isFinite(Number(item.size)) ? Number(item.size) : 0,
+          sizeKnown: item.sizeKnown !== false,
+          updatedAt: Number(item.updatedAt) || 0,
+          ext: String(item.ext || '').slice(0, 24),
+          category: Number(item.category) || 0
+        };
+      });
+      return window.QDLSnapshotStore.save(localStorage, state.account, state.fid || ROOT_FID, {
+        sortBy: state.sortBy,
+        filter: state.filter,
+        viewMode: state.viewMode,
+        total: state.total,
+        hasMore: state.hasMore === true,
+        selected: Array.from(state.selected || []).map(String).slice(0, 500),
+        scrollTop: el.listwrap ? Number(el.listwrap.scrollTop) || 0 : 0,
+        items: items
+      });
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function restoreDirectorySnapshot(fid) {
+    var saved = window.QDLSnapshotStore.find(localStorage, state.account, fid);
+    if (!saved) return false;
+    var items = (Array.isArray(saved.items) ? saved.items : [])
+      .slice(0, DIRECTORY_SNAPSHOT_MAX_ITEMS)
+      .filter(function (item) { return item && item.fid != null && typeof item.name === 'string'; })
+      .map(function (item) {
+        return {
+          fid: String(item.fid),
+          name: item.name.slice(0, 512),
+          dir: item.dir === true,
+          size: Math.max(0, Number(item.size) || 0),
+          sizeKnown: item.sizeKnown !== false,
+          updatedAt: Number(item.updatedAt) || 0,
+          ext: String(item.ext || '').slice(0, 24),
+          category: Number(item.category) || 0
+        };
+      });
+    if (!items.length) return false;
+    state.items = items;
+    state.itemMap = Object.create(null);
+    items.forEach(function (item) { state.itemMap[item.fid] = item; });
+    state.page = 1;
+    state.total = Number.isFinite(Number(saved.total)) ? Number(saved.total) : items.length;
+    state.hasMore = saved.hasMore === true;
+    state.loadedOnce = true;
+    if (typeof saved.sortBy === 'string' && saved.sortBy) state.sortBy = saved.sortBy;
+    if (typeof saved.filter === 'string') state.filter = saved.filter;
+    if (saved.viewMode === 'grid' || saved.viewMode === 'list') state.viewMode = saved.viewMode;
+    var present = new Set(items.map(function (item) { return item.fid; }));
+    state.selected = new Set((Array.isArray(saved.selected) ? saved.selected : [])
+      .map(String)
+      .filter(function (itemFid) { return present.has(itemFid); }));
+    restoredSnapshotScroll = Math.max(0, Number(saved.scrollTop) || 0);
+    restoredFromDirectorySnapshot = true;
+    return true;
+  }
+
   function saveBackgroundUiState() {
     try {
       localStorage.setItem(BACKGROUND_UI_KEY, JSON.stringify({
@@ -520,7 +598,10 @@
           (state.crumbs && state.crumbs.length && state.crumbs[state.crumbs.length - 1].name) || ''
         ),
         crumbs: Array.isArray(state.crumbs) ? state.crumbs.slice(-20) : [],
-        mode: state.mode === 'search' ? 'browse' : state.mode
+        mode: state.mode === 'search' ? 'browse' : state.mode,
+        sortBy: state.sortBy,
+        filter: state.filter,
+        viewMode: state.viewMode
       }));
       return true;
     } catch (_) {
@@ -551,6 +632,12 @@
       state.mode = 'browse';
       state.keyword = '';
       state.selected = new Set();
+      if (typeof saved.sortBy === 'string' && saved.sortBy) state.sortBy = saved.sortBy;
+      if (['all', 'dir', 'image', 'video', 'doc', 'audio', 'archive'].includes(saved.filter)) {
+        state.filter = saved.filter;
+      }
+      if (saved.viewMode === 'grid' || saved.viewMode === 'list') state.viewMode = saved.viewMode;
+      restoreDirectorySnapshot(state.fid);
       state.history = [];
       state.historyIndex = -1;
       pushHistoryEntry({ mode: 'browse', fid: state.fid, name: crumbs[crumbs.length - 1].name, crumbs: cloneCrumbs(state.crumbs) });
@@ -572,6 +659,7 @@
       }
       trimInactiveCaches();
     } catch (_) {}
+    saveDirectorySnapshot();
     return saveBackgroundUiState();
   }
 
@@ -1426,6 +1514,7 @@
       (!s.userId && previous.nickname !== s.nickname) ||
       (s.sessionGeneration != null && previous.sessionGeneration != null && s.sessionGeneration !== previous.sessionGeneration)
     ));
+    if (switched || s.expired || !s.loggedIn) clearDirectorySnapshots();
     if (switched) {
       // Invalidate cache, history and in-flight pages on account changes.
       invalidateDirCache();
@@ -3096,7 +3185,24 @@
     var savedScroll = el.listwrap ? el.listwrap.scrollTop : 0;
     pendingFilesRefresh = false;
     invalidateDirCache(state.fid);
-    loadPage({ reset: true, silent: true, preserveSelection: true, restoreScroll: savedScroll });
+    var refresh = loadPage({
+      reset: true,
+      silent: true,
+      preserveSelection: true,
+      restoreScroll: savedScroll
+    });
+    if (!refresh || typeof refresh.then !== 'function') return refresh;
+    return refresh.then(function (ok) {
+      if (ok) clearBanner('directory-snapshot');
+      else if (findBanner('directory-snapshot')) {
+        banner(
+          'directory-snapshot',
+          'warn',
+          '当前显示的是上次目录快照，后台校验失败，内容可能已过期。'
+        );
+      }
+      return ok;
+    });
   }
 
   function startAutoRefreshLoop() {
@@ -5886,6 +5992,14 @@
     if (t.status === 'running' && t.phase) {
       stText = PHASE_TEXT[t.phase] || t.phase;
       if (t.phase === 'retrying' && t.attempts > 1) stText += ' · 第 ' + t.attempts + ' 次';
+      if (t.phase === 'verifying' && Number(t.verifyTotal) > 0) {
+        var verifyPercent = Math.max(0, Math.min(100, Math.round(
+          (Number(t.verifyDone) || 0) * 100 / Number(t.verifyTotal)
+        )));
+        stText += ' · ' + verifyPercent + '%';
+        if (Number(t.verifyBps) > 0) stText += ' · ' + fmtSpeed(t.verifyBps);
+        if (Number(t.verifyEta) >= 0) stText += ' · ' + fmtEta(t.verifyEta);
+      }
     }
     if (r.stateEl.textContent !== stText) r.stateEl.textContent = stText;
     row.dataset.status = t.status;
@@ -6071,6 +6185,7 @@
   }
 
   function renderTransfers(forceDom) {
+    updateClosePolicySummary();
     if (transferRenderTimer) {
       clearTimeout(transferRenderTimer);
       transferRenderTimer = null;
@@ -7045,7 +7160,11 @@
     if (!API.has('app', 'info')) { renderAppVersion(); return; }
     try {
       var info = await API.app.info();
-      if (info && typeof info === 'object') { state.appInfo = info; renderModulePanel(); }
+      if (info && typeof info === 'object') {
+        state.appInfo = info;
+        renderModulePanel();
+        updateClosePolicySummary();
+      }
       if (info && info.updateRestored) toast('warn', '新版未能启动，已恢复上一版本。');
       if (info && info.updateFailed) toast('warn', '上次更新未能完成，请重试或打开安装包检查。');
     } catch (_) { /* 静默 */ }
@@ -7159,7 +7278,9 @@
           askDownloadDir: s.askDownloadDir === true,
           uploadConcurrency: Math.max(1, Number(s.uploadConcurrency) || 3),
           downloadConcurrency: Math.max(1, Number(s.downloadConcurrency) || 2),
-          downloadSegments: Math.max(1, Math.min(4, Number(s.downloadSegments) || 1)),
+          downloadSegments: s.downloadSegments === 0 || s.downloadSegments === '0'
+            ? 0
+            : Math.max(1, Math.min(4, Number(s.downloadSegments) || 1)),
           releaseWebViewInBackground: s.releaseWebViewInBackground === true,
           closeAction: s.closeAction === 'tray' || s.closeAction === 'quit' ? s.closeAction : 'ask',
           backgroundMetadataTimeoutSeconds: s.backgroundMetadataTimeoutSeconds == null ? 6 : minInt(s.backgroundMetadataTimeoutSeconds, 0, 6),
@@ -7422,6 +7543,32 @@
     el.settingsServicesEmpty.hidden = hasAgent || hasHub;
   }
 
+  function updateClosePolicySummary() {
+    if (!el.closeSummary || !el.closeWarning || !el.closeWarningText) return;
+    var action = state.settings.closeAction || 'ask';
+    var summary = action === 'tray'
+      ? '当前策略：点击 X 直接保留在系统托盘，不再询问。'
+      : action === 'quit'
+        ? '当前策略：点击 X 直接退出应用，不再询问。'
+        : '当前策略：每次点击 X 都询问退出还是保留在托盘。';
+    el.closeSummary.textContent = summary;
+    var warnings = [];
+    var trayAvailable = !state.appInfo || state.appInfo.trayAvailable !== false;
+    var active = (state.transfers || []).filter(function (task) {
+      return task && (task.status === 'running' || task.status === 'pending');
+    }).length;
+    if (!trayAvailable) {
+      warnings.push('系统托盘当前不可用；即使选择保留在托盘，点击 X 也会直接退出。');
+    } else if (action === 'tray' && !state.settings.releaseWebViewInBackground) {
+      warnings.push('保留在托盘不会释放 WebView 内存；如需释放，请同时开启“后台释放界面内存”。');
+    }
+    if (action === 'quit' && active > 0) {
+      warnings.push('当前有 ' + active + ' 个传输任务；直接退出会先暂停任务并保存检查点。');
+    }
+    el.closeWarning.hidden = warnings.length === 0;
+    el.closeWarningText.textContent = warnings.join(' ');
+  }
+
   function renderSettings() {
     el.dlDir.value = state.settings.downloadDir || '';
     el.dlDir.placeholder = state.settings.downloadDir ? '' : '尚未设置（首次下载时会提示选择）';
@@ -7431,6 +7578,7 @@
     if (el.downSegments) el.downSegments.value = state.settings.downloadSegments;
     if (el.releaseWebView) el.releaseWebView.checked = !!state.settings.releaseWebViewInBackground;
     if (el.closeAction) el.closeAction.value = state.settings.closeAction || 'ask';
+    updateClosePolicySummary();
     if (el.upPart) el.upPart.value = state.settings.uploadPartConcurrency;
     if (el.metadataTimeout) el.metadataTimeout.value = state.settings.backgroundMetadataTimeoutSeconds;
     updatePerfWarning();
@@ -7800,6 +7948,10 @@
     } catch (err) { return reportError(err, '读取本机诊断失败'); }
     var logs = res && Array.isArray(res.logs) ? res.logs : [];
     var calls = res && Array.isArray(res.calls) ? res.calls : [];
+    var nativeDiagnostics = null;
+    if (API.has('app', 'diagnostics')) {
+      try { nativeDiagnostics = await API.app.diagnostics(); } catch (_) {}
+    }
     var labels = {
       'fs.list': '浏览文件', 'fs.info': '文件详情', 'fs.search': '搜索文件', 'fs.category': '分类浏览',
       'fs.library': '文件工具', 'fs.dirDetail': '目录统计', 'fs.storageDetail': '空间用量',
@@ -7825,6 +7977,23 @@
         memoryParts.push('目录缓存 ' + memory.dirCacheEntries + ' 个 / ' + memory.dirCacheItems + ' 条');
         memoryParts.push('详情缓存 ' + memory.detailCacheEntries + ' 条');
         body.appendChild(h('p', 'dlg-msg', '界面内存：' + memoryParts.join(' · ')));
+        if (nativeDiagnostics && nativeDiagnostics.webviewMemory) {
+          var webviewMemory = nativeDiagnostics.webviewMemory;
+          if (webviewMemory.supported) {
+            body.appendChild(h('p', 'dlg-msg',
+              'WebView 进程：' + webviewMemory.count + '（Browser ' + webviewMemory.browser +
+              ' · Renderer ' + webviewMemory.renderer + ' · GPU ' + webviewMemory.gpu +
+              ' · Utility ' + webviewMemory.utility + '） · 私有提交 ' +
+              fmtSize(webviewMemory.privateBytes) + ' · 工作集 ' + fmtSize(webviewMemory.workingSetBytes)));
+          }
+        }
+        if (nativeDiagnostics && nativeDiagnostics.lifecycle) {
+          var lifecycle = nativeDiagnostics.lifecycle;
+          body.appendChild(h('p', 'dlg-detail',
+            '界面生命周期：最近释放 ' + (lifecycle.lastReleaseMs || 0) + ' ms · 最近恢复 ' +
+            (lifecycle.lastRestoreMs || 0) + ' ms · 释放失败 ' + (lifecycle.releaseFailures || 0) +
+            ' 次 · 恢复失败 ' + (lifecycle.restoreFailures || 0) + ' 次'));
+        }
         var metrics = h('div', 'diag-metrics');
         [['count','调用'],['successCount','成功'],['errorCount','失败'],['cancelCount','取消'],['slowCount','慢调用']].forEach(function (pair) {
           var cell = h('div', null, pair[1]);
@@ -9559,6 +9728,9 @@
     el.downSegments = $('set-down-segments');
     el.releaseWebView = $('set-release-webview');
     el.closeAction = $('set-close-action');
+    el.closeSummary = $('set-close-summary');
+    el.closeWarning = $('set-close-warning');
+    el.closeWarningText = $('set-close-warning-text');
     el.upPart = $('set-up-part');
     el.metadataTimeout = $('set-metadata-timeout');
     el.btnQrLogin2 = $('btn-qr-login-2');
@@ -9833,8 +10005,12 @@
       bootPhases.firstUsableMs = Math.round(performance.now());
     }
     await settingsTask;
-    if (loggedIn && restoreBackgroundUiState()) {
+    var restoredUi = loggedIn && restoreBackgroundUiState();
+    if (restoredUi) {
       setView(state.view);
+      updateSortIndicators();
+      updateFilterPills();
+      applyViewMode(state.viewMode, false);
       renderCrumbs();
     }
     // Confirm an installed replacement after the local account and settings have
@@ -9849,8 +10025,28 @@
     if (loggedIn) {
       refreshQuota();
       var listStartedAt = performance.now();
-      bootPhases.firstListOk = (await loadPage({ reset: true })) === true;
-      bootPhases.firstListMs = Math.round(performance.now() - listStartedAt);
+      if (restoredUi && restoredFromDirectorySnapshot) {
+        restoredFromDirectorySnapshot = false;
+        bootPhases.snapshotRestored = true;
+        bootPhases.firstListOk = true;
+        bootPhases.firstListMs = 0;
+        if (state.view === 'files' && state.fid && el.listwrap) {
+          requestAnimationFrame(function () {
+            el.listwrap.scrollTop = restoredSnapshotScroll;
+            renderRows(listSeq, true);
+          });
+        }
+        renderStatusBar();
+        banner(
+          'directory-snapshot',
+          'info',
+          '正在显示上次目录快照，后台校验中；在完成前内容可能已过期。'
+        );
+        silentRefreshFiles();
+      } else {
+        bootPhases.firstListOk = (await loadPage({ reset: true })) === true;
+        bootPhases.firstListMs = Math.round(performance.now() - listStartedAt);
+      }
       bootPhases.firstUsableMs = Math.round(performance.now());
     }
     performance.mark('qdl-ui-ready');

@@ -10,8 +10,11 @@ const renderer = path.join(root, 'src', 'renderer');
 const html = fs.readFileSync(path.join(renderer, 'index.html'), 'utf8');
 const css = fs.readFileSync(path.join(renderer, 'ui-refactor.css'), 'utf8');
 const app = fs.readFileSync(path.join(renderer, 'app.js'), 'utf8');
+const snapshotStore = fs.readFileSync(path.join(renderer, 'snapshot-store.js'), 'utf8');
 const preview = fs.readFileSync(path.join(renderer, 'feature-preview.js'), 'utf8');
-const nativeMain = fs.readFileSync(path.join(root, 'src-tauri', 'src', 'main.rs'), 'utf8');
+const nativeMain = ['main.rs', 'window_lifecycle.rs', 'ipc_and_updates.rs', 'windows_session.rs']
+  .map(name => fs.readFileSync(path.join(root, 'src-tauri', 'src', name), 'utf8'))
+  .join('\n');
 const themeInit = fs.readFileSync(path.join(renderer, 'theme-init.js'), 'utf8');
 
 test('UI refactor stylesheet stays local and loads after the legacy theme', () => {
@@ -22,6 +25,15 @@ test('UI refactor stylesheet stays local and loads after the legacy theme', () =
   assert.ok(refactorIndex > legacyIndex, 'ui-refactor.css should override styles.css');
   assert.doesNotMatch(css, /@import\s|url\(\s*['"]?https?:/i);
   assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
+});
+
+test('directory snapshots live in a bounded local renderer module', () => {
+  const snapshotIndex = html.indexOf('<script src="snapshot-store.js" defer></script>');
+  const appIndex = html.indexOf('<script src="app.js" defer></script>');
+  assert.ok(snapshotIndex >= 0 && snapshotIndex < appIndex);
+  assert.match(snapshotStore, /MAX_DIRECTORIES = 4/);
+  assert.match(snapshotStore, /MAX_ITEMS = 300/);
+  assert.doesNotMatch(snapshotStore, /https?:\/\//);
 });
 
 test('light and dark semantic text tokens meet normal-text contrast', () => {

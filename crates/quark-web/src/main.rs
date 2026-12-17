@@ -88,7 +88,9 @@ fn ensure_private_dir_all(base: &Path, parts: &[String]) -> quark_core::Result<P
                 use std::os::unix::fs::DirBuilderExt;
                 builder.mode(0o700);
             }
-            builder.create(&cur).map_err(|e| Error::new("LOCAL_IO", e.to_string()))?;
+            builder
+                .create(&cur)
+                .map_err(|e| Error::new("LOCAL_IO", e.to_string()))?;
             enforce_dir_0700(&cur).map_err(|e| Error::new("LOCAL_IO", e.to_string()))?;
         }
     }
@@ -284,7 +286,9 @@ async fn main() -> HostResult<()> {
     let core = Core::open(&profile)?;
     let transfers = TransferManager::open(core.clone())?;
     let hub = HubClient::new_for_surface(
-        core.clone(), HubConfig::from_env_or_default(), quark_core::diagnostics::Surface::Web,
+        core.clone(),
+        HubConfig::from_env_or_default(),
+        quark_core::diagnostics::Surface::Web,
     )?;
     let observer = hub.clone();
     transfers.set_observer(Arc::new(move |sample| {
@@ -312,21 +316,30 @@ async fn main() -> HostResult<()> {
                 let dir = uploads_gc.clone();
                 let referenced = transfers_gc.referenced_upload_paths();
                 let _ = tokio::task::spawn_blocking(move || {
-                    cleanup_orphan_web_uploads_sync(&dir, &referenced, Duration::from_secs(6 * 3600));
+                    cleanup_orphan_web_uploads_sync(
+                        &dir,
+                        &referenced,
+                        Duration::from_secs(6 * 3600),
+                    );
                 })
                 .await;
             }
         });
     }
     let agent = AgentModule::new(core.clone(), transfers.clone());
-    let features = FeatureSettings::new(core.clone(), agent.clone(), quark_core::diagnostics::Surface::Web);
+    let features = FeatureSettings::new(
+        core.clone(),
+        agent.clone(),
+        quark_core::diagnostics::Surface::Web,
+    );
     features.restore().await;
     let _ = agent.restore().await;
     let state = Arc::new(State {
         core,
         transfers,
         hub,
-        agent, features,
+        agent,
+        features,
         key,
         session: new_secret()?,
         uploads,
@@ -337,9 +350,16 @@ async fn main() -> HostResult<()> {
     let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let addr = socket.local_addr()?;
     let init_ms = begun.elapsed().as_millis() as u64;
-    state.hub.record_event_rich(if init_ms >= 4000 { "warn" } else { "info" },
-        "startup", Some("NATIVE_INIT"), "", None, None, Some(init_ms),
-        Some(json!({"surface":"web","nativeInitMs":init_ms})));
+    state.hub.record_event_rich(
+        if init_ms >= 4000 { "warn" } else { "info" },
+        "startup",
+        Some("NATIVE_INIT"),
+        "",
+        None,
+        None,
+        Some(init_ms),
+        Some(json!({"surface":"web","nativeInitMs":init_ms})),
+    );
     println!("Quark Drive Lite Web http://{addr}/");
     println!("访问密钥文件 {}", key_path.display());
     let stop = async {
@@ -380,7 +400,11 @@ async fn main() -> HostResult<()> {
         )
         .await;
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), async { state.features.shutdown().await; state.agent.stop().await; }).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        state.features.shutdown().await;
+        state.agent.stop().await;
+    })
+    .await;
     Ok(())
 }
 
@@ -425,7 +449,10 @@ async fn input(request: Request<Incoming>, max_bytes: usize) -> Result<Value, St
         .collect()
         .await
         .map_err(|err| {
-            if err.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+            if err
+                .downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some()
+            {
                 StatusCode::PAYLOAD_TOO_LARGE
             } else {
                 StatusCode::BAD_REQUEST
@@ -543,7 +570,7 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
                 state.session
             )
             .parse()
-            .unwrap_or_else(|_| HeaderValue::from_static(""))
+            .unwrap_or_else(|_| HeaderValue::from_static("")),
         );
         return reply;
     }
@@ -556,13 +583,25 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
     }
     if method == Method::GET || method == Method::HEAD {
         if let Some(id) = path.strip_prefix("/api/preview/") {
-            let range = request.headers().get(header::RANGE).and_then(|h| h.to_str().ok());
-            let part = state.core.preview_part(id, range, method == Method::HEAD).await;
-            let mut reply = response(StatusCode::from_u16(part.status).unwrap_or(StatusCode::BAD_REQUEST),part.mime,bytes(part.bytes));
+            let range = request
+                .headers()
+                .get(header::RANGE)
+                .and_then(|h| h.to_str().ok());
+            let part = state
+                .core
+                .preview_part(id, range, method == Method::HEAD)
+                .await;
+            let mut reply = response(
+                StatusCode::from_u16(part.status).unwrap_or(StatusCode::BAD_REQUEST),
+                part.mime,
+                bytes(part.bytes),
+            );
             let headers = reply.headers_mut();
             headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
             headers.insert(header::CONTENT_LENGTH, part.length.into());
-            if let Some(v)=part.content_range.and_then(|r|r.parse().ok()) { headers.insert(header::CONTENT_RANGE,v); }
+            if let Some(v) = part.content_range.and_then(|r| r.parse().ok()) {
+                headers.insert(header::CONTENT_RANGE, v);
+            }
             return reply;
         }
     }
@@ -571,7 +610,11 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
             let body = match input(request, 4 * 1024 * 1024).await {
                 Ok(v) => v,
                 Err(StatusCode::PAYLOAD_TOO_LARGE) => {
-                    return failure(StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE", "请求体超出上限");
+                    return failure(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "PAYLOAD_TOO_LARGE",
+                        "请求体超出上限",
+                    );
                 }
                 Err(_) => return failure(StatusCode::BAD_REQUEST, "INVALID_ARG", "请求格式无效"),
             };
@@ -593,7 +636,9 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
             Err(error) => reply(StatusCode::BAD_REQUEST, json!({"error":error})),
         },
         (&Method::POST, "/api/upload/mkdir") => match upload_mkdir(&state, request).await {
-            Ok((path, root_dir)) => reply(StatusCode::OK, json!({ "path": path, "rootDir": root_dir })),
+            Ok((path, root_dir)) => {
+                reply(StatusCode::OK, json!({ "path": path, "rootDir": root_dir }))
+            }
             Err(error) => reply(StatusCode::BAD_REQUEST, json!({ "error": error })),
         },
         (&Method::POST, "/api/upload/abort") => {
@@ -624,15 +669,23 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
         (&Method::GET, "/api/events") => {
             let query = request.uri().query().unwrap_or("");
             let is_init = query.split('&').any(|part| part == "init=1");
-            let after_opt = query.split('&').find_map(|part| part.strip_prefix("after="))
+            let after_opt = query
+                .split('&')
+                .find_map(|part| part.strip_prefix("after="))
                 .and_then(|value| value.parse::<u64>().ok());
             let mut result = {
-                let events = state.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let events = state
+                    .events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let chat = if is_init || after_opt.is_none() {
                     Vec::new()
                 } else {
                     let after = after_opt.unwrap_or(0);
-                    events.1.iter().filter(|(index, _)| *index > after)
+                    events
+                        .1
+                        .iter()
+                        .filter(|(index, _)| *index > after)
                         .map(|(_, event)| event.clone())
                         .collect::<Vec<_>>()
                 };
@@ -656,7 +709,12 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
                 .get("sec-fetch-site")
                 .is_none_or(|value| value == "same-origin") =>
         {
-            download(&state, request.uri().query().unwrap_or(""), *method == Method::HEAD).await
+            download(
+                &state,
+                request.uri().query().unwrap_or(""),
+                *method == Method::HEAD,
+            )
+            .await
         }
         _ => failure(StatusCode::NOT_FOUND, "NOT_FOUND", "没有这个页面"),
     }
@@ -664,7 +722,10 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
 
 impl State {
     fn clear_chat_events(&self) {
-        let mut events = self.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut events = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         events.1.clear();
     }
 
@@ -672,7 +733,13 @@ impl State {
         let started = std::time::Instant::now();
         let background = params["background"] == true;
         let result = self.clone().call_inner(method, params).await;
-        quark_core::diagnostics::record_rpc(&self.hub, method, background, started.elapsed(), &result);
+        quark_core::diagnostics::record_rpc(
+            &self.hub,
+            method,
+            background,
+            started.elapsed(),
+            &result,
+        );
         result
     }
 
@@ -746,7 +813,9 @@ impl State {
             "settings.set" | "features.applyPreset" => {
                 let saved = self.features.apply(method, params).await?;
                 self.transfers.notify_scheduler();
-                if saved["aiBetaEnabled"] != true { self.clear_chat_events(); }
+                if saved["aiBetaEnabled"] != true {
+                    self.clear_chat_events();
+                }
                 Ok(saved)
             }
             "transfer.upload"
@@ -758,12 +827,16 @@ impl State {
                 let _guard = self.account.read().await;
                 quark_app::transfer_call(&self.core, &self.transfers, method, params).await
             }
-            "transfer.list" | "transfer.sync" | "transfer.activity" | "transfer.pause" | "transfer.pauseAll" | "transfer.cancel" => {
+            "transfer.list" | "transfer.sync" | "transfer.activity" | "transfer.pause"
+            | "transfer.pauseAll" | "transfer.cancel" => {
                 quark_app::transfer_call(&self.core, &self.transfers, method, params).await
             }
             "transfer.clear" | "transfer.remove" => {
                 let _guard = self.account.write().await;
-                let mut result = self.transfers.remove_records(&params, method == "transfer.remove").await?;
+                let mut result = self
+                    .transfers
+                    .remove_records(&params, method == "transfer.remove")
+                    .await?;
                 for source in std::mem::take(&mut result.unreferenced_uploads) {
                     let path = Path::new(&source);
                     let Ok(rel) = path.strip_prefix(&self.uploads) else {
@@ -776,7 +849,8 @@ impl State {
                     let Some(batch_name) = batch_os.to_str() else {
                         continue;
                     };
-                    if uuid::Uuid::parse_str(batch_name).is_err() || comps.clone().next().is_none() {
+                    if uuid::Uuid::parse_str(batch_name).is_err() || comps.clone().next().is_none()
+                    {
                         continue;
                     }
                     if !comps.all(|c| matches!(c, std::path::Component::Normal(_))) {
@@ -809,16 +883,18 @@ impl State {
                         Err(_) => result.cleanup_failed += 1,
                     }
                 }
-                Ok(if method == "transfer.remove" { result.report() } else { Value::Null })
+                Ok(if method == "transfer.remove" {
+                    result.report()
+                } else {
+                    Value::Null
+                })
             }
             "hub.config" => Ok(self.hub.config_info(VERSION)),
-            "hub.setOptIn" => self
-                .hub
-                .set_opt_in(
-                    params["optIn"].as_bool().unwrap_or(false),
-                    params["includeTelemetry"] == true,
-                    VERSION,
-                ),
+            "hub.setOptIn" => self.hub.set_opt_in(
+                params["optIn"].as_bool().unwrap_or(false),
+                params["includeTelemetry"] == true,
+                VERSION,
+            ),
             "hub.checkUpdate" => {
                 let mut result = self.hub.check_update(VERSION).await?;
                 result["recommendedAsset"] = Value::Null;
@@ -845,19 +921,29 @@ impl State {
             "hub.logPreview" => {
                 let active = collect_active_transfer_hints(&self.transfers);
                 let slice = (!active.is_empty()).then_some(active.as_slice());
-                Ok(json!({ "logs": self.hub.feedback_log_preview(slice), "calls": self.hub.call_summary() }))
+                Ok(
+                    json!({ "logs": self.hub.feedback_log_preview(slice), "calls": self.hub.call_summary() }),
+                )
             }
             "hub.recordEvent" => {
                 quark_core::diagnostics::record_renderer_event(&self.hub, &params);
                 Ok(json!({"ok":true}))
             }
             _ if method.starts_with("agent.") || method.starts_with("chat.") => {
-                if method == "agent.enable" && self.core.settings()["aiBetaEnabled"].as_bool() != Some(true) {
-                    return Err(Error::new("FORBIDDEN", "请先在设置中开启「AI 实验室（Beta）」"));
+                if method == "agent.enable"
+                    && self.core.settings()["aiBetaEnabled"].as_bool() != Some(true)
+                {
+                    return Err(Error::new(
+                        "FORBIDDEN",
+                        "请先在设置中开启「AI 实验室（Beta）」",
+                    ));
                 }
                 let state = self.clone();
                 let record = Arc::new(move |event| {
-                    let mut events = state.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut events = state
+                        .events
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     events.0 += 1;
                     let index = events.0;
                     events.1.push_back((index, event));
@@ -873,7 +959,9 @@ impl State {
             }
             _ if matches!(
                 method,
-                "preview.open" | "preview.close" | "auth.status"
+                "preview.open"
+                    | "preview.close"
+                    | "auth.status"
                     | "auth.verify"
                     | "auth.quota"
                     | "auth.getUserInfo"
@@ -891,8 +979,12 @@ impl State {
                 let _guard = self.account.read().await;
                 let res = self.core.call(method, params).await?;
                 if method == "coupon.consume" && res["effective"] == true {
-                    let ratio = res["accelRatio"].as_f64().filter(|r| *r > 0.0).unwrap_or(2.0);
-                    self.transfers.mark_active_downloads_coupon(res["taskId"].as_str(), ratio);
+                    let ratio = res["accelRatio"]
+                        .as_f64()
+                        .filter(|r| *r > 0.0)
+                        .unwrap_or(2.0);
+                    self.transfers
+                        .mark_active_downloads_coupon(res["taskId"].as_str(), ratio);
                 }
                 Ok(res)
             }
@@ -1006,7 +1098,10 @@ async fn upload(
     Ok((path, root_dir))
 }
 
-async fn upload_mkdir(state: &State, request: Request<Incoming>) -> quark_core::Result<(PathBuf, PathBuf)> {
+async fn upload_mkdir(
+    state: &State,
+    request: Request<Incoming>,
+) -> quark_core::Result<(PathBuf, PathBuf)> {
     let batch_id = match request.headers().get("x-qdl-batch") {
         Some(raw) => raw
             .to_str()
@@ -1052,7 +1147,10 @@ async fn download(state: &State, query: &str, head_only: bool) -> Reply {
         Ok(p) => p,
         Err(_) => {
             if let Ok(task) = state.transfers.task_status(id) {
-                if task["kind"] == "download" && task["status"] == "done" && task["accountMatch"] == false {
+                if task["kind"] == "download"
+                    && task["status"] == "done"
+                    && task["accountMatch"] == false
+                {
                     return failure(
                         StatusCode::FORBIDDEN,
                         "ACCOUNT_MISMATCH",
@@ -1129,14 +1227,19 @@ mod tests {
         #[allow(clippy::default_constructed_unit_structs)]
         let hub = HubClient::new(core.clone(), HubConfig::from_env_or_default()).unwrap();
         let agent = AgentModule::new(core.clone(), transfers.clone());
-        let features = FeatureSettings::new(core.clone(), agent.clone(), quark_core::diagnostics::Surface::Web);
+        let features = FeatureSettings::new(
+            core.clone(),
+            agent.clone(),
+            quark_core::diagnostics::Surface::Web,
+        );
         let lock_path = dir.join("test.lock");
         let lock = std::fs::File::create(lock_path).unwrap();
         Arc::new(State {
             core,
             transfers,
             hub,
-            agent, features,
+            agent,
+            features,
             key: "0".repeat(64),
             session: "1".repeat(64),
             uploads: dir.join("uploads"),
@@ -1177,23 +1280,43 @@ mod tests {
     async fn web_profile_info_ai_lifecycle_and_error_hints_work() {
         let dir = TempDir::new();
         let state = test_state(dir.path());
-        let info = state.clone().call("app.profileInfo", Value::Null).await.unwrap();
+        let info = state
+            .clone()
+            .call("app.profileInfo", Value::Null)
+            .await
+            .unwrap();
         assert_eq!(info["active"], dir.path().to_string_lossy().as_ref());
         assert_eq!(info["path"], dir.path().to_string_lossy().as_ref());
         assert_eq!(info["managed"], false);
 
-        let blocked = state.clone().call("agent.enable", Value::Null).await.unwrap_err();
+        let blocked = state
+            .clone()
+            .call("agent.enable", Value::Null)
+            .await
+            .unwrap_err();
         assert_eq!(blocked.code, "FORBIDDEN");
-        let inactive = state.clone().call("chat.send", json!({"text":"hi"})).await.unwrap_err();
-        assert_eq!(inactive.code,"FEATURE_DISABLED");
-        state.clone().call("settings.set", json!({"aiBetaEnabled": true})).await.unwrap();
+        let inactive = state
+            .clone()
+            .call("chat.send", json!({"text":"hi"}))
+            .await
+            .unwrap_err();
+        assert_eq!(inactive.code, "FEATURE_DISABLED");
+        state
+            .clone()
+            .call("settings.set", json!({"aiBetaEnabled": true}))
+            .await
+            .unwrap();
 
         let err = state
             .clone()
             .call("chat.send", json!({ "text": "hi" }))
             .await
             .unwrap_err();
-        assert!(err.message.contains("提示："), "S11: Web 端不得丢失 hint: {}", err.message);
+        assert!(
+            err.message.contains("提示："),
+            "S11: Web 端不得丢失 hint: {}",
+            err.message
+        );
 
         let orphan = state.uploads.join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir_all(&orphan).unwrap();

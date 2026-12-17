@@ -45,3 +45,34 @@ regressions rather than production RSS claims.
 The 1/2/4-file measurement therefore provides the requested
 single-file multi-Range baseline. The engine limits the combined file and
 segment connection budget to 16 and keeps per-connection buffers bounded.
+
+## Queue persistence scaling
+
+Recorded with the ignored `benchmark_queue_persistence_scaling` test through
+`scripts/bench-queue-persistence.ps1` on Windows x64:
+
+| Tasks | Queue JSON | One fsync write | 20 refreshes | Reopen/load | Private delta |
+|---:|---:|---:|---:|---:|---:|
+| 1,000 | 314 KiB | 11 ms | 147 ms | 5 ms | 0.70 MiB |
+| 5,000 | 1.54 MiB | 38 ms | 648 ms | 28 ms | 5.86 MiB |
+| 10,000 | 3.08 MiB | 69 ms | 1.28 s | 56 ms | 11.38 MiB |
+
+Progress persistence is coalesced and per-task checkpoints remain sidecars.
+Even at 10,000 tasks the measured full-queue refresh stays below 65 ms and does
+not justify a database migration. No SQLite WAL migration is made without new
+evidence of a bottleneck; corruption, failed-write and legacy-profile tests
+remain in place.
+
+## Large resumed-file verification
+
+`scripts/bench-resume-verification.ps1 -MiB 4096` uses a 4 GiB synthetic file,
+scans the 3 GiB prefix while writing the remaining 1 GiB, then continues the
+same MD5 state across the suffix:
+
+- full post-download scan: 45,664 ms;
+- overlapped prefix scan + remaining write + suffix continuation: 45,759 ms;
+- verified bytes: 4,294,967,296; full MD5, no sampling.
+
+The saturated loopback/disk benchmark shows no throughput regression. Its
+purpose is to keep verification off the critical network wait and expose
+progress; it is not a public-CDN speed claim.

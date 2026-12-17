@@ -11,9 +11,7 @@
 //! - 未知数值状态不解释为成功。
 
 use crate::config::ScopeSnapshot;
-use crate::policy::{
-    matches_remote_scope, AgentError, AgentToolError, LocalRoot, ROOT_FID,
-};
+use crate::policy::{matches_remote_scope, AgentError, AgentToolError, LocalRoot, ROOT_FID};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -36,8 +34,7 @@ pub const RECENT_MAX: usize = 500;
 // ---------------------------------------------------------------------------
 
 /// boxed future 别名（宿主业务调用异步化）。
-pub type DepsFuture<'a, T> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+pub type DepsFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 /// 工具层对业务能力的最小依赖（由 host 实现）。
 pub trait HostDeps: Send + Sync {
@@ -95,9 +92,14 @@ impl ToolShared {
     }
 
     fn remember(&self, fid: &str, parent_fid: &str, name: &str, dir: bool) {
-        let mut map = self.recent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut map = self
+            .recent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = crate::journal::now_ms();
-        let seq = self.recent_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let seq = self
+            .recent_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // 新增 key 且已满：先清过期，再按插入序淘汰最旧（更新已有 key 不触发淘汰）。
         if !map.contains_key(fid) && map.len() >= RECENT_MAX {
             map.retain(|_, v| now - v.at <= RECENT_TTL_MS);
@@ -120,12 +122,21 @@ impl ToolShared {
         };
         map.insert(
             fid.to_string(),
-            RecentObject { parent_fid: parent_fid.into(), name: name.into(), dir, at: now, seq },
+            RecentObject {
+                parent_fid: parent_fid.into(),
+                name: name.into(),
+                dir,
+                at: now,
+                seq,
+            },
         );
     }
 
     fn recall(&self, fid: &str) -> Option<RecentObject> {
-        let mut map = self.recent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut map = self
+            .recent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = crate::journal::now_ms();
         match map.get(fid) {
             Some(v) if now - v.at <= RECENT_TTL_MS => Some(v.clone()),
@@ -138,11 +149,19 @@ impl ToolShared {
     }
 
     pub fn forget_all(&self) {
-        self.recent.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.recent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// 注册暂存上传目录（A07/A08）：仅当任务全部完成或被移除时回收；失败/取消期间保留以便重试。
-    pub fn register_staged(self: &Arc<Self>, deps: Arc<dyn HostDeps>, task_ids: Vec<String>, dir: PathBuf) {
+    pub fn register_staged(
+        self: &Arc<Self>,
+        deps: Arc<dyn HostDeps>,
+        task_ids: Vec<String>,
+        dir: PathBuf,
+    ) {
         let valid_dir = dir
             .parent()
             .and_then(|p| p.file_name())
@@ -151,7 +170,10 @@ impl ToolShared {
             return;
         }
         {
-            let mut list = self.staged.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut list = self
+                .staged
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             list.push(StagedEntry { task_ids, dir });
         }
         if tokio::runtime::Handle::try_current().is_err() {
@@ -357,7 +379,11 @@ fn extract_remote_ref(task: &Value) -> Option<&str> {
         .or_else(|| task.get("pdir_fid"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .or_else(|| task.get("fid").and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            task.get("fid")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        })
 }
 
 impl Default for ToolShared {
@@ -371,12 +397,15 @@ impl Default for ToolShared {
 // ---------------------------------------------------------------------------
 
 pub fn require_string(v: &Value, label: &str, trim: bool) -> Result<String, AgentToolError> {
-    let s = v
-        .as_str()
-        .ok_or_else(|| AgentToolError::new(AgentError::InvalidArg, format!("{label}必须是字符串")))?;
+    let s = v.as_str().ok_or_else(|| {
+        AgentToolError::new(AgentError::InvalidArg, format!("{label}必须是字符串"))
+    })?;
     let out = if trim { s.trim() } else { s };
     if out.is_empty() {
-        return Err(AgentToolError::new(AgentError::InvalidArg, format!("{label}不能为空")));
+        return Err(AgentToolError::new(
+            AgentError::InvalidArg,
+            format!("{label}不能为空"),
+        ));
     }
     Ok(out.to_string())
 }
@@ -392,7 +421,10 @@ pub fn optional_string(v: &Value, label: &str) -> Result<Option<String>, AgentTo
         }
         return Ok(Some(t.to_string()));
     }
-    Err(AgentToolError::new(AgentError::InvalidArg, format!("{label}必须是字符串")))
+    Err(AgentToolError::new(
+        AgentError::InvalidArg,
+        format!("{label}必须是字符串"),
+    ))
 }
 
 pub fn clamp_int(v: &Value, min: i64, max: i64, fallback: i64) -> i64 {
@@ -424,21 +456,31 @@ pub struct ToolEnv {
 }
 
 impl ToolEnv {
-    async fn transfer_call(&self,method:&str,params:&Value)->Result<Value,AgentToolError> {
-        let mut bound=if params.is_object(){params.clone()}else{json!({})};
-        bound["_expectedSessionGeneration"]=json!(self.generation);
-        self.deps.transfer_call(method,&bound).await
+    async fn transfer_call(&self, method: &str, params: &Value) -> Result<Value, AgentToolError> {
+        let mut bound = if params.is_object() {
+            params.clone()
+        } else {
+            json!({})
+        };
+        bound["_expectedSessionGeneration"] = json!(self.generation);
+        self.deps.transfer_call(method, &bound).await
     }
     pub fn local_roots(&self) -> Vec<LocalRoot> {
         let mut roots: Vec<LocalRoot> = self
             .scope
             .local_write_roots
             .iter()
-            .map(|p| LocalRoot { path: PathBuf::from(p), access: "rw" })
+            .map(|p| LocalRoot {
+                path: PathBuf::from(p),
+                access: "rw",
+            })
             .collect();
         for p in &self.scope.local_read_roots {
             if !self.scope.local_write_roots.contains(p) {
-                roots.push(LocalRoot { path: PathBuf::from(p), access: "r" });
+                roots.push(LocalRoot {
+                    path: PathBuf::from(p),
+                    access: "r",
+                });
             }
         }
         roots
@@ -462,7 +504,9 @@ impl ToolEnv {
                 AgentError::ReadOnly,
                 "当前未开启 Agent 删除权限，不能将网盘文件移入回收站",
             )
-            .with_hint("如需允许 Agent 删除，请在客户端「设置 → Agent 接入」中开启「允许移入回收站」"));
+            .with_hint(
+                "如需允许 Agent 删除，请在客户端「设置 → Agent 接入」中开启「允许移入回收站」",
+            ));
         }
         Ok(())
     }
@@ -474,8 +518,10 @@ impl ToolEnv {
             return Err(AgentToolError::new(AgentError::InvalidArg, "fid 不能为空"));
         }
         if self.scope.remote_roots.is_empty() {
-            return Err(AgentToolError::new(AgentError::OutOfScope, "尚未授权任何网盘目录")
-                .with_hint("请在客户端「设置 → Agent 接入」添加授权目录"));
+            return Err(
+                AgentToolError::new(AgentError::OutOfScope, "尚未授权任何网盘目录")
+                    .with_hint("请在客户端「设置 → Agent 接入」添加授权目录"),
+            );
         }
         if self.scope.remote_roots.iter().any(|r| r == id) {
             return Ok(id.to_string());
@@ -487,10 +533,18 @@ impl ToolEnv {
                 break;
             }
             let info = self.safe_info(&current).await?;
-            if info["_approximate"]==true {
-                return Err(AgentToolError::new(AgentError::OutOfScope,"无法从服务端确认当前归属，近似记录不能授予权限").with_hint("请稍后重试，或用官方客户端核对目录归属"));
+            if info["_approximate"] == true {
+                return Err(AgentToolError::new(
+                    AgentError::OutOfScope,
+                    "无法从服务端确认当前归属，近似记录不能授予权限",
+                )
+                .with_hint("请稍后重试，或用官方客户端核对目录归属"));
             }
-            let parent = info.get("pdirFid").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let parent = info
+                .get("pdirFid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             if parent.is_empty() || parent == current {
                 break;
             }
@@ -499,10 +553,10 @@ impl ToolEnv {
             }
             current = parent;
         }
-        Err(AgentToolError::new(AgentError::OutOfScope, "该目录不在授权范围内").with_hint(format!(
-            "已授权：{}",
-            self.scope.remote_roots.join(", ")
-        )))
+        Err(
+            AgentToolError::new(AgentError::OutOfScope, "该目录不在授权范围内")
+                .with_hint(format!("已授权：{}", self.scope.remote_roots.join(", "))),
+        )
     }
 
     /// 多 fid 批量范围校验（共享 cache）。
@@ -521,36 +575,51 @@ impl ToolEnv {
                 "updatedAt": 0, "createdAt": 0, "category": 0, "ext": "", "pdirFid": "",
             }));
         }
-        if let Some(cached) = self.info_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(fid) {
+        if let Some(cached) = self
+            .info_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(fid)
+        {
             return Ok(cached.clone());
         }
         let mut last_err: Option<AgentToolError> = None;
         for attempt in 0..3u32 {
             match self
                 .deps
-                .core_call(self.generation, "fs.info", &json!({ "fid": fid })).await
+                .core_call(self.generation, "fs.info", &json!({ "fid": fid }))
+                .await
             {
                 Ok(env) => {
                     // quark-core returns a FileItem directly; the historical qck host
                     // wraps it in {item}. Accept both, but never trust another fid.
-                    let item=env.get("item").unwrap_or(&env);
-                    if item["fid"].as_str()==Some(fid) {
-                        self.info_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(fid.to_string(), item.clone());
+                    let item = env.get("item").unwrap_or(&env);
+                    if item["fid"].as_str() == Some(fid) {
+                        self.info_cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(fid.to_string(), item.clone());
                         return Ok(item.clone());
                     }
                     // 形状异常按 transient 处理
-                    last_err = Some(AgentToolError::new(AgentError::Upstream, "info 响应形状异常"));
+                    last_err = Some(AgentToolError::new(
+                        AgentError::Upstream,
+                        "info 响应形状异常",
+                    ));
                 }
                 Err(e) => {
                     // 与 qck 一致：INVALID_ARG/NOT_FOUND/SERVER（含 biz 14001/21001）都按
                     // transient 处理——服务端对刚创建/刚删除对象的 info 有收敛窗口，
                     // 14001"Bad Parameter"正是"尚未收敛"。重试耗尽后才走 recent 兜底。
                     // 删除核对不走本函数（直接查 fs.info 判终态），互不影响。
-                    let transient = matches!(e.code, AgentError::InvalidArg | AgentError::NotFound | AgentError::Upstream)
-                        || e.raw_code
-                            .as_deref()
-                            .map(|c| c == "INVALID_ARG" || c == "NOT_FOUND" || c == "SERVER")
-                            .unwrap_or(false);
+                    let transient = matches!(
+                        e.code,
+                        AgentError::InvalidArg | AgentError::NotFound | AgentError::Upstream
+                    ) || e
+                        .raw_code
+                        .as_deref()
+                        .map(|c| c == "INVALID_ARG" || c == "NOT_FOUND" || c == "SERVER")
+                        .unwrap_or(false);
                     if !transient {
                         return Err(e);
                     }
@@ -567,24 +636,42 @@ impl ToolEnv {
                 "pdirFid": rec.parent_fid, "_approximate": true,
             }));
         }
-        Err(last_err.unwrap_or_else(|| AgentToolError::new(AgentError::Upstream, "读取文件信息失败")))
+        Err(last_err
+            .unwrap_or_else(|| AgentToolError::new(AgentError::Upstream, "读取文件信息失败")))
     }
 
     /// 列目录（带 list cache key）。
-    pub async fn list_dir_page(&self, parent: &str, page: i64, size: i64, use_cache: bool) -> Result<Value, AgentToolError> {
+    pub async fn list_dir_page(
+        &self,
+        parent: &str,
+        page: i64,
+        size: i64,
+        use_cache: bool,
+    ) -> Result<Value, AgentToolError> {
         let key = format!("list:{parent}:{page}:{size}");
         if use_cache {
-            if let Some(c) = self.list_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
+            if let Some(c) = self
+                .list_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+            {
                 return Ok(c.clone());
             }
         }
-        let res = self.deps.core_call(
-            self.generation,
-            "fs.list",
-            &json!({ "pdirFid": parent, "page": page, "size": size }),
-        ).await?;
+        let res = self
+            .deps
+            .core_call(
+                self.generation,
+                "fs.list",
+                &json!({ "pdirFid": parent, "page": page, "size": size }),
+            )
+            .await?;
         if use_cache {
-            self.list_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, res.clone());
+            self.list_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, res.clone());
         }
         Ok(res)
     }
@@ -611,11 +698,15 @@ impl ToolEnv {
                     }
                 }
             }
-            if let Ok(page) = self.deps.core_call(
-                self.generation,
-                "fs.search",
-                &json!({ "keyword": name, "page": 1, "size": 50 }),
-            ).await {
+            if let Ok(page) = self
+                .deps
+                .core_call(
+                    self.generation,
+                    "fs.search",
+                    &json!({ "keyword": name, "page": 1, "size": 50 }),
+                )
+                .await
+            {
                 if let Some(list) = page.get("list").and_then(|v| v.as_array()) {
                     for x in list {
                         // 只接受 pdirFid === parent 且 dir === expect_dir 精确匹配
@@ -659,7 +750,11 @@ impl ToolEnv {
                     });
                 }
             };
-            let list = res.get("list").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let list = res
+                .get("list")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
             for x in &list {
                 let same_name = x.get("name").and_then(|v| v.as_str()) == Some(name);
                 let not_self = match exclude_fid {
@@ -674,7 +769,10 @@ impl ToolEnv {
                     });
                 }
             }
-            let has_more = res.get("hasMore").and_then(|v| v.as_bool()).unwrap_or(false);
+            let has_more = res
+                .get("hasMore")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             if !has_more {
                 return json!({ "conflict": false, "existing_fid": null, "fully_scanned": true });
             }
@@ -686,7 +784,11 @@ impl ToolEnv {
     }
 
     /// 不能把条目移动到它自己或它的子目录中（沿 pdirFid 向上）。
-    pub async fn assert_not_moving_into_itself(&self, fids: &[String], to_fid: &str) -> Result<(), AgentToolError> {
+    pub async fn assert_not_moving_into_itself(
+        &self,
+        fids: &[String],
+        to_fid: &str,
+    ) -> Result<(), AgentToolError> {
         let src: std::collections::HashSet<&String> = fids.iter().collect();
         let mut current = to_fid.to_string();
         for _ in 0..MAX_SCOPE_WALK {
@@ -723,7 +825,10 @@ impl ToolEnv {
                     let mut pending: Vec<String> = Vec::new();
                     let mut matched: Vec<Value> = Vec::new();
                     for id in ids {
-                        if let Some(t) = arr.iter().find(|t| t.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
+                        if let Some(t) = arr
+                            .iter()
+                            .find(|t| t.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+                        {
                             matched.push(t.clone());
                             let st = t.get("status").and_then(|v| v.as_str()).unwrap_or("");
                             if !["done", "error", "canceled"].contains(&st) {
@@ -801,7 +906,11 @@ impl ToolEnv {
     /// 上传完成后的兜底定位（失败静默返回 None）。
     pub async fn remember_uploaded(&self, parent_fid: &str, name: &str) -> Option<Value> {
         if let Some(found) = self.locate_child(parent_fid, name, false, 4).await {
-            let fid = found.get("fid").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let fid = found
+                .get("fid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             if !fid.is_empty() {
                 self.remember_object(&fid, parent_fid, name, false);
                 return Some(found);
@@ -831,23 +940,37 @@ pub fn scope_matches(fid: &str, ancestors: &[String], roots: &[String]) -> bool 
     matches_remote_scope(fid, ancestors, roots)
 }
 
-
 // ---------------------------------------------------------------------------
 // 工具定义与分发
 // ---------------------------------------------------------------------------
 
-use crate::registry::{ToolDef, ToolRegistry, ToolResult};
 use crate::journal::Journal;
 use crate::plans::PlanStore;
+use crate::registry::{ToolDef, ToolRegistry, ToolResult};
 use std::sync::Arc as StdArc;
 
 /// 20 个工具（19 个对齐 qck + delete_entries）。
 pub const TOOL_NAMES: [&str; 20] = [
-    "drive_status", "list_dir", "search_files", "file_info", "tree_dir",
-    "list_transfers", "read_text_file", "list_journal", "get_plan",
-    "create_folder", "rename_entry", "move_entries", "copy_entries",
-    "download_files", "upload_file", "save_text_file", "transfer_control",
-    "plan_create", "plan_execute", "delete_entries",
+    "drive_status",
+    "list_dir",
+    "search_files",
+    "file_info",
+    "tree_dir",
+    "list_transfers",
+    "read_text_file",
+    "list_journal",
+    "get_plan",
+    "create_folder",
+    "rename_entry",
+    "move_entries",
+    "copy_entries",
+    "download_files",
+    "upload_file",
+    "save_text_file",
+    "transfer_control",
+    "plan_create",
+    "plan_execute",
+    "delete_entries",
 ];
 
 fn schema(props: Value, required: &[&str]) -> Value {
@@ -870,114 +993,263 @@ pub fn tool_defs() -> Vec<ToolDef> {
         parameters: params,
         requires_write: write,
     };
-    out.push(s("登录态、容量与 Agent 授权范围概览。", schema(json!({}), &[]), false, "drive_status"));
-    out.push(s("分页列出网盘目录内容。", schema(json!({
-        "pdir_fid": {"type": "string", "description": "目录 fid，省略用第一个授权根"},
-        "page": {"type": "integer", "minimum": 1},
-        "size": {"type": "integer", "minimum": 1, "maximum": 200},
-        "cat": {"type": "string"}
-    }), &[]), false, "list_dir"));
-    out.push(s("按名称搜索网盘文件。", schema(json!({
-        "keyword": {"type": "string"},
-        "page": {"type": "integer", "minimum": 1},
-        "size": {"type": "integer", "minimum": 1, "maximum": 200},
-        "cat": {"type": "string"},
-        "only_in_scope": {"type": "boolean"}
-    }), &["keyword"]), false, "search_files"));
-    out.push(s("读取单个文件或目录的元数据。", schema(json!({
-        "fid": {"type": "string"}
-    }), &["fid"]), false, "file_info"));
-    out.push(s("递归枚举目录树（盘点用，有上限）。", schema(json!({
-        "root_fid": {"type": "string"},
-        "max_depth": {"type": "integer", "minimum": 1, "maximum": 8},
-        "max_entries": {"type": "integer", "minimum": 1, "maximum": 2000},
-        "include_dirs": {"type": "boolean"}
-    }), &[]), false, "tree_dir"));
-    out.push(s("查询传输队列（含 GUI 发起的任务）。", schema(json!({
-        "task_ids": {"type": "array", "items": {"type": "string"}},
-        "kind": {"type": "string"},
-        "status": {"type": "string"},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 200}
-    }), &[]), false, "list_transfers"));
-    out.push(s("读取文本文件正文（下载到本地授权目录后读取）。", schema(json!({
-        "fid": {"type": "string"},
-        "path": {"type": "string"},
-        "offset": {"type": "integer", "minimum": 0},
-        "max_bytes": {"type": "integer", "minimum": 1, "maximum": 262144},
-        "download_if_missing": {"type": "boolean"},
-        "timeout_ms": {"type": "integer"}
-    }), &[]), false, "read_text_file"));
-    out.push(s("查询操作记录（已脱敏）。", schema(json!({
-        "limit": {"type": "integer", "minimum": 1, "maximum": 100},
-        "tool": {"type": "string"},
-        "since": {"type": "integer"}
-    }), &[]), false, "list_journal"));
-    out.push(s("读取整理计划内容（支持 offset/limit 分页读取）。", schema(json!({
-        "plan_id": {"type": "string"},
-        "offset": {"type": "integer", "minimum": 0},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 200}
-    }), &["plan_id"]), false, "get_plan"));
-    out.push(s("新建文件夹（需授权目录内可写）。", schema(json!({
-        "parent_fid": {"type": "string"},
-        "name": {"type": "string"}
-    }), &["name"]), true, "create_folder"));
-    out.push(s("重命名文件或文件夹（含冲突预检与 dry_run）。", schema(json!({
-        "fid": {"type": "string"},
-        "name": {"type": "string"},
-        "dry_run": {"type": "boolean"},
-        "allow_conflict": {"type": "boolean"}
-    }), &["fid", "name"]), true, "rename_entry"));
-    out.push(s("移动条目（拒绝移入自身子目录）。", schema(json!({
-        "fids": {"type": "array", "items": {"type": "string"}},
-        "to_fid": {"type": "string"},
-        "allow_conflict": {"type": "boolean"}
-    }), &["fids", "to_fid"]), true, "move_entries"));
-    out.push(s("复制条目（服务端异步）。", schema(json!({
-        "fids": {"type": "array", "items": {"type": "string"}},
-        "to_fid": {"type": "string"},
-        "allow_conflict": {"type": "boolean"}
-    }), &["fids", "to_fid"]), true, "copy_entries"));
-    out.push(s("下载网盘文件到本地授权目录。", schema(json!({
-        "fids": {"type": "array", "items": {"type": "string"}},
-        "local_dir": {"type": "string"},
-        "wait": {"type": "boolean"},
-        "timeout_ms": {"type": "integer"}
-    }), &["fids"]), true, "download_files"));
-    out.push(s("上传本地文件到网盘目录。", schema(json!({
-        "local_path": {"type": "string"},
-        "pdir_fid": {"type": "string"},
-        "name": {"type": "string"},
-        "wait": {"type": "boolean"},
-        "timeout_ms": {"type": "integer"}
-    }), &["local_path"]), true, "upload_file"));
-    out.push(s("把文本另存为网盘新文件（不覆盖原文件）。", schema(json!({
-        "pdir_fid": {"type": "string"},
-        "name": {"type": "string"},
-        "text": {"type": "string"},
-        "verify": {"type": "boolean"},
-        "wait": {"type": "boolean"},
-        "timeout_ms": {"type": "integer"}
-    }), &["name", "text"]), true, "save_text_file"));
-    out.push(s("暂停/继续/重试/取消传输任务（四种动作都需写权限）。", schema(json!({
-        "task_id": {"type": "string"},
-        "action": {"type": "string", "enum": ["pause", "resume", "retry", "cancel"]}
-    }), &["task_id", "action"]), true, "transfer_control"));
-    out.push(s("生成整理计划（只读扫描，执行需用户确认授权）。", schema(json!({
-        "root_fid": {"type": "string"},
-        "by": {"type": "string", "enum": ["ext", "category", "modified_month"]},
-        "target_parent_fid": {"type": "string"},
-        "ext_groups": {"type": "object"},
-        "max_depth": {"type": "integer", "minimum": 1, "maximum": 8},
-        "max_entries": {"type": "integer", "minimum": 1, "maximum": 2000},
-        "include_subdirs": {"type": "boolean"}
-    }), &[]), false, "plan_create"));
-    out.push(s("执行已确认授权（revision + content_hash）的计划。", schema(json!({
-        "plan_id": {"type": "string"},
-        "revision": {"type": "integer"},
-        "content_hash": {"type": "string"},
-        "stop_on_error": {"type": "boolean"},
-        "allow_conflict": {"type": "boolean"}
-    }), &["plan_id", "revision", "content_hash"]), true, "plan_execute"));
+    out.push(s(
+        "登录态、容量与 Agent 授权范围概览。",
+        schema(json!({}), &[]),
+        false,
+        "drive_status",
+    ));
+    out.push(s(
+        "分页列出网盘目录内容。",
+        schema(
+            json!({
+                "pdir_fid": {"type": "string", "description": "目录 fid，省略用第一个授权根"},
+                "page": {"type": "integer", "minimum": 1},
+                "size": {"type": "integer", "minimum": 1, "maximum": 200},
+                "cat": {"type": "string"}
+            }),
+            &[],
+        ),
+        false,
+        "list_dir",
+    ));
+    out.push(s(
+        "按名称搜索网盘文件。",
+        schema(
+            json!({
+                "keyword": {"type": "string"},
+                "page": {"type": "integer", "minimum": 1},
+                "size": {"type": "integer", "minimum": 1, "maximum": 200},
+                "cat": {"type": "string"},
+                "only_in_scope": {"type": "boolean"}
+            }),
+            &["keyword"],
+        ),
+        false,
+        "search_files",
+    ));
+    out.push(s(
+        "读取单个文件或目录的元数据。",
+        schema(
+            json!({
+                "fid": {"type": "string"}
+            }),
+            &["fid"],
+        ),
+        false,
+        "file_info",
+    ));
+    out.push(s(
+        "递归枚举目录树（盘点用，有上限）。",
+        schema(
+            json!({
+                "root_fid": {"type": "string"},
+                "max_depth": {"type": "integer", "minimum": 1, "maximum": 8},
+                "max_entries": {"type": "integer", "minimum": 1, "maximum": 2000},
+                "include_dirs": {"type": "boolean"}
+            }),
+            &[],
+        ),
+        false,
+        "tree_dir",
+    ));
+    out.push(s(
+        "查询传输队列（含 GUI 发起的任务）。",
+        schema(
+            json!({
+                "task_ids": {"type": "array", "items": {"type": "string"}},
+                "kind": {"type": "string"},
+                "status": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200}
+            }),
+            &[],
+        ),
+        false,
+        "list_transfers",
+    ));
+    out.push(s(
+        "读取文本文件正文（下载到本地授权目录后读取）。",
+        schema(
+            json!({
+                "fid": {"type": "string"},
+                "path": {"type": "string"},
+                "offset": {"type": "integer", "minimum": 0},
+                "max_bytes": {"type": "integer", "minimum": 1, "maximum": 262144},
+                "download_if_missing": {"type": "boolean"},
+                "timeout_ms": {"type": "integer"}
+            }),
+            &[],
+        ),
+        false,
+        "read_text_file",
+    ));
+    out.push(s(
+        "查询操作记录（已脱敏）。",
+        schema(
+            json!({
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                "tool": {"type": "string"},
+                "since": {"type": "integer"}
+            }),
+            &[],
+        ),
+        false,
+        "list_journal",
+    ));
+    out.push(s(
+        "读取整理计划内容（支持 offset/limit 分页读取）。",
+        schema(
+            json!({
+                "plan_id": {"type": "string"},
+                "offset": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200}
+            }),
+            &["plan_id"],
+        ),
+        false,
+        "get_plan",
+    ));
+    out.push(s(
+        "新建文件夹（需授权目录内可写）。",
+        schema(
+            json!({
+                "parent_fid": {"type": "string"},
+                "name": {"type": "string"}
+            }),
+            &["name"],
+        ),
+        true,
+        "create_folder",
+    ));
+    out.push(s(
+        "重命名文件或文件夹（含冲突预检与 dry_run）。",
+        schema(
+            json!({
+                "fid": {"type": "string"},
+                "name": {"type": "string"},
+                "dry_run": {"type": "boolean"},
+                "allow_conflict": {"type": "boolean"}
+            }),
+            &["fid", "name"],
+        ),
+        true,
+        "rename_entry",
+    ));
+    out.push(s(
+        "移动条目（拒绝移入自身子目录）。",
+        schema(
+            json!({
+                "fids": {"type": "array", "items": {"type": "string"}},
+                "to_fid": {"type": "string"},
+                "allow_conflict": {"type": "boolean"}
+            }),
+            &["fids", "to_fid"],
+        ),
+        true,
+        "move_entries",
+    ));
+    out.push(s(
+        "复制条目（服务端异步）。",
+        schema(
+            json!({
+                "fids": {"type": "array", "items": {"type": "string"}},
+                "to_fid": {"type": "string"},
+                "allow_conflict": {"type": "boolean"}
+            }),
+            &["fids", "to_fid"],
+        ),
+        true,
+        "copy_entries",
+    ));
+    out.push(s(
+        "下载网盘文件到本地授权目录。",
+        schema(
+            json!({
+                "fids": {"type": "array", "items": {"type": "string"}},
+                "local_dir": {"type": "string"},
+                "wait": {"type": "boolean"},
+                "timeout_ms": {"type": "integer"}
+            }),
+            &["fids"],
+        ),
+        true,
+        "download_files",
+    ));
+    out.push(s(
+        "上传本地文件到网盘目录。",
+        schema(
+            json!({
+                "local_path": {"type": "string"},
+                "pdir_fid": {"type": "string"},
+                "name": {"type": "string"},
+                "wait": {"type": "boolean"},
+                "timeout_ms": {"type": "integer"}
+            }),
+            &["local_path"],
+        ),
+        true,
+        "upload_file",
+    ));
+    out.push(s(
+        "把文本另存为网盘新文件（不覆盖原文件）。",
+        schema(
+            json!({
+                "pdir_fid": {"type": "string"},
+                "name": {"type": "string"},
+                "text": {"type": "string"},
+                "verify": {"type": "boolean"},
+                "wait": {"type": "boolean"},
+                "timeout_ms": {"type": "integer"}
+            }),
+            &["name", "text"],
+        ),
+        true,
+        "save_text_file",
+    ));
+    out.push(s(
+        "暂停/继续/重试/取消传输任务（四种动作都需写权限）。",
+        schema(
+            json!({
+                "task_id": {"type": "string"},
+                "action": {"type": "string", "enum": ["pause", "resume", "retry", "cancel"]}
+            }),
+            &["task_id", "action"],
+        ),
+        true,
+        "transfer_control",
+    ));
+    out.push(s(
+        "生成整理计划（只读扫描，执行需用户确认授权）。",
+        schema(
+            json!({
+                "root_fid": {"type": "string"},
+                "by": {"type": "string", "enum": ["ext", "category", "modified_month"]},
+                "target_parent_fid": {"type": "string"},
+                "ext_groups": {"type": "object"},
+                "max_depth": {"type": "integer", "minimum": 1, "maximum": 8},
+                "max_entries": {"type": "integer", "minimum": 1, "maximum": 2000},
+                "include_subdirs": {"type": "boolean"}
+            }),
+            &[],
+        ),
+        false,
+        "plan_create",
+    ));
+    out.push(s(
+        "执行已确认授权（revision + content_hash）的计划。",
+        schema(
+            json!({
+                "plan_id": {"type": "string"},
+                "revision": {"type": "integer"},
+                "content_hash": {"type": "string"},
+                "stop_on_error": {"type": "boolean"},
+                "allow_conflict": {"type": "boolean"}
+            }),
+            &["plan_id", "revision", "content_hash"],
+        ),
+        true,
+        "plan_execute",
+    ));
     out.push(s("把网盘文件/文件夹移入回收站（可恢复）。需先 dry_run 确认目标，再带 confirm_names 执行。", schema(json!({
         "fids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 50},
         "dry_run": {"type": "boolean"},
@@ -1000,7 +1272,12 @@ impl QuarkTools {
         journal: StdArc<Journal>,
         plans: StdArc<PlanStore>,
     ) -> Self {
-        Self { deps, shared: StdArc::new(ToolShared::new()), journal, plans }
+        Self {
+            deps,
+            shared: StdArc::new(ToolShared::new()),
+            journal,
+            plans,
+        }
     }
 
     fn env(&self, ctx: &crate::registry::ToolContext) -> ToolEnv {
@@ -1025,7 +1302,12 @@ impl QuarkTools {
         self.dispatch(&env, name, args).await
     }
 
-    async fn dispatch(&self, env: &ToolEnv, name: &str, args: &Value) -> Result<Value, AgentToolError> {
+    async fn dispatch(
+        &self,
+        env: &ToolEnv,
+        name: &str,
+        args: &Value,
+    ) -> Result<Value, AgentToolError> {
         if !args.is_object() && !args.is_null() {
             return Err(AgentToolError::new(
                 AgentError::InvalidArg,
@@ -1054,7 +1336,10 @@ impl QuarkTools {
             "plan_create" => self.tool_plan_create(env, args, &a).await,
             "plan_execute" => self.tool_plan_execute(env, &a).await,
             "delete_entries" => self.tool_delete_entries(env, args, &a).await,
-            _ => Err(AgentToolError::new(AgentError::InvalidArg, format!("未知工具：{name}"))),
+            _ => Err(AgentToolError::new(
+                AgentError::InvalidArg,
+                format!("未知工具：{name}"),
+            )),
         }
     }
 }
@@ -1078,11 +1363,21 @@ impl QuarkTools {
     // ---------------- 只读工具 ----------------
 
     async fn tool_drive_status(&self, env: &ToolEnv) -> Result<Value, AgentToolError> {
-        let status = env.deps.core_call(env.generation, "auth.status", &Value::Null).await?;
-        let logged_in = status.get("loggedIn").and_then(|v| v.as_bool()).unwrap_or(false);
+        let status = env
+            .deps
+            .core_call(env.generation, "auth.status", &Value::Null)
+            .await?;
+        let logged_in = status
+            .get("loggedIn")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let mut quota = json!({"total": -1, "used": -1, "free": -1});
         if logged_in {
-            if let Ok(q) = env.deps.core_call(env.generation, "auth.quota", &Value::Null).await {
+            if let Ok(q) = env
+                .deps
+                .core_call(env.generation, "auth.quota", &Value::Null)
+                .await
+            {
                 quota = json!({
                     "total": q.get("total").cloned().unwrap_or(json!(-1)),
                     "used": q.get("used").cloned().unwrap_or(json!(-1)),
@@ -1111,17 +1406,20 @@ impl QuarkTools {
     }
 
     fn first_remote_root(env: &ToolEnv) -> Result<String, AgentToolError> {
-        env.scope
-            .remote_roots
-            .first()
-            .cloned()
-            .ok_or_else(|| AgentToolError::new(AgentError::OutOfScope, "尚未授权任何网盘目录")
-                .with_hint("请在客户端「设置 → Agent 接入」添加授权目录"))
+        env.scope.remote_roots.first().cloned().ok_or_else(|| {
+            AgentToolError::new(AgentError::OutOfScope, "尚未授权任何网盘目录")
+                .with_hint("请在客户端「设置 → Agent 接入」添加授权目录")
+        })
     }
 
-    async fn tool_list_dir(&self, env: &ToolEnv, _args: &Value, a: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value, AgentToolError> {
-        let parent = optional_string(&a("pdir_fid"), "pdir_fid")?
-            .unwrap_or(Self::first_remote_root(env)?);
+    async fn tool_list_dir(
+        &self,
+        env: &ToolEnv,
+        _args: &Value,
+        a: &(dyn Fn(&str) -> Value + Sync),
+    ) -> Result<Value, AgentToolError> {
+        let parent =
+            optional_string(&a("pdir_fid"), "pdir_fid")?.unwrap_or(Self::first_remote_root(env)?);
         let page = clamp_int(&a("page"), 1, 100_000, 1);
         let requested_size = clamp_int(&a("size"), 1, 100_000, 100);
         let size = requested_size.min(MAX_PAGE_SIZE);
@@ -1130,7 +1428,10 @@ impl QuarkTools {
             params["cat"] = json!(cat);
         }
         env.assert_remote_in_scope(&parent).await?;
-        let res = env.deps.core_call(env.generation, "fs.list", &params).await?;
+        let res = env
+            .deps
+            .core_call(env.generation, "fs.list", &params)
+            .await?;
         let mut out = json!({
             "pdir_fid": parent,
             "list": res.get("list").cloned().unwrap_or(json!([])),
@@ -1148,10 +1449,17 @@ impl QuarkTools {
         Ok(out)
     }
 
-    async fn tool_search_files(&self, env: &ToolEnv, _args: &Value, a: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value, AgentToolError> {
+    async fn tool_search_files(
+        &self,
+        env: &ToolEnv,
+        _args: &Value,
+        a: &(dyn Fn(&str) -> Value + Sync),
+    ) -> Result<Value, AgentToolError> {
         if env.scope.remote_roots.is_empty() {
-            return Err(AgentToolError::new(AgentError::OutOfScope, "尚未授权任何网盘目录")
-                .with_hint("请在客户端「设置 → Agent 接入」添加授权目录"));
+            return Err(
+                AgentToolError::new(AgentError::OutOfScope, "尚未授权任何网盘目录")
+                    .with_hint("请在客户端「设置 → Agent 接入」添加授权目录"),
+            );
         }
         let keyword = require_string(&a("keyword"), "keyword", true)?;
         let page = clamp_int(&a("page"), 1, 100_000, 1);
@@ -1161,8 +1469,15 @@ impl QuarkTools {
         if let Some(cat) = optional_string(&a("cat"), "cat")? {
             params["cat"] = json!(cat);
         }
-        let res = env.deps.core_call(env.generation, "fs.search", &params).await?;
-        let mut list = res.get("list").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let res = env
+            .deps
+            .core_call(env.generation, "fs.search", &params)
+            .await?;
+        let mut list = res
+            .get("list")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
         // 强制按授权范围过滤（不允许调用方通过 only_in_scope=false 绕过作用域读取未授权目录文件名）。
         let mut kept = Vec::new();
         let mut skipped_out_of_scope = 0usize;
@@ -1181,7 +1496,10 @@ impl QuarkTools {
                 Err(_) => scope_check_errors += 1,
             }
         }
-        let has_more = res.get("hasMore").and_then(|v| v.as_bool()).unwrap_or(false);
+        let has_more = res
+            .get("hasMore")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let total: i64 = if page == 1 && !has_more && scope_check_errors == 0 {
             kept.len() as i64
         } else {
@@ -1214,16 +1532,25 @@ impl QuarkTools {
         }))
     }
 
-    async fn tool_file_info(&self, env: &ToolEnv, a: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value, AgentToolError> {
+    async fn tool_file_info(
+        &self,
+        env: &ToolEnv,
+        a: &(dyn Fn(&str) -> Value + Sync),
+    ) -> Result<Value, AgentToolError> {
         let fid = require_string(&a("fid"), "fid", true)?;
         env.assert_remote_in_scope(&fid).await?;
         let item = env.safe_info(&fid).await?;
         Ok(json!({ "item": item }))
     }
 
-    async fn tool_tree_dir(&self, env: &ToolEnv, _args: &Value, a: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value, AgentToolError> {
-        let root = optional_string(&a("root_fid"), "root_fid")?
-            .unwrap_or(Self::first_remote_root(env)?);
+    async fn tool_tree_dir(
+        &self,
+        env: &ToolEnv,
+        _args: &Value,
+        a: &(dyn Fn(&str) -> Value + Sync),
+    ) -> Result<Value, AgentToolError> {
+        let root =
+            optional_string(&a("root_fid"), "root_fid")?.unwrap_or(Self::first_remote_root(env)?);
         let max_depth = clamp_int(&a("max_depth"), 1, MAX_TREE_DEPTH, 3);
         let max_entries = clamp_int(&a("max_entries"), 1, MAX_TREE_ENTRIES as i64, 500) as usize;
         let include_dirs = a("include_dirs").as_bool().unwrap_or(false);
@@ -1236,7 +1563,8 @@ impl QuarkTools {
         let mut truncated = false;
         // dir_scan 与结果条目上限独立：1500 个空目录也不能绕过 1508 次列表请求的上限（规格实测）。
         let max_dir_scan = max_entries;
-        let mut queue: std::collections::VecDeque<(String, i64, String)> = std::collections::VecDeque::new();
+        let mut queue: std::collections::VecDeque<(String, i64, String)> =
+            std::collections::VecDeque::new();
         queue.push_back((root.clone(), 0, String::new()));
         visited.insert(root.clone());
         'outer: while let Some((fid, depth, trail)) = queue.pop_front() {
@@ -1253,7 +1581,11 @@ impl QuarkTools {
                         return Err(e);
                     }
                 };
-                let list = res.get("list").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                let list = res
+                    .get("list")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
                 for item in &list {
                     let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
                     let is_dir = item.get("dir").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1274,7 +1606,11 @@ impl QuarkTools {
                                 break 'outer;
                             }
                         }
-                        let child = item.get("fid").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let child = item
+                            .get("fid")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
                         if depth + 1 < max_depth {
                             if !child.is_empty() && visited.insert(child.clone()) {
                                 queue.push_back((child, depth + 1, rel));
@@ -1296,7 +1632,10 @@ impl QuarkTools {
                         }
                     }
                 }
-                let has_more = res.get("hasMore").and_then(|v| v.as_bool()).unwrap_or(false);
+                let has_more = res
+                    .get("hasMore")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 if !has_more {
                     break;
                 }
@@ -1326,9 +1665,16 @@ impl QuarkTools {
         }))
     }
 
-    async fn tool_list_transfers(&self, env: &ToolEnv, _args: &Value, a: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value, AgentToolError> {
+    async fn tool_list_transfers(
+        &self,
+        env: &ToolEnv,
+        _args: &Value,
+        a: &(dyn Fn(&str) -> Value + Sync),
+    ) -> Result<Value, AgentToolError> {
         let ids: Option<Vec<String>> = a("task_ids").as_array().map(|arr| {
-            arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
         });
         let kind = optional_string(&a("kind"), "kind")?;
         let status = optional_string(&a("status"), "status")?;
@@ -1338,7 +1684,10 @@ impl QuarkTools {
         let mut filtered: Vec<Value> = Vec::new();
         for t in arr {
             if let Some(want) = &ids {
-                if !want.iter().any(|id| t.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
+                if !want
+                    .iter()
+                    .any(|id| t.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+                {
                     continue;
                 }
             }
@@ -1354,7 +1703,9 @@ impl QuarkTools {
             }
             // S01：fail-closed 范围核验——有远端 fid/pdirFid 必须命中 remote_roots；无远端引用时必须命中 local_roots
             if let Some(rfid) = extract_remote_ref(&t) {
-                if env.scope.remote_roots.is_empty() || env.assert_remote_in_scope(rfid).await.is_err() {
+                if env.scope.remote_roots.is_empty()
+                    || env.assert_remote_in_scope(rfid).await.is_err()
+                {
                     continue;
                 }
             } else if !is_transfer_task_in_local_scope(&t, &local_roots) {
@@ -1380,7 +1731,12 @@ impl QuarkTools {
         }))
     }
 
-    async fn tool_read_text_file(&self, env: &ToolEnv, _args: &Value, a: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value, AgentToolError> {
+    async fn tool_read_text_file(
+        &self,
+        env: &ToolEnv,
+        _args: &Value,
+        a: &(dyn Fn(&str) -> Value + Sync),
+    ) -> Result<Value, AgentToolError> {
         let fid = optional_string(&a("fid"), "fid")?;
         let explicit_path = optional_string(&a("path"), "path")?;
         let offset_val = a("offset");
@@ -1390,35 +1746,56 @@ impl QuarkTools {
             n
         } else if let Some(n) = offset_val.as_i64() {
             if n < 0 {
-                return Err(AgentToolError::new(AgentError::InvalidArg, "offset 不能为负数"));
+                return Err(AgentToolError::new(
+                    AgentError::InvalidArg,
+                    "offset 不能为负数",
+                ));
             }
             n as u64
         } else {
-            return Err(AgentToolError::new(AgentError::InvalidArg, "offset 必须是非负整数"));
+            return Err(AgentToolError::new(
+                AgentError::InvalidArg,
+                "offset 必须是非负整数",
+            ));
         };
-        let max_bytes = clamp_int(&a("max_bytes"), 1, MAX_TEXT_BYTES as i64, DEFAULT_TEXT_BYTES as i64) as usize;
+        let max_bytes = clamp_int(
+            &a("max_bytes"),
+            1,
+            MAX_TEXT_BYTES as i64,
+            DEFAULT_TEXT_BYTES as i64,
+        ) as usize;
         let download_if_missing = a("download_if_missing").as_bool().unwrap_or(true);
-        let timeout_ms = clamp_int(&a("timeout_ms"), 0, MAX_WAIT_MS as i64, DEFAULT_WAIT_MS as i64) as u64;
+        let timeout_ms = clamp_int(
+            &a("timeout_ms"),
+            0,
+            MAX_WAIT_MS as i64,
+            DEFAULT_WAIT_MS as i64,
+        ) as u64;
 
         let is_explicit = explicit_path.is_some();
         let (path, name, total_bytes_meta, reused, digest_verified) = match (explicit_path, fid) {
             (Some(p), _) => {
-                let real = crate::policy::assert_local_path(
-                    &p,
-                    &env.local_roots(),
-                    false,
-                    "path",
-                )?;
-                let name = real.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let real = crate::policy::assert_local_path(&p, &env.local_roots(), false, "path")?;
+                let name = real
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 (real, name, 0u64, false, false)
             }
             (None, Some(f)) => {
                 env.assert_remote_in_scope(&f).await?;
                 let info = env.safe_info(&f).await?;
                 if info.get("dir").and_then(|v| v.as_bool()).unwrap_or(false) {
-                    return Err(AgentToolError::new(AgentError::InvalidArg, "不能读取文件夹的正文，请指定文件"));
+                    return Err(AgentToolError::new(
+                        AgentError::InvalidArg,
+                        "不能读取文件夹的正文，请指定文件",
+                    ));
                 }
-                let name = info.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let name = info
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let total = info.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
                 // 绝不把不可信云端 info["name"] 直接拼接到工作目录（防路径穿越/任意本地文件读取）：
                 // 优先复用传输队列中已完成、通过本地授权校验且仍与云端版本一致的 localPath (A09)。
@@ -1433,8 +1810,14 @@ impl QuarkTools {
                                 && t.get("status").and_then(|v| v.as_str()) == Some("done")
                             {
                                 if let Some(lp) = t.get("localPath").and_then(|v| v.as_str()) {
-                                    if let Ok(real) = crate::policy::assert_local_path(lp, &local_roots, false, "localPath") {
-                                        let (usable, dv) = is_cached_download_fresh(&real, &info, t);
+                                    if let Ok(real) = crate::policy::assert_local_path(
+                                        lp,
+                                        &local_roots,
+                                        false,
+                                        "localPath",
+                                    ) {
+                                        let (usable, dv) =
+                                            is_cached_download_fresh(&real, &info, t);
                                         if usable {
                                             verified_path = Some((real, dv));
                                             break;
@@ -1457,8 +1840,11 @@ impl QuarkTools {
                             )
                             .with_hint("请设置 download_if_missing=true 重新下载，或直接用 path 参数读取本地文件"));
                         }
-                        return Err(AgentToolError::new(AgentError::NotFound, "本地尚未下载该文件")
-                            .with_hint("请先调用 download_files，或设置 download_if_missing=true"));
+                        return Err(AgentToolError::new(
+                            AgentError::NotFound,
+                            "本地尚未下载该文件",
+                        )
+                        .with_hint("请先调用 download_files，或设置 download_if_missing=true"));
                     }
                     // 下载写入用户工作目录并改动传输队列，必须要求写权限，禁止只读模式绕过。
                     env.assert_writable("下载网盘文件到本地工作目录")?;
@@ -1468,13 +1854,21 @@ impl QuarkTools {
                         "transfer.download",
                         &json!({ "fids": [f], "localDir": workdir.to_string_lossy(), "names": [safe_name] }),
                     ).await?;
-                    let ids: Vec<String> = accepted.as_array().map(|arr| {
-                        arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
-                    }).unwrap_or_default();
+                    let ids: Vec<String> = accepted
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     let waited = env.wait_for_transfers(&ids, timeout_ms).await;
                     if waited.get("aborted").and_then(|v| v.as_bool()) == Some(true) {
                         let err_obj = waited.get("error").unwrap_or(&Value::Null);
-                        let code = err_obj.get("code").and_then(|v| v.as_str()).unwrap_or("ABORTED");
+                        let code = err_obj
+                            .get("code")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("ABORTED");
                         let msg = err_obj
                             .get("message")
                             .and_then(|v| v.as_str())
@@ -1489,26 +1883,45 @@ impl QuarkTools {
                             "wait": waited,
                         }));
                     }
-                    let tasks = waited.get("tasks").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                    let tasks = waited
+                        .get("tasks")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
                     let failed = tasks.is_empty()
-                        || tasks.iter().any(|t| t.get("status").and_then(|v| v.as_str()) != Some("done"));
+                        || tasks
+                            .iter()
+                            .any(|t| t.get("status").and_then(|v| v.as_str()) != Some("done"));
                     if failed {
-                        return Err(AgentToolError::new(AgentError::Upstream, "下载失败，无法读取正文")
-                            .with_hint("请用 list_transfers 查看错误详情"));
+                        return Err(AgentToolError::new(
+                            AgentError::Upstream,
+                            "下载失败，无法读取正文",
+                        )
+                        .with_hint("请用 list_transfers 查看错误详情"));
                     }
                     let downloaded = tasks
                         .first()
                         .and_then(|t| t.get("localPath"))
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.trim().is_empty())
-                        .ok_or_else(|| AgentToolError::new(AgentError::Upstream, "下载完成但未返回本地路径"))?;
-                    let real = crate::policy::assert_local_path(downloaded, &env.local_roots(), false, "localPath")?;
+                        .ok_or_else(|| {
+                            AgentToolError::new(AgentError::Upstream, "下载完成但未返回本地路径")
+                        })?;
+                    let real = crate::policy::assert_local_path(
+                        downloaded,
+                        &env.local_roots(),
+                        false,
+                        "localPath",
+                    )?;
                     (real, false, false)
                 };
                 (path, name, total, reused_flag, dv_flag)
             }
             (None, None) => {
-                return Err(AgentToolError::new(AgentError::InvalidArg, "必须提供 fid 或 path"));
+                return Err(AgentToolError::new(
+                    AgentError::InvalidArg,
+                    "必须提供 fid 或 path",
+                ));
             }
         };
 
@@ -1523,12 +1936,19 @@ impl QuarkTools {
         });
         out["digest_verified"] = json!(digest_verified);
         if total_bytes_meta > 0 {
-            out["total_bytes"] = json!(total_bytes_meta.max(out.get("total_bytes").and_then(|v| v.as_u64()).unwrap_or(0)));
+            out["total_bytes"] =
+                json!(total_bytes_meta
+                    .max(out.get("total_bytes").and_then(|v| v.as_u64()).unwrap_or(0)));
         }
         Ok(out)
     }
 
-    async fn tool_list_journal(&self, _env: &ToolEnv, _args: &Value, a: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value, AgentToolError> {
+    async fn tool_list_journal(
+        &self,
+        _env: &ToolEnv,
+        _args: &Value,
+        a: &(dyn Fn(&str) -> Value + Sync),
+    ) -> Result<Value, AgentToolError> {
         let limit = clamp_int(&a("limit"), 1, 100, 30) as usize;
         let tool = optional_string(&a("tool"), "tool")?;
         let since_raw = a("since");
@@ -1536,16 +1956,25 @@ impl QuarkTools {
             None
         } else if let Some(n) = since_raw.as_i64() {
             if n < 0 {
-                return Err(AgentToolError::new(AgentError::InvalidArg, "since 不能为负数"));
+                return Err(AgentToolError::new(
+                    AgentError::InvalidArg,
+                    "since 不能为负数",
+                ));
             }
             Some(n)
         } else if let Some(f) = since_raw.as_f64() {
             if !f.is_finite() || f < 0.0 || f > i64::MAX as f64 {
-                return Err(AgentToolError::new(AgentError::InvalidArg, "since 必须是非负整数毫秒时间戳"));
+                return Err(AgentToolError::new(
+                    AgentError::InvalidArg,
+                    "since 必须是非负整数毫秒时间戳",
+                ));
             }
             Some(f.trunc() as i64)
         } else {
-            return Err(AgentToolError::new(AgentError::InvalidArg, "since 必须是非负整数毫秒时间戳"));
+            return Err(AgentToolError::new(
+                AgentError::InvalidArg,
+                "since 必须是非负整数毫秒时间戳",
+            ));
         };
         let rows = self.journal.list_since(limit, tool.as_deref(), since);
         Ok(json!({
@@ -1554,7 +1983,11 @@ impl QuarkTools {
         }))
     }
 
-    async fn tool_get_plan(&self, _env: &ToolEnv, a: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value, AgentToolError> {
+    async fn tool_get_plan(
+        &self,
+        _env: &ToolEnv,
+        a: &(dyn Fn(&str) -> Value + Sync),
+    ) -> Result<Value, AgentToolError> {
         let plan_id = require_string(&a("plan_id"), "plan_id", true)?;
         let offset = clamp_int(&a("offset"), 0, 100_000, 0) as usize;
         let limit = clamp_int(&a("limit"), 1, 200, 100) as usize;
@@ -1564,19 +1997,31 @@ impl QuarkTools {
 
     // ---------------- 写工具 ----------------
 
-    async fn tool_create_folder(&self, env: &ToolEnv, a: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value, AgentToolError> {
+    async fn tool_create_folder(
+        &self,
+        env: &ToolEnv,
+        a: &(dyn Fn(&str) -> Value + Sync),
+    ) -> Result<Value, AgentToolError> {
         env.assert_writable("新建文件夹")?;
         let parent = optional_string(&a("parent_fid"), "parent_fid")?
             .unwrap_or(Self::first_remote_root(env)?);
         env.assert_remote_in_scope(&parent).await?;
         let name = require_string(&a("name"), "name", false)?;
-        let accepted = env.deps.core_call(env.generation,
-            "fs.mkdir",
-            &json!({ "pdirFid": parent, "name": name }),
-        ).await?;
+        let accepted = env
+            .deps
+            .core_call(
+                env.generation,
+                "fs.mkdir",
+                &json!({ "pdirFid": parent, "name": name }),
+            )
+            .await?;
         let created = env.locate_child_dir(&parent, &name, 4).await;
         if let Some(found) = &created {
-            let fid = found.get("fid").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let fid = found
+                .get("fid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             if !fid.is_empty() {
                 env.remember_object(&fid, &parent, &name, true);
             }
@@ -1597,7 +2042,11 @@ impl QuarkTools {
         }))
     }
 
-    async fn tool_rename_entry(&self, env: &ToolEnv, a: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value, AgentToolError> {
+    async fn tool_rename_entry(
+        &self,
+        env: &ToolEnv,
+        a: &(dyn Fn(&str) -> Value + Sync),
+    ) -> Result<Value, AgentToolError> {
         let fid = require_string(&a("fid"), "fid", true)?;
         let name = require_string(&a("name"), "name", false)?;
         let allow_conflict = a("allow_conflict").as_bool().unwrap_or(false);
@@ -1609,11 +2058,19 @@ impl QuarkTools {
             .filter(|s| !s.is_empty())
             .unwrap_or(ROOT_FID);
         let conflict = env.find_name_conflict(parent, &name, Some(&fid)).await;
-        if conflict.get("conflict").and_then(|v| v.as_bool()).unwrap_or(false) && !allow_conflict {
+        if conflict
+            .get("conflict")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            && !allow_conflict
+        {
             return Err(AgentToolError::new(AgentError::Conflict, "目标名称已存在")
                 .with_hint("请换一个名称，或确认后传 allow_conflict=true"));
         }
-        let fully_scanned = conflict.get("fully_scanned").and_then(|v| v.as_bool()).unwrap_or(true);
+        let fully_scanned = conflict
+            .get("fully_scanned")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         let is_dry_run = a("dry_run").as_bool().unwrap_or(false);
         if !fully_scanned && !allow_conflict && !is_dry_run {
             return Err(AgentToolError::new(
@@ -1637,10 +2094,23 @@ impl QuarkTools {
             }));
         }
         env.assert_writable("重命名")?;
-        let accepted = env.deps.core_call(env.generation, "fs.rename", &json!({ "fid": fid, "name": name })).await?;
-        env.info_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        let accepted = env
+            .deps
+            .core_call(
+                env.generation,
+                "fs.rename",
+                &json!({ "fid": fid, "name": name }),
+            )
+            .await?;
+        env.info_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         let after = env.safe_info(&fid).await.ok();
-        let observed = after.as_ref().and_then(|x| x.get("name").and_then(|v| v.as_str())).map(|s| s.to_string());
+        let observed = after
+            .as_ref()
+            .and_then(|x| x.get("name").and_then(|v| v.as_str()))
+            .map(|s| s.to_string());
         Ok(json!({
             "fid": fid,
             "requested_name": name,
@@ -1662,11 +2132,26 @@ impl QuarkTools {
         &self,
         env: &ToolEnv,
         a: &(dyn Fn(&str) -> Value + Sync),
-    ) -> Result<(Vec<(String, String, bool)>, String, Vec<Value>, Vec<Value>, bool, bool), AgentToolError> {
+    ) -> Result<
+        (
+            Vec<(String, String, bool)>,
+            String,
+            Vec<Value>,
+            Vec<Value>,
+            bool,
+            bool,
+        ),
+        AgentToolError,
+    > {
         env.assert_writable("移动文件")?;
         let fids: Vec<String> = a("fids")
             .as_array()
-            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
             .unwrap_or_default();
         if fids.is_empty() {
             return Err(AgentToolError::new(AgentError::InvalidArg, "fids 不能为空"));
@@ -1675,8 +2160,15 @@ impl QuarkTools {
         env.assert_many_remote_in_scope(&fids).await?;
         env.assert_remote_in_scope(&to_fid).await?;
         let to_info = env.safe_info(&to_fid).await?;
-        if !to_info.get("dir").and_then(|v| v.as_bool()).unwrap_or(false) {
-            return Err(AgentToolError::new(AgentError::InvalidArg, "目标 fid 不是文件夹，无法移动或复制至此"));
+        if !to_info
+            .get("dir")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            return Err(AgentToolError::new(
+                AgentError::InvalidArg,
+                "目标 fid 不是文件夹，无法移动或复制至此",
+            ));
         }
         env.assert_not_moving_into_itself(&fids, &to_fid).await?;
         let mut pending: Vec<(String, String, bool)> = Vec::new();
@@ -1686,14 +2178,22 @@ impl QuarkTools {
         for fid in &fids {
             let info = env.safe_info(fid).await?;
             let parent = info.get("pdirFid").and_then(|v| v.as_str()).unwrap_or("");
-            let name = info.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let name = info
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let is_dir = info.get("dir").and_then(|v| v.as_bool()).unwrap_or(false);
             if parent == to_fid {
                 already.push(json!({"fid": fid, "name": name}));
                 continue;
             }
             let c = env.find_name_conflict(&to_fid, &name, None).await;
-            if !c.get("fully_scanned").and_then(|v| v.as_bool()).unwrap_or(true) {
+            if !c
+                .get("fully_scanned")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+            {
                 fully_scanned = false;
             }
             if c.get("conflict").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -1704,11 +2204,24 @@ impl QuarkTools {
             pending.push((fid.clone(), name, is_dir));
         }
         let all_already = pending.is_empty();
-        Ok((pending, to_fid, already, conflicts, all_already, fully_scanned))
+        Ok((
+            pending,
+            to_fid,
+            already,
+            conflicts,
+            all_already,
+            fully_scanned,
+        ))
     }
 
-    async fn tool_move_entries(&self, env: &ToolEnv, _args: &Value, a: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value, AgentToolError> {
-        let (pending, to_fid, already, conflicts, all_already, fully_scanned) = self.prepare_move_copy(env, a).await?;
+    async fn tool_move_entries(
+        &self,
+        env: &ToolEnv,
+        _args: &Value,
+        a: &(dyn Fn(&str) -> Value + Sync),
+    ) -> Result<Value, AgentToolError> {
+        let (pending, to_fid, already, conflicts, all_already, fully_scanned) =
+            self.prepare_move_copy(env, a).await?;
         let allow_conflict = a("allow_conflict").as_bool().unwrap_or(false);
         if all_already {
             return Ok(json!({
@@ -1728,10 +2241,14 @@ impl QuarkTools {
             }));
         }
         let move_fids: Vec<String> = pending.iter().map(|(f, _, _)| f.clone()).collect();
-        let accepted = env.deps.core_call(env.generation,
-            "fs.move",
-            &json!({ "fids": move_fids, "toFid": to_fid }),
-        ).await?;
+        let accepted = env
+            .deps
+            .core_call(
+                env.generation,
+                "fs.move",
+                &json!({ "fids": move_fids, "toFid": to_fid }),
+            )
+            .await?;
         for (fid, name, is_dir) in &pending {
             env.remember_object(fid, &to_fid, name, *is_dir);
         }
@@ -1749,8 +2266,14 @@ impl QuarkTools {
         }))
     }
 
-    async fn tool_copy_entries(&self, env: &ToolEnv, _args: &Value, a: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value, AgentToolError> {
-        let (pending, to_fid, already, conflicts, all_already, fully_scanned) = self.prepare_move_copy(env, a).await?;
+    async fn tool_copy_entries(
+        &self,
+        env: &ToolEnv,
+        _args: &Value,
+        a: &(dyn Fn(&str) -> Value + Sync),
+    ) -> Result<Value, AgentToolError> {
+        let (pending, to_fid, already, conflicts, all_already, fully_scanned) =
+            self.prepare_move_copy(env, a).await?;
         let allow_conflict = a("allow_conflict").as_bool().unwrap_or(false);
         if all_already {
             return Ok(json!({
@@ -1770,10 +2293,14 @@ impl QuarkTools {
             }));
         }
         let copy_fids: Vec<String> = pending.iter().map(|(f, _, _)| f.clone()).collect();
-        let accepted = env.deps.core_call(env.generation,
-            "fs.copy",
-            &json!({ "fids": copy_fids, "toFid": to_fid }),
-        ).await?;
+        let accepted = env
+            .deps
+            .core_call(
+                env.generation,
+                "fs.copy",
+                &json!({ "fids": copy_fids, "toFid": to_fid }),
+            )
+            .await?;
         Ok(json!({
             "executed": true, "fids": copy_fids, "to_fid": to_fid,
             "already_in_target": already,
@@ -1784,11 +2311,21 @@ impl QuarkTools {
         }))
     }
 
-    async fn tool_download_files(&self, env: &ToolEnv, _args: &Value, a: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value, AgentToolError> {
+    async fn tool_download_files(
+        &self,
+        env: &ToolEnv,
+        _args: &Value,
+        a: &(dyn Fn(&str) -> Value + Sync),
+    ) -> Result<Value, AgentToolError> {
         env.assert_writable("下载文件")?;
         let fids: Vec<String> = a("fids")
             .as_array()
-            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
             .unwrap_or_default();
         if fids.is_empty() {
             return Err(AgentToolError::new(AgentError::InvalidArg, "fids 不能为空"));
@@ -1800,25 +2337,40 @@ impl QuarkTools {
         for fid in &fids {
             let info = env.safe_info(fid).await?;
             if info.get("dir").and_then(|v| v.as_bool()).unwrap_or(false) {
-                return Err(AgentToolError::new(AgentError::InvalidArg, "暂不支持下载整个文件夹，请指定文件"));
+                return Err(AgentToolError::new(
+                    AgentError::InvalidArg,
+                    "暂不支持下载整个文件夹，请指定文件",
+                ));
             }
             let raw_name = info.get("name").and_then(|v| v.as_str()).unwrap_or("");
             names.push(Self::safe_download_name(raw_name, fid));
         }
-        let accepted = env.transfer_call(
-            "transfer.download",
-            &json!({ "fids": fids, "localDir": dir.to_string_lossy(), "names": names }),
-        ).await?;
-        let task_ids: Vec<String> = accepted.as_array().map(|arr| {
-            arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
-        }).unwrap_or_default();
+        let accepted = env
+            .transfer_call(
+                "transfer.download",
+                &json!({ "fids": fids, "localDir": dir.to_string_lossy(), "names": names }),
+            )
+            .await?;
+        let task_ids: Vec<String> = accepted
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let wait = a("wait").as_bool().unwrap_or(false);
         let mut out = json!({
             "task_ids": task_ids, "local_dir": dir.to_string_lossy(), "fids": fids, "names": names,
             "note": "已入队。请用 list_transfers 查询进度，完成后用 read_text_file 读取。",
         });
         if wait {
-            let timeout = clamp_int(&a("timeout_ms"), 0, MAX_WAIT_MS as i64, DEFAULT_WAIT_MS as i64) as u64;
+            let timeout = clamp_int(
+                &a("timeout_ms"),
+                0,
+                MAX_WAIT_MS as i64,
+                DEFAULT_WAIT_MS as i64,
+            ) as u64;
             out["wait"] = env.wait_for_transfers(&task_ids, timeout).await;
         }
         Ok(out)
@@ -1833,7 +2385,10 @@ impl QuarkTools {
         }
     }
 
-    fn resolve_work_dir(env: &ToolEnv, explicit: Option<&str>) -> Result<std::path::PathBuf, AgentToolError> {
+    fn resolve_work_dir(
+        env: &ToolEnv,
+        explicit: Option<&str>,
+    ) -> Result<std::path::PathBuf, AgentToolError> {
         let roots = env.local_roots();
         if let Some(dir) = explicit {
             return crate::policy::assert_local_path(dir, &roots, true, "local_dir");
@@ -1841,20 +2396,24 @@ impl QuarkTools {
         // 优先下载目录设置；必须通过严格本地范围校验（qck 曾因只比前缀被符号链接绕过）
         let setting = env.deps.download_dir();
         if !setting.is_empty() {
-            if let Ok(real) = crate::policy::assert_local_path(&setting, &roots, true, "下载目录") {
+            if let Ok(real) = crate::policy::assert_local_path(&setting, &roots, true, "下载目录")
+            {
                 return Ok(real);
             }
         }
         // 所有分支均须经过 assert_local_path 校验，防止配置中的符号链接或含 .. 的根绕过。
         for root in &env.scope.local_write_roots {
             if let Some(s) = root.to_str() {
-                if let Ok(real) = crate::policy::assert_local_path(s, &roots, true, "工作目录") {
+                if let Ok(real) = crate::policy::assert_local_path(s, &roots, true, "工作目录")
+                {
                     return Ok(real);
                 }
             }
         }
-        Err(AgentToolError::new(AgentError::OutOfScope, "尚未授权任何可写的本地目录")
-            .with_hint("请在客户端「设置 → Agent 接入」添加可写目录"))
+        Err(
+            AgentToolError::new(AgentError::OutOfScope, "尚未授权任何可写的本地目录")
+                .with_hint("请在客户端「设置 → Agent 接入」添加可写目录"),
+        )
     }
 
     fn sanitize_upload_name(name: &str) -> Result<(), AgentToolError> {
@@ -1868,18 +2427,35 @@ impl QuarkTools {
         Ok(())
     }
 
-    async fn tool_upload_file(&self, env: &ToolEnv, _args: &Value, a: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value, AgentToolError> {
+    async fn tool_upload_file(
+        &self,
+        env: &ToolEnv,
+        _args: &Value,
+        a: &(dyn Fn(&str) -> Value + Sync),
+    ) -> Result<Value, AgentToolError> {
         env.assert_writable("上传文件")?;
         let local_path = require_string(&a("local_path"), "local_path", true)?;
-        let real = crate::policy::assert_local_path(&local_path, &env.local_roots(), false, "local_path")?;
-        let meta = std::fs::metadata(&real)
-            .map_err(|_| AgentToolError::new(AgentError::NotFound, format!("本地文件不存在：{}", real.display())))?;
+        let real =
+            crate::policy::assert_local_path(&local_path, &env.local_roots(), false, "local_path")?;
+        let meta = std::fs::metadata(&real).map_err(|_| {
+            AgentToolError::new(
+                AgentError::NotFound,
+                format!("本地文件不存在：{}", real.display()),
+            )
+        })?;
         if !meta.is_file() {
-            return Err(AgentToolError::new(AgentError::InvalidArg, "local_path 必须是文件"));
+            return Err(AgentToolError::new(
+                AgentError::InvalidArg,
+                "local_path 必须是文件",
+            ));
         }
-        let target = optional_string(&a("pdir_fid"), "pdir_fid")?.unwrap_or(Self::first_remote_root(env)?);
+        let target =
+            optional_string(&a("pdir_fid"), "pdir_fid")?.unwrap_or(Self::first_remote_root(env)?);
         env.assert_remote_in_scope(&target).await?;
-        let base_name = real.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let base_name = real
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
         let desired = match optional_string(&a("name"), "name")? {
             Some(n) => n,
             None => base_name.clone(),
@@ -1894,25 +2470,40 @@ impl QuarkTools {
             let workdir = Self::resolve_work_dir(env, None)?;
             let guard = create_staging_dir(&workdir)?;
             let dst = guard.dir.join(&desired);
-            crate::policy::assert_local_path(&dst.to_string_lossy(), &env.local_roots(), true, "staged")?;
-            let mut src_file = std::fs::File::open(&real)
-                .map_err(|e| AgentToolError::new(AgentError::Internal, format!("无法读取上传源文件：{e}")))?;
-            let mut dst_file = open_private_new_file(&dst)
-                .map_err(|e| AgentToolError::new(AgentError::Internal, format!("无法创建上传副本：{e}")))?;
-            std::io::copy(&mut src_file, &mut dst_file)
-                .map_err(|e| AgentToolError::new(AgentError::Internal, format!("无法创建上传副本：{e}")))?;
+            crate::policy::assert_local_path(
+                &dst.to_string_lossy(),
+                &env.local_roots(),
+                true,
+                "staged",
+            )?;
+            let mut src_file = std::fs::File::open(&real).map_err(|e| {
+                AgentToolError::new(AgentError::Internal, format!("无法读取上传源文件：{e}"))
+            })?;
+            let mut dst_file = open_private_new_file(&dst).map_err(|e| {
+                AgentToolError::new(AgentError::Internal, format!("无法创建上传副本：{e}"))
+            })?;
+            std::io::copy(&mut src_file, &mut dst_file).map_err(|e| {
+                AgentToolError::new(AgentError::Internal, format!("无法创建上传副本：{e}"))
+            })?;
             staged = Some(dst.clone());
             staged_guard = Some(guard);
             dst
         };
         let conflict = env.find_name_conflict(&target, &desired, None).await;
-        let accepted = env.transfer_call(
-            "transfer.upload",
-            &json!({ "localPaths": [upload_path.to_string_lossy()], "pdirFid": target }),
-        ).await?;
-        let task_ids: Vec<String> = accepted.as_array().map(|arr| {
-            arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
-        }).unwrap_or_default();
+        let accepted = env
+            .transfer_call(
+                "transfer.upload",
+                &json!({ "localPaths": [upload_path.to_string_lossy()], "pdirFid": target }),
+            )
+            .await?;
+        let task_ids: Vec<String> = accepted
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
         if !task_ids.is_empty() {
             if let Some(g) = staged_guard.as_mut() {
                 g.disarm();
@@ -1933,10 +2524,22 @@ impl QuarkTools {
             "note": "已入队。原文件不会被覆盖。",
         });
         if wait {
-            let timeout = clamp_int(&a("timeout_ms"), 0, MAX_WAIT_MS as i64, DEFAULT_WAIT_MS as i64) as u64;
+            let timeout = clamp_int(
+                &a("timeout_ms"),
+                0,
+                MAX_WAIT_MS as i64,
+                DEFAULT_WAIT_MS as i64,
+            ) as u64;
             let waited = env.wait_for_transfers(&task_ids, timeout).await;
-            let tasks = waited.get("tasks").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-            let all_done = !tasks.is_empty() && tasks.iter().all(|t| t.get("status").and_then(|v| v.as_str()) == Some("done"));
+            let tasks = waited
+                .get("tasks")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let all_done = !tasks.is_empty()
+                && tasks
+                    .iter()
+                    .all(|t| t.get("status").and_then(|v| v.as_str()) == Some("done"));
             if all_done {
                 env.remember_uploaded(&target, &desired).await;
             }
@@ -1945,7 +2548,11 @@ impl QuarkTools {
             if all_done {
                 if let Some(st) = &staged {
                     if let Some(dir) = st.parent() {
-                        let ok = dir.parent().and_then(|p| p.file_name()).map(|n| n == "agent-out").unwrap_or(false);
+                        let ok = dir
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n == "agent-out")
+                            .unwrap_or(false);
                         if ok {
                             cleaned = std::fs::remove_dir_all(dir).is_ok();
                         }
@@ -1956,21 +2563,33 @@ impl QuarkTools {
                 }
             } else if let Some(dir) = staged.as_ref().and_then(|p| p.parent()) {
                 if !task_ids.is_empty() {
-                    env.shared.register_staged(env.deps.clone(), task_ids.clone(), dir.to_path_buf());
-                    out["note"] = json!("上传未完成，暂存副本已保留以支持重试；任务完成或被移除后将自动清理。");
+                    env.shared.register_staged(
+                        env.deps.clone(),
+                        task_ids.clone(),
+                        dir.to_path_buf(),
+                    );
+                    out["note"] = json!(
+                        "上传未完成，暂存副本已保留以支持重试；任务完成或被移除后将自动清理。"
+                    );
                 }
             }
             out["staged_cleaned"] = json!(cleaned);
             out["wait"] = waited;
         } else if let Some(dir) = staged.as_ref().and_then(|p| p.parent()) {
             if !task_ids.is_empty() {
-                env.shared.register_staged(env.deps.clone(), task_ids.clone(), dir.to_path_buf());
+                env.shared
+                    .register_staged(env.deps.clone(), task_ids.clone(), dir.to_path_buf());
             }
         }
         Ok(out)
     }
 
-    async fn tool_save_text_file(&self, env: &ToolEnv, _args: &Value, a: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value, AgentToolError> {
+    async fn tool_save_text_file(
+        &self,
+        env: &ToolEnv,
+        _args: &Value,
+        a: &(dyn Fn(&str) -> Value + Sync),
+    ) -> Result<Value, AgentToolError> {
         env.assert_writable("保存文件")?;
         let name = require_string(&a("name"), "name", false)?;
         Self::sanitize_upload_name(&name)?;
@@ -1984,30 +2603,45 @@ impl QuarkTools {
                 format!("文本超过 {} KiB 上限", MAX_TEXT_BYTES / 1024),
             ));
         }
-        let target = optional_string(&a("pdir_fid"), "pdir_fid")?.unwrap_or(Self::first_remote_root(env)?);
+        let target =
+            optional_string(&a("pdir_fid"), "pdir_fid")?.unwrap_or(Self::first_remote_root(env)?);
         env.assert_remote_in_scope(&target).await?;
         let workdir = Self::resolve_work_dir(env, None)?;
         let mut staged_guard = create_staging_dir(&workdir)?;
         let dir = staged_guard.dir.clone();
         // 文件名必须与网盘目标名完全一致（传输层以 basename 作为网盘文件名；用目录去重）
         let local_path = dir.join(&name);
-        crate::policy::assert_local_path(&local_path.to_string_lossy(), &env.local_roots(), true, "local_path")?;
+        crate::policy::assert_local_path(
+            &local_path.to_string_lossy(),
+            &env.local_roots(),
+            true,
+            "local_path",
+        )?;
         {
             use std::io::Write;
-            let mut f = open_private_new_file(&local_path)
-                .map_err(|e| AgentToolError::new(AgentError::Internal, format!("无法写入本地文件：{e}")))?;
-            f.write_all(text.as_bytes())
-                .map_err(|e| AgentToolError::new(AgentError::Internal, format!("无法写入本地文件：{e}")))?;
+            let mut f = open_private_new_file(&local_path).map_err(|e| {
+                AgentToolError::new(AgentError::Internal, format!("无法写入本地文件：{e}"))
+            })?;
+            f.write_all(text.as_bytes()).map_err(|e| {
+                AgentToolError::new(AgentError::Internal, format!("无法写入本地文件：{e}"))
+            })?;
         }
         let local_hash = crate::policy::sha256_hex(text);
         let conflict = env.find_name_conflict(&target, &name, None).await;
-        let accepted = env.transfer_call(
-            "transfer.upload",
-            &json!({ "localPaths": [local_path.to_string_lossy()], "pdirFid": target }),
-        ).await?;
-        let task_ids: Vec<String> = accepted.as_array().map(|arr| {
-            arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
-        }).unwrap_or_default();
+        let accepted = env
+            .transfer_call(
+                "transfer.upload",
+                &json!({ "localPaths": [local_path.to_string_lossy()], "pdirFid": target }),
+            )
+            .await?;
+        let task_ids: Vec<String> = accepted
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
         if !task_ids.is_empty() {
             staged_guard.disarm();
         }
@@ -2030,20 +2664,35 @@ impl QuarkTools {
                 });
             }
             if !task_ids.is_empty() {
-                env.shared.register_staged(env.deps.clone(), task_ids.clone(), dir);
+                env.shared
+                    .register_staged(env.deps.clone(), task_ids.clone(), dir);
             }
             return Ok(out);
         }
-        let timeout = clamp_int(&a("timeout_ms"), 0, MAX_WAIT_MS as i64, DEFAULT_WAIT_MS as i64) as u64;
+        let timeout = clamp_int(
+            &a("timeout_ms"),
+            0,
+            MAX_WAIT_MS as i64,
+            DEFAULT_WAIT_MS as i64,
+        ) as u64;
         let waited = env.wait_for_transfers(&task_ids, timeout).await;
-        let tasks = waited.get("tasks").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        let all_done = !tasks.is_empty() && tasks.iter().all(|t| t.get("status").and_then(|v| v.as_str()) == Some("done"));
+        let tasks = waited
+            .get("tasks")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let all_done = !tasks.is_empty()
+            && tasks
+                .iter()
+                .all(|t| t.get("status").and_then(|v| v.as_str()) == Some("done"));
         if !all_done {
             out["wait"] = waited;
             out["staged_cleaned"] = json!(false);
             if !task_ids.is_empty() {
-                env.shared.register_staged(env.deps.clone(), task_ids.clone(), dir);
-                out["note"] = json!("上传未完成，暂存副本已保留以支持重试；任务完成或被移除后将自动清理。");
+                env.shared
+                    .register_staged(env.deps.clone(), task_ids.clone(), dir);
+                out["note"] =
+                    json!("上传未完成，暂存副本已保留以支持重试；任务完成或被移除后将自动清理。");
             }
             return Ok(out);
         }
@@ -2053,16 +2702,29 @@ impl QuarkTools {
         out["staged_cleaned"] = json!(cleaned);
         out["wait"] = waited;
         if verify {
-            out["verification"] = Self::verify_remote_visibility(env, &target, &name, &out["local_sha256"]).await;
+            out["verification"] =
+                Self::verify_remote_visibility(env, &target, &name, &out["local_sha256"]).await;
         }
         Ok(out)
     }
 
-    async fn verify_remote_visibility(env: &ToolEnv, target: &str, name: &str, local_sha: &Value) -> Value {
+    async fn verify_remote_visibility(
+        env: &ToolEnv,
+        target: &str,
+        name: &str,
+        local_sha: &Value,
+    ) -> Value {
         match env.list_dir_page(target, 1, MAX_PAGE_SIZE, false).await {
             Ok(page) => {
-                let list = page.get("list").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                if let Some(found) = list.iter().find(|x| x.get("name").and_then(|v| v.as_str()) == Some(name)) {
+                let list = page
+                    .get("list")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(found) = list
+                    .iter()
+                    .find(|x| x.get("name").and_then(|v| v.as_str()) == Some(name))
+                {
                     json!({
                         "status": "visible",
                         "fid": found.get("fid").cloned(),
@@ -2084,7 +2746,11 @@ impl QuarkTools {
         }
     }
 
-    async fn tool_transfer_control(&self, env: &ToolEnv, a: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value, AgentToolError> {
+    async fn tool_transfer_control(
+        &self,
+        env: &ToolEnv,
+        a: &(dyn Fn(&str) -> Value + Sync),
+    ) -> Result<Value, AgentToolError> {
         let task_id = require_string(&a("task_id"), "task_id", true)?;
         let action = require_string(&a("action"), "action", true)?;
         // 显式白名单：inputSchema 的 enum 不被执行（项目无 JSON Schema 校验器）；
@@ -2108,18 +2774,29 @@ impl QuarkTools {
         // S01：fail-closed 范围核验——有远端引用核验 remote_roots；否则核验 local_roots
         if let Some(rfid) = extract_remote_ref(&before) {
             if env.scope.remote_roots.is_empty() {
-                return Err(AgentToolError::new(AgentError::OutOfScope, "尚未授权任何网盘目录"));
+                return Err(AgentToolError::new(
+                    AgentError::OutOfScope,
+                    "尚未授权任何网盘目录",
+                ));
             }
             env.assert_remote_in_scope(rfid).await?;
         } else if !is_transfer_task_in_local_scope(&before, &env.local_roots()) {
-            return Err(AgentToolError::new(AgentError::OutOfScope, "该传输任务不在授权目录范围内"));
+            return Err(AgentToolError::new(
+                AgentError::OutOfScope,
+                "该传输任务不在授权目录范围内",
+            ));
         }
-        env.transfer_call(&format!("transfer.{action}"), &json!({ "id": task_id })).await?;
+        env.transfer_call(&format!("transfer.{action}"), &json!({ "id": task_id }))
+            .await?;
         let after = env
-            .transfer_call("transfer.list", &Value::Null).await
+            .transfer_call("transfer.list", &Value::Null)
+            .await
             .ok()
             .and_then(|v| {
-                v.as_array().cloned().unwrap_or_default().into_iter()
+                v.as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
                     .find(|t| t.get("id").and_then(|x| x.as_str()) == Some(task_id.as_str()))
             });
         Ok(json!({
@@ -2137,16 +2814,48 @@ impl QuarkTools {
 // ---------------------------------------------------------------------------
 
 const DEFAULT_EXT_GROUPS: [(&str, &[&str]); 6] = [
-    ("图片", &["jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "tif", "tiff", "svg", "raw"]),
-    ("视频", &["mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "ts", "m4v", "mpg", "mpeg", "rmvb"]),
-    ("音频", &["mp3", "flac", "wav", "aac", "m4a", "ogg", "wma", "ape", "opus"]),
-    ("文档", &["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "rtf", "odt", "ods", "odp", "json", "xml", "yml", "yaml"]),
-    ("压缩包", &["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst"]),
-    ("程序", &["exe", "dmg", "pkg", "apk", "deb", "rpm", "msi", "appimage", "iso"]),
+    (
+        "图片",
+        &[
+            "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "tif", "tiff", "svg", "raw",
+        ],
+    ),
+    (
+        "视频",
+        &[
+            "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "ts", "m4v", "mpg", "mpeg", "rmvb",
+        ],
+    ),
+    (
+        "音频",
+        &[
+            "mp3", "flac", "wav", "aac", "m4a", "ogg", "wma", "ape", "opus",
+        ],
+    ),
+    (
+        "文档",
+        &[
+            "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "rtf", "odt",
+            "ods", "odp", "json", "xml", "yml", "yaml",
+        ],
+    ),
+    (
+        "压缩包",
+        &["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst"],
+    ),
+    (
+        "程序",
+        &[
+            "exe", "dmg", "pkg", "apk", "deb", "rpm", "msi", "appimage", "iso",
+        ],
+    ),
 ];
 
-fn build_group_rules(custom: &std::collections::HashMap<String, Vec<String>>) -> Vec<(String, Vec<String>)> {
-    let mut out: Vec<(String, Vec<String>)> = Vec::with_capacity(custom.len() + DEFAULT_EXT_GROUPS.len());
+fn build_group_rules(
+    custom: &std::collections::HashMap<String, Vec<String>>,
+) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> =
+        Vec::with_capacity(custom.len() + DEFAULT_EXT_GROUPS.len());
     let mut custom_entries: Vec<(&String, &Vec<String>)> = custom.iter().collect();
     custom_entries.sort_by(|a, b| a.0.cmp(b.0));
     for (name, list) in custom_entries {
@@ -2154,7 +2863,10 @@ fn build_group_rules(custom: &std::collections::HashMap<String, Vec<String>>) ->
     }
     for (name, list) in DEFAULT_EXT_GROUPS {
         if !custom.contains_key(name) {
-            out.push((name.to_string(), list.iter().map(|s| s.to_string()).collect()));
+            out.push((
+                name.to_string(),
+                list.iter().map(|s| s.to_string()).collect(),
+            ));
         }
     }
     out
@@ -2230,7 +2942,20 @@ fn time_from_unix(secs: i64) -> (i64, i64) {
         year += 1;
     }
     let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let month_days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let month_days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
     let mut month = 1;
     for m in month_days {
         if remaining < m {
@@ -2249,7 +2974,9 @@ fn parse_ext_groups(v: &Value) -> std::collections::HashMap<String, Vec<String>>
             if name.is_empty() || name.chars().count() > 40 {
                 continue;
             }
-            let ok_name = name.chars().all(|c| c.is_alphanumeric() || " .-_".contains(c) || ('\u{4e00}'..='\u{9fa5}').contains(&c));
+            let ok_name = name.chars().all(|c| {
+                c.is_alphanumeric() || " .-_".contains(c) || ('\u{4e00}'..='\u{9fa5}').contains(&c)
+            });
             if !ok_name {
                 continue;
             }
@@ -2270,11 +2997,20 @@ fn parse_ext_groups(v: &Value) -> std::collections::HashMap<String, Vec<String>>
 }
 
 impl QuarkTools {
-    async fn tool_plan_create(&self, env: &ToolEnv, _args: &Value, a: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value, AgentToolError> {
-        let root_fid = optional_string(&a("root_fid"), "root_fid")?.unwrap_or(Self::first_remote_root(env)?);
+    async fn tool_plan_create(
+        &self,
+        env: &ToolEnv,
+        _args: &Value,
+        a: &(dyn Fn(&str) -> Value + Sync),
+    ) -> Result<Value, AgentToolError> {
+        let root_fid =
+            optional_string(&a("root_fid"), "root_fid")?.unwrap_or(Self::first_remote_root(env)?);
         let by = optional_string(&a("by"), "by")?.unwrap_or_else(|| "ext".into());
         if !["ext", "category", "modified_month"].contains(&by.as_str()) {
-            return Err(AgentToolError::new(AgentError::InvalidArg, "by 只能是 ext / category / modified_month"));
+            return Err(AgentToolError::new(
+                AgentError::InvalidArg,
+                "by 只能是 ext / category / modified_month",
+            ));
         }
         let target_parent = optional_string(&a("target_parent_fid"), "target_parent_fid")?
             .unwrap_or_else(|| root_fid.clone());
@@ -2290,7 +3026,8 @@ impl QuarkTools {
         // BFS 扫描源目录（只收文件，带 fromFid=所在目录）
         let mut files: Vec<Value> = Vec::new();
         let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut queue: std::collections::VecDeque<(String, i64)> = std::collections::VecDeque::new();
+        let mut queue: std::collections::VecDeque<(String, i64)> =
+            std::collections::VecDeque::new();
         queue.push_back((root_fid.clone(), 0));
         visited.insert(root_fid.clone());
         let mut truncated = false;
@@ -2306,12 +3043,20 @@ impl QuarkTools {
             let mut page = 1i64;
             loop {
                 let res = env.list_dir_page(&fid, page, MAX_PAGE_SIZE, true).await?;
-                let list = res.get("list").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                let list = res
+                    .get("list")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
                 for item in &list {
                     let is_dir = item.get("dir").and_then(|v| v.as_bool()).unwrap_or(false);
                     if is_dir {
                         if include_subdirs && depth + 1 < max_depth {
-                            let child = item.get("fid").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let child = item
+                                .get("fid")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
                             if !child.is_empty() && visited.insert(child.clone()) {
                                 queue.push_back((child, depth + 1));
                             }
@@ -2328,7 +3073,10 @@ impl QuarkTools {
                         }
                     }
                 }
-                let has_more = res.get("hasMore").and_then(|v| v.as_bool()).unwrap_or(false);
+                let has_more = res
+                    .get("hasMore")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 if !has_more {
                     break;
                 }
@@ -2341,22 +3089,40 @@ impl QuarkTools {
         }
 
         // 目标父目录下已有子目录（name→fid；翻页上限 50 页）
-        let mut existing_dirs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut existing_dirs: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         let mut parent_incomplete = false;
         let mut page = 1i64;
         loop {
-            let res = env.list_dir_page(&target_parent, page, MAX_PAGE_SIZE, true).await?;
-            let list = res.get("list").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let res = env
+                .list_dir_page(&target_parent, page, MAX_PAGE_SIZE, true)
+                .await?;
+            let list = res
+                .get("list")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
             for item in &list {
                 if item.get("dir").and_then(|v| v.as_bool()).unwrap_or(false) {
-                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let f = item.get("fid").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let name = item
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let f = item
+                        .get("fid")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     if !name.is_empty() && !f.is_empty() {
                         existing_dirs.insert(name, f);
                     }
                 }
             }
-            let has_more = res.get("hasMore").and_then(|v| v.as_bool()).unwrap_or(false);
+            let has_more = res
+                .get("hasMore")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             if !has_more {
                 break;
             }
@@ -2381,7 +3147,11 @@ impl QuarkTools {
                 }));
                 continue;
             }
-            let from_fid = f.get("fromFid").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let from_fid = f
+                .get("fromFid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let to_fid = existing_dirs.get(&group).cloned().unwrap_or_default();
             if !to_fid.is_empty() && from_fid == to_fid {
                 entries.push(json!({
@@ -2397,9 +3167,16 @@ impl QuarkTools {
             let mut item_conflict_incomplete = false;
             if !to_fid.is_empty() {
                 let c2 = env.find_name_conflict(&to_fid, name, None).await;
-                conflict = c2.get("conflict").and_then(|v| v.as_bool()).unwrap_or(false);
+                conflict = c2
+                    .get("conflict")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 conflict_with = c2.get("existing_fid").cloned().unwrap_or(Value::Null);
-                if !c2.get("fully_scanned").and_then(|v| v.as_bool()).unwrap_or(true) {
+                if !c2
+                    .get("fully_scanned")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true)
+                {
                     conflict_check_complete = false;
                     item_conflict_incomplete = true;
                 }
@@ -2429,8 +3206,14 @@ impl QuarkTools {
             "max_depth": max_depth,
             "groups": if by == "ext" { groups.keys().cloned().collect::<Vec<_>>() } else { vec![] },
         });
-        let notes = if truncated { format!("扫描达到条目上限 {max_entries}，计划不完整") } else { String::new() };
-        let plan = self.plans.create("organize", &root_fid, &rules, &entries, &notes)?;
+        let notes = if truncated {
+            format!("扫描达到条目上限 {max_entries}，计划不完整")
+        } else {
+            String::new()
+        };
+        let plan = self
+            .plans
+            .create("organize", &root_fid, &rules, &entries, &notes)?;
         const PLAN_PREVIEW_LIMIT: usize = 50;
         let entries_total = entries.len();
         let entries_truncated = entries_total > PLAN_PREVIEW_LIMIT;
@@ -2480,7 +3263,11 @@ impl QuarkTools {
         }))
     }
 
-    async fn tool_plan_execute(&self, env: &ToolEnv, a: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value, AgentToolError> {
+    async fn tool_plan_execute(
+        &self,
+        env: &ToolEnv,
+        a: &(dyn Fn(&str) -> Value + Sync),
+    ) -> Result<Value, AgentToolError> {
         env.assert_writable("执行计划")?;
         let plan_id = require_string(&a("plan_id"), "plan_id", true)?;
         let revision_raw = a("revision");
@@ -2516,7 +3303,8 @@ impl QuarkTools {
             .unwrap_or(&plan.root_fid)
             .to_string();
         let mut new_dir_parent_verified = false;
-        let mut created_dirs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut created_dirs: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         let mut results: Vec<Value> = Vec::new();
         let mut counters = json!({"success":0,"accepted":0,"failed":0,"skipped":0,"unknown":0,"total": plan.entries.len()});
         let mut stopped = false;
@@ -2591,7 +3379,10 @@ impl QuarkTools {
             if to_fid.is_empty() && !entry.to_dir_name.is_empty() {
                 if let Some(f) = created_dirs.get(&entry.to_dir_name) {
                     to_fid = f.clone();
-                } else if let Some(found) = env.locate_child_dir(&new_dir_parent, &entry.to_dir_name, 3).await {
+                } else if let Some(found) = env
+                    .locate_child_dir(&new_dir_parent, &entry.to_dir_name, 3)
+                    .await
+                {
                     if let Some(f) = found.get("fid").and_then(|v| v.as_str()) {
                         to_fid = f.to_string();
                         created_dirs.insert(entry.to_dir_name.clone(), to_fid.clone());
@@ -2600,7 +3391,8 @@ impl QuarkTools {
                     if !new_dir_parent_verified {
                         if let Err(e) = env.assert_remote_in_scope(&new_dir_parent).await {
                             results.push(json!({"index": entry.index, "fid": entry.fid, "status": "skipped", "reason": format!("目标父目录不在授权范围内：{}", e.message)}));
-                            counters["skipped"] = json!(counters["skipped"].as_i64().unwrap_or(0) + 1);
+                            counters["skipped"] =
+                                json!(counters["skipped"].as_i64().unwrap_or(0) + 1);
                             if stop_on_error {
                                 stopped = true;
                             }
@@ -2608,10 +3400,14 @@ impl QuarkTools {
                         }
                         new_dir_parent_verified = true;
                     }
-                    let accepted = env.deps.core_call(env.generation,
-                        "fs.mkdir",
-                        &json!({ "pdirFid": new_dir_parent, "name": entry.to_dir_name }),
-                    ).await;
+                    let accepted = env
+                        .deps
+                        .core_call(
+                            env.generation,
+                            "fs.mkdir",
+                            &json!({ "pdirFid": new_dir_parent, "name": entry.to_dir_name }),
+                        )
+                        .await;
                     if let Err(e) = accepted {
                         results.push(json!({"index": entry.index, "fid": entry.fid, "status": "failed", "reason": format!("创建目录失败：{}", e.message)}));
                         counters["failed"] = json!(counters["failed"].as_i64().unwrap_or(0) + 1);
@@ -2620,7 +3416,10 @@ impl QuarkTools {
                         }
                         continue;
                     }
-                    match env.locate_child_dir(&new_dir_parent, &entry.to_dir_name, 6).await {
+                    match env
+                        .locate_child_dir(&new_dir_parent, &entry.to_dir_name, 6)
+                        .await
+                    {
                         Some(found) => {
                             if let Some(f) = found.get("fid").and_then(|v| v.as_str()) {
                                 to_fid = f.to_string();
@@ -2632,7 +3431,8 @@ impl QuarkTools {
                                 "index": entry.index, "fid": entry.fid, "status": "unknown",
                                 "reason": format!("创建目录「{}」后未能确认其 fid；服务端列表可能仍有延迟，请稍后重新生成计划再执行", entry.to_dir_name),
                             }));
-                            counters["unknown"] = json!(counters["unknown"].as_i64().unwrap_or(0) + 1);
+                            counters["unknown"] =
+                                json!(counters["unknown"].as_i64().unwrap_or(0) + 1);
                             if stop_on_error {
                                 stopped = true;
                             }
@@ -2663,8 +3463,14 @@ impl QuarkTools {
                 continue;
             }
             if !allow_conflict {
-                let live_c = env.find_name_conflict(&to_fid, &entry.name, Some(&entry.fid)).await;
-                if live_c.get("conflict").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let live_c = env
+                    .find_name_conflict(&to_fid, &entry.name, Some(&entry.fid))
+                    .await;
+                if live_c
+                    .get("conflict")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
                     results.push(json!({"index": entry.index, "fid": entry.fid, "status": "skipped", "reason": "目标目录已存在同名冲突，默认跳过"}));
                     counters["skipped"] = json!(counters["skipped"].as_i64().unwrap_or(0) + 1);
                     if stop_on_error {
@@ -2672,7 +3478,11 @@ impl QuarkTools {
                     }
                     continue;
                 }
-                if !live_c.get("fully_scanned").and_then(|v| v.as_bool()).unwrap_or(true) {
+                if !live_c
+                    .get("fully_scanned")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true)
+                {
                     results.push(json!({"index": entry.index, "fid": entry.fid, "status": "unknown", "reason": "目标目录同名冲突预检未完成，默认跳过"}));
                     counters["unknown"] = json!(counters["unknown"].as_i64().unwrap_or(0) + 1);
                     if stop_on_error {
@@ -2683,7 +3493,12 @@ impl QuarkTools {
             }
             match env
                 .deps
-                .core_call(env.generation, "fs.move", &json!({"fids":[entry.fid.clone()], "toFid": to_fid})).await
+                .core_call(
+                    env.generation,
+                    "fs.move",
+                    &json!({"fids":[entry.fid.clone()], "toFid": to_fid}),
+                )
+                .await
             {
                 Ok(accepted) => {
                     results.push(json!({
@@ -2720,8 +3535,11 @@ impl QuarkTools {
                 counters["skipped"] = json!(counters["skipped"].as_i64().unwrap_or(0) + 1);
             }
         }
-        let partial = counters["failed"].as_i64().unwrap_or(0) > 0 || counters["unknown"].as_i64().unwrap_or(0) > 0;
-        let snapshot = self.plans.mark_executed(&plan_id, &json!(results), &counters)?;
+        let partial = counters["failed"].as_i64().unwrap_or(0) > 0
+            || counters["unknown"].as_i64().unwrap_or(0) > 0;
+        let snapshot = self
+            .plans
+            .mark_executed(&plan_id, &json!(results), &counters)?;
         plan_guard.completed = true;
         Ok(json!({
             "plan_id": plan_id,
@@ -2739,17 +3557,30 @@ impl QuarkTools {
         }))
     }
 
-    async fn tool_delete_entries(&self, env: &ToolEnv, _args: &Value, a: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value, AgentToolError> {
+    async fn tool_delete_entries(
+        &self,
+        env: &ToolEnv,
+        _args: &Value,
+        a: &(dyn Fn(&str) -> Value + Sync),
+    ) -> Result<Value, AgentToolError> {
         env.assert_deletable()?;
         let fids: Vec<String> = a("fids")
             .as_array()
-            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
             .unwrap_or_default();
         if fids.is_empty() {
             return Err(AgentToolError::new(AgentError::InvalidArg, "fids 不能为空"));
         }
         if fids.len() > 50 {
-            return Err(AgentToolError::new(AgentError::Limit, "单次最多删除 50 个条目"));
+            return Err(AgentToolError::new(
+                AgentError::Limit,
+                "单次最多删除 50 个条目",
+            ));
         }
         env.assert_many_remote_in_scope(&fids).await?;
         // 当前真实状态（名称用于确认；fail-closed）
@@ -2758,7 +3589,10 @@ impl QuarkTools {
             let info = env.safe_info(fid).await?;
             current.push((
                 fid.clone(),
-                info.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                info.get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 info.get("dir").and_then(|v| v.as_bool()).unwrap_or(false),
             ));
         }
@@ -2777,7 +3611,11 @@ impl QuarkTools {
         // 目标确认：confirm_names 必须与当前名称集合完全一致（防止 fid 混淆/过期）
         let confirm: Vec<String> = a("confirm_names")
             .as_array()
-            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
             .unwrap_or_default();
         let mut expect: Vec<String> = current.iter().map(|(_, n, _)| n.clone()).collect();
         let mut given = confirm.clone();
@@ -2790,7 +3628,10 @@ impl QuarkTools {
             )
             .with_hint("请先 dry_run 获取最新名称，再把名称逐一确认后重试"));
         }
-        let accepted = env.deps.core_call(env.generation, "fs.remove", &json!({ "fids": fids })).await?;
+        let accepted = env
+            .deps
+            .core_call(env.generation, "fs.remove", &json!({ "fids": fids }))
+            .await?;
         let task_id = accepted.get("taskId").cloned();
         // 核对对象本身即可确认删除。不要先等待可能长期未知的服务端任务状态，
         // 否则已完成删除也会无意义地阻塞一分钟；task_id 仍保留供排查。
@@ -2798,10 +3639,18 @@ impl QuarkTools {
         // 删除是写操作：核对必须新鲜读取（清掉本次调用内的旧缓存）。
         // 批量轮询：每轮同时查所有未确认 fid，最多 15 轮 × 2s（最坏 30s）——
         // 50 个 fid 若逐个串行最坏 25 分钟，会超出 MCP 适配器 15 分钟超时。
-        env.info_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-        env.list_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-        let mut pending: Vec<(String, String)> =
-            current.iter().map(|(f, n, _)| (f.clone(), n.clone())).collect();
+        env.info_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        env.list_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        let mut pending: Vec<(String, String)> = current
+            .iter()
+            .map(|(f, n, _)| (f.clone(), n.clone()))
+            .collect();
         let mut results: Vec<Value> = Vec::new();
         for _round in 0..15u32 {
             let mut next: Vec<(String, String)> = Vec::new();
@@ -2836,7 +3685,7 @@ impl QuarkTools {
         for (fid, name) in &pending {
             results.push(json!({"fid": fid, "name": name, "status": "uncertain"}));
         }
-        let all_confirmed=results.iter().all(|r|r["status"]=="deleted");
+        let all_confirmed = results.iter().all(|r| r["status"] == "deleted");
         Ok(json!({
             "deleted_to_recycle": all_confirmed,
             "accepted": true,
@@ -2925,7 +3774,11 @@ fn is_cached_download_fresh(real: &std::path::Path, info: &Value, task: &Value) 
         }
     }
     let mut digest_verified = false;
-    for (field, kind, hex_len) in [("sha256", "sha256", 64), ("sha1", "sha1", 40), ("md5", "md5", 32)] {
+    for (field, kind, hex_len) in [
+        ("sha256", "sha256", 64),
+        ("sha1", "sha1", 40),
+        ("md5", "md5", 32),
+    ] {
         if let Some(raw) = info.get(field).and_then(|v| v.as_str()) {
             let want = raw.trim().to_ascii_lowercase();
             if want.len() == hex_len && want.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -2970,13 +3823,19 @@ pub fn read_text_at_offset(
 ) -> Result<Value, AgentToolError> {
     let meta = std::fs::metadata(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            AgentToolError::new(AgentError::NotFound, format!("本地文件不存在：{}", path.display()))
+            AgentToolError::new(
+                AgentError::NotFound,
+                format!("本地文件不存在：{}", path.display()),
+            )
         } else {
             AgentToolError::new(AgentError::Internal, format!("无法读取文件元数据：{e}"))
         }
     })?;
     if !meta.is_file() {
-        return Err(AgentToolError::new(AgentError::InvalidArg, "只能读取普通文件"));
+        return Err(AgentToolError::new(
+            AgentError::InvalidArg,
+            "只能读取普通文件",
+        ));
     }
     let total = meta.len();
     if offset >= total {
@@ -3005,21 +3864,30 @@ pub fn read_text_at_offset(
         let mut f = std::fs::File::open(path)
             .map_err(|e| AgentToolError::new(AgentError::Internal, format!("无法打开文件：{e}")))?;
         if offset > 0 {
-            f.seek(SeekFrom::Start(offset))
-                .map_err(|e| AgentToolError::new(AgentError::Internal, format!("定位文件偏移失败：{e}")))?;
+            f.seek(SeekFrom::Start(offset)).map_err(|e| {
+                AgentToolError::new(AgentError::Internal, format!("定位文件偏移失败：{e}"))
+            })?;
         }
         while used < want {
             match f.read(&mut buf[used..]) {
                 Ok(0) => break,
                 Ok(n) => used += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(AgentToolError::new(AgentError::Internal, format!("读取文件失败：{e}"))),
+                Err(e) => {
+                    return Err(AgentToolError::new(
+                        AgentError::Internal,
+                        format!("读取文件失败：{e}"),
+                    ))
+                }
             }
         }
     }
     buf.truncate(used);
     if buf.contains(&0) {
-        return Err(AgentToolError::new(AgentError::Limit, "文件看起来是二进制（包含 NUL 字节），不能用文本工具读取"));
+        return Err(AgentToolError::new(
+            AgentError::Limit,
+            "文件看起来是二进制（包含 NUL 字节），不能用文本工具读取",
+        ));
     }
     let mut lead_skip = 0usize;
     if offset > 0 {
@@ -3036,10 +3904,15 @@ pub fn read_text_at_offset(
             if hit_tail && e.valid_up_to() > 0 && end_rel.saturating_sub(e.valid_up_to()) <= 3 {
                 end_rel = e.valid_up_to();
                 std::str::from_utf8(&slice[..end_rel])
-                    .map_err(|_| AgentToolError::new(AgentError::Limit, "文件不是有效的 UTF-8 文本"))?
+                    .map_err(|_| {
+                        AgentToolError::new(AgentError::Limit, "文件不是有效的 UTF-8 文本")
+                    })?
                     .to_string()
             } else {
-                return Err(AgentToolError::new(AgentError::Limit, "文件不是有效的 UTF-8 文本"));
+                return Err(AgentToolError::new(
+                    AgentError::Limit,
+                    "文件不是有效的 UTF-8 文本",
+                ));
             }
         }
     };
@@ -3086,7 +3959,10 @@ mod tests {
     fn input_helpers_behave() {
         assert!(require_string(&json!("  "), "label", true).is_err());
         assert_eq!(require_string(&json!(" x "), "label", true).unwrap(), "x");
-        assert_eq!(require_string(&json!(" x "), "label", false).unwrap(), " x ");
+        assert_eq!(
+            require_string(&json!(" x "), "label", false).unwrap(),
+            " x "
+        );
         assert!(require_string(&json!(5), "label", true).is_err());
         assert_eq!(optional_string(&Value::Null, "l").unwrap(), None);
         assert_eq!(optional_string(&json!("  "), "l").unwrap(), None);
@@ -3114,7 +3990,8 @@ mod tests {
 
     #[test]
     fn read_text_at_handles_encoding_and_truncation() {
-        let dir = std::env::temp_dir().join(format!("qk-rt-{}", &uuid::Uuid::new_v4().to_string()[..8]));
+        let dir =
+            std::env::temp_dir().join(format!("qk-rt-{}", &uuid::Uuid::new_v4().to_string()[..8]));
         std::fs::create_dir_all(&dir).unwrap();
         // 正常 UTF-8
         let p1 = dir.join("ok.txt");
@@ -3254,8 +4131,21 @@ mod fake_tests {
                         let fid = p["fid"].as_str().unwrap_or("");
                         match self.nodes.lock().unwrap().get(fid) {
                             Some(n) => Ok(n.clone()),
-                            None if self.fail_removed_lookup.load(std::sync::atomic::Ordering::Relaxed) => Err(AgentToolError::from_upstream("NETWORK","暂时无法核对",None)),
-                            None => Err(AgentToolError::from_upstream("NOT_FOUND", "未找到该文件", None)),
+                            None if self
+                                .fail_removed_lookup
+                                .load(std::sync::atomic::Ordering::Relaxed) =>
+                            {
+                                Err(AgentToolError::from_upstream(
+                                    "NETWORK",
+                                    "暂时无法核对",
+                                    None,
+                                ))
+                            }
+                            None => Err(AgentToolError::from_upstream(
+                                "NOT_FOUND",
+                                "未找到该文件",
+                                None,
+                            )),
                         }
                     }
                     "fs.list" => {
@@ -3268,7 +4158,9 @@ mod fake_tests {
                             .filter(|n| n["pdirFid"].as_str() == Some(parent))
                             .cloned()
                             .collect();
-                        Ok(json!({"list": list, "total": list.len(), "page":1, "size":200, "hasMore": false}))
+                        Ok(
+                            json!({"list": list, "total": list.len(), "page":1, "size":200, "hasMore": false}),
+                        )
                     }
                     "fs.search" => {
                         let kw = p["keyword"].as_str().unwrap_or("").to_lowercase();
@@ -3277,10 +4169,18 @@ mod fake_tests {
                             .lock()
                             .unwrap()
                             .values()
-                            .filter(|n| n["name"].as_str().unwrap_or("").to_lowercase().contains(&kw))
+                            .filter(|n| {
+                                n["name"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_lowercase()
+                                    .contains(&kw)
+                            })
                             .cloned()
                             .collect();
-                        Ok(json!({"list": list, "total": list.len(), "page":1, "size":50, "hasMore": false}))
+                        Ok(
+                            json!({"list": list, "total": list.len(), "page":1, "size":50, "hasMore": false}),
+                        )
                     }
                     "fs.mkdir" => {
                         let name = p["name"].as_str().unwrap_or("");
@@ -3306,14 +4206,26 @@ mod fake_tests {
                     }
                     "fs.copy" => Ok(json!({"done": false,"taskId":"async-copy"})),
                     "fs.remove" => {
-                        let fids: Vec<String> = p["fids"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+                        let fids: Vec<String> = p["fids"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         self.remove_nodes(&fids);
                         Ok(json!({"done": false,"taskId":"async-delete"}))
                     }
                     "fs.waitTask" => Ok(json!({"done": true})),
-                    "auth.status" => Ok(json!({"loggedIn": true, "expired": false, "nickname": "测试", "memberLabel": ""})),
+                    "auth.status" => Ok(
+                        json!({"loggedIn": true, "expired": false, "nickname": "测试", "memberLabel": ""}),
+                    ),
                     "auth.quota" => Ok(json!({"total": 100, "used": 10, "free": 90})),
-                    _ => Err(AgentToolError::new(AgentError::InvalidArg, format!("fake 未实现 {method}"))),
+                    _ => Err(AgentToolError::new(
+                        AgentError::InvalidArg,
+                        format!("fake 未实现 {method}"),
+                    )),
                 }
             })
         }
@@ -3326,7 +4238,8 @@ mod fake_tests {
             Box::pin(async move {
                 match method {
                     "transfer.list" => {
-                        if let Some((code, msg)) = self.transfer_list_error.lock().unwrap().clone() {
+                        if let Some((code, msg)) = self.transfer_list_error.lock().unwrap().clone()
+                        {
                             return Err(AgentToolError::from_upstream(&code, msg, None));
                         }
                         Ok(Value::Array(self.transfers.lock().unwrap().clone()))
@@ -3339,8 +4252,13 @@ mod fake_tests {
                         self.uploads.lock().unwrap().push(params.clone());
                         Ok(json!(["task-up-1"]))
                     }
-                    "transfer.pause" | "transfer.resume" | "transfer.retry" | "transfer.cancel" => Ok(json!({"done": true})),
-                    _ => Err(AgentToolError::new(AgentError::InvalidArg, format!("fake 未实现 {method}"))),
+                    "transfer.pause" | "transfer.resume" | "transfer.retry" | "transfer.cancel" => {
+                        Ok(json!({"done": true}))
+                    }
+                    _ => Err(AgentToolError::new(
+                        AgentError::InvalidArg,
+                        format!("fake 未实现 {method}"),
+                    )),
                 }
             })
         }
@@ -3376,13 +4294,21 @@ mod fake_tests {
     }
 
     fn ctx_with(scope: ScopeSnapshot) -> ToolContext {
-        ToolContext { actor: "agent".into(), generation: 1, scope }
+        ToolContext {
+            actor: "agent".into(),
+            generation: 1,
+            scope,
+        }
     }
 
     fn scope(roots: &[&str], write: bool, local_write: &[&std::path::Path]) -> ScopeSnapshot {
         ScopeSnapshot {
             remote_roots: roots.iter().map(|s| s.to_string()).collect(),
-            write_mode: if write { "scoped-write".into() } else { "read-only".into() },
+            write_mode: if write {
+                "scoped-write".into()
+            } else {
+                "read-only".into()
+            },
             allow_delete: false,
             local_read_roots: vec![],
             local_write_roots: local_write.iter().map(|p| p.to_path_buf()).collect(),
@@ -3396,7 +4322,10 @@ mod fake_tests {
     }
 
     async fn run(h: &Harness, ctx: &ToolContext, name: &str, args: Value) -> Value {
-        h.tools.execute(ctx, name, &args).await.unwrap_or_else(|e| json!({"error": e.to_json()}))
+        h.tools
+            .execute(ctx, name, &args)
+            .await
+            .unwrap_or_else(|e| json!({"error": e.to_json()}))
     }
 
     #[tokio::test]
@@ -3413,7 +4342,10 @@ mod fake_tests {
         let out2 = run(&h2, &ctx2, "list_dir", json!({"size": 500})).await;
         assert_eq!(out2["size"], 200);
         assert_eq!(out2["truncated"], true);
-        assert!(out2["truncation_note"].as_str().unwrap().contains("超过单页上限"));
+        assert!(out2["truncation_note"]
+            .as_str()
+            .unwrap()
+            .contains("超过单页上限"));
         assert_eq!(out2["list"].as_array().unwrap().len(), 1);
     }
 
@@ -3453,12 +4385,21 @@ mod fake_tests {
             ("download_files", json!({"fids": ["a"]})),
             ("upload_file", json!({"local_path": src.to_string_lossy()})),
             ("save_text_file", json!({"name": "n.txt", "text": "t"})),
-            ("transfer_control", json!({"task_id": "t1", "action": "pause"})),
-            ("plan_execute", json!({"plan_id": "p", "revision": 1, "content_hash": "h"})),
+            (
+                "transfer_control",
+                json!({"task_id": "t1", "action": "pause"}),
+            ),
+            (
+                "plan_execute",
+                json!({"plan_id": "p", "revision": 1, "content_hash": "h"}),
+            ),
             ("delete_entries", json!({"fids": ["a"], "dry_run": true})),
         ] {
             let out = run(&h, &ctx, name, args).await;
-            assert_eq!(out["error"]["code"], "AGENT_READ_ONLY", "{name} 应被只读拦截: {out}");
+            assert_eq!(
+                out["error"]["code"], "AGENT_READ_ONLY",
+                "{name} 应被只读拦截: {out}"
+            );
         }
         // 假网盘确认没有任何写发生
         assert!(h.deps.uploads.lock().unwrap().is_empty());
@@ -3471,7 +4412,13 @@ mod fake_tests {
         h.deps.add("f1", "报告.txt", false, "root", 3);
         h.deps.add("f2", "图片.jpg", false, "root", 3);
         // 默认 scoped-write 但 allow_delete=false 时，必须拒绝删除！
-        let ro_del = run(&h, &ctx_with(scope(&["root"], true, &[])), "delete_entries", json!({"fids": ["f1"]})).await;
+        let ro_del = run(
+            &h,
+            &ctx_with(scope(&["root"], true, &[])),
+            "delete_entries",
+            json!({"fids": ["f1"]}),
+        )
+        .await;
         assert_eq!(ro_del["error"]["code"], "AGENT_READ_ONLY");
         let ctx = ctx_with(scope_deletable(&["root"], &[]));
         // dry_run 默认 true → 只列目标，不删除
@@ -3480,14 +4427,25 @@ mod fake_tests {
         assert_eq!(out["entries"].as_array().unwrap().len(), 2);
         assert!(h.deps.removed.lock().unwrap().is_empty());
         // 错误名称 → 拒绝
-        let bad = run(&h, &ctx, "delete_entries", json!({"fids": ["f1","f2"], "dry_run": false, "confirm_names": ["报告.txt"]})).await;
+        let bad = run(
+            &h,
+            &ctx,
+            "delete_entries",
+            json!({"fids": ["f1","f2"], "dry_run": false, "confirm_names": ["报告.txt"]}),
+        )
+        .await;
         assert_eq!(bad["error"]["code"], "AGENT_CONFLICT");
         assert!(h.deps.removed.lock().unwrap().is_empty());
         // 正确名称 → 删除并逐项核对为 deleted
         let ok = run(&h, &ctx, "delete_entries", json!({"fids": ["f1","f2"], "dry_run": false, "confirm_names": ["图片.jpg","报告.txt"]})).await;
         assert_eq!(ok["deleted_to_recycle"], true);
-        assert_eq!(ok["accepted"],true,"异步受理不等于 done=false 时未受理");
-        let mut statuses: Vec<&str> = ok["results"].as_array().unwrap().iter().map(|r| r["status"].as_str().unwrap()).collect();
+        assert_eq!(ok["accepted"], true, "异步受理不等于 done=false 时未受理");
+        let mut statuses: Vec<&str> = ok["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["status"].as_str().unwrap())
+            .collect();
         statuses.sort();
         assert_eq!(statuses, vec!["deleted", "deleted"]);
         let removed = h.deps.removed.lock().unwrap().clone();
@@ -3496,35 +4454,72 @@ mod fake_tests {
 
     #[tokio::test]
     async fn approximate_recent_metadata_cannot_authorize_a_remote_object() {
-        let h=harness(scope(&["root"],true,&[]));
-        h.tools.shared.remember("gone","root","old.txt",false);
-        let out=run(&h,&ctx_with(scope(&["root"],true,&[])),"file_info",json!({"fid":"gone"})).await;
-        assert_eq!(out["error"]["code"],"AGENT_OUT_OF_SCOPE");
+        let h = harness(scope(&["root"], true, &[]));
+        h.tools.shared.remember("gone", "root", "old.txt", false);
+        let out = run(
+            &h,
+            &ctx_with(scope(&["root"], true, &[])),
+            "file_info",
+            json!({"fid":"gone"}),
+        )
+        .await;
+        assert_eq!(out["error"]["code"], "AGENT_OUT_OF_SCOPE");
     }
 
     #[tokio::test]
     async fn rename_reads_fresh_metadata_and_async_moves_are_accepted_before_completion() {
-        let h=harness(scope(&["root"],true,&[]));let ctx=ctx_with(scope(&["root"],true,&[]));
-        h.deps.add("f1","old.txt",false,"root",3);h.deps.mkdir("dest","dest","root");
-        let renamed=run(&h,&ctx,"rename_entry",json!({"fid":"f1","name":"new.txt"})).await;
-        assert_eq!(renamed["verified"],true);assert_eq!(renamed["observed_after"],"new.txt");
-        let moved=run(&h,&ctx,"move_entries",json!({"fids":["f1"],"to_fid":"dest"})).await;
-        assert_eq!(moved["accepted"],true);assert_eq!(moved["completed"],false);
-        assert_eq!(h.deps.nodes.lock().unwrap()["f1"]["pdirFid"],"dest");
-        let copied=run(&h,&ctx,"copy_entries",json!({"fids":["f1"],"to_fid":"root"})).await;
-        assert_eq!(copied["accepted"],true);assert_eq!(copied["completed"],false);
+        let h = harness(scope(&["root"], true, &[]));
+        let ctx = ctx_with(scope(&["root"], true, &[]));
+        h.deps.add("f1", "old.txt", false, "root", 3);
+        h.deps.mkdir("dest", "dest", "root");
+        let renamed = run(
+            &h,
+            &ctx,
+            "rename_entry",
+            json!({"fid":"f1","name":"new.txt"}),
+        )
+        .await;
+        assert_eq!(renamed["verified"], true);
+        assert_eq!(renamed["observed_after"], "new.txt");
+        let moved = run(
+            &h,
+            &ctx,
+            "move_entries",
+            json!({"fids":["f1"],"to_fid":"dest"}),
+        )
+        .await;
+        assert_eq!(moved["accepted"], true);
+        assert_eq!(moved["completed"], false);
+        assert_eq!(h.deps.nodes.lock().unwrap()["f1"]["pdirFid"], "dest");
+        let copied = run(
+            &h,
+            &ctx,
+            "copy_entries",
+            json!({"fids":["f1"],"to_fid":"root"}),
+        )
+        .await;
+        assert_eq!(copied["accepted"], true);
+        assert_eq!(copied["completed"], false);
     }
 
     #[tokio::test]
     async fn accepted_delete_with_unavailable_verification_is_not_confirmed_deleted() {
-        let h=harness(scope_deletable(&["root"],&[]));
-        h.deps.add("f1","报告.txt",false,"root",3);
-        h.deps.fail_removed_lookup.store(true,std::sync::atomic::Ordering::Relaxed);
-        let out=run(&h,&ctx_with(scope_deletable(&["root"],&[])),"delete_entries",json!({"fids":["f1"],"dry_run":false,"confirm_names":["报告.txt"]})).await;
-        assert_eq!(out["accepted"],true);
-        assert_eq!(out["deleted_to_recycle"],false);
-        assert_eq!(out["results"][0]["status"],"uncertain");
-        assert_eq!(h.deps.removed.lock().unwrap().as_slice(),["f1"]);
+        let h = harness(scope_deletable(&["root"], &[]));
+        h.deps.add("f1", "报告.txt", false, "root", 3);
+        h.deps
+            .fail_removed_lookup
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let out = run(
+            &h,
+            &ctx_with(scope_deletable(&["root"], &[])),
+            "delete_entries",
+            json!({"fids":["f1"],"dry_run":false,"confirm_names":["报告.txt"]}),
+        )
+        .await;
+        assert_eq!(out["accepted"], true);
+        assert_eq!(out["deleted_to_recycle"], false);
+        assert_eq!(out["results"][0]["status"], "uncertain");
+        assert_eq!(h.deps.removed.lock().unwrap().as_slice(), ["f1"]);
     }
 
     #[tokio::test]
@@ -3534,10 +4529,22 @@ mod fake_tests {
         h.deps.mkdir("folder-1", "待删目录", "root");
         h.deps.add("child-1", "child.txt", false, "folder-1", 1);
         let ctx = ctx_with(scope_deletable(&["root"], &[]));
-        let bad = run(&h, &ctx, "delete_entries", json!({"fids": ["outside"], "dry_run": false, "confirm_names": ["x"]})).await;
+        let bad = run(
+            &h,
+            &ctx,
+            "delete_entries",
+            json!({"fids": ["outside"], "dry_run": false, "confirm_names": ["x"]}),
+        )
+        .await;
         assert_eq!(bad["error"]["code"], "AGENT_OUT_OF_SCOPE");
         // 目录删除连带子项
-        let ok = run(&h, &ctx, "delete_entries", json!({"fids": ["folder-1"], "dry_run": false, "confirm_names": ["待删目录"]})).await;
+        let ok = run(
+            &h,
+            &ctx,
+            "delete_entries",
+            json!({"fids": ["folder-1"], "dry_run": false, "confirm_names": ["待删目录"]}),
+        )
+        .await;
         assert_eq!(ok["results"][0]["status"], "deleted");
         let removed = h.deps.removed.lock().unwrap().clone();
         assert!(removed.contains(&"folder-1".to_string()));
@@ -3550,11 +4557,23 @@ mod fake_tests {
         h.deps.mkdir("dir-a", "A", "root");
         h.deps.mkdir("dir-a-child", "child", "dir-a");
         let ctx = ctx_with(scope(&["root"], true, &[]));
-        let out = run(&h, &ctx, "move_entries", json!({"fids": ["dir-a"], "to_fid": "dir-a-child"})).await;
+        let out = run(
+            &h,
+            &ctx,
+            "move_entries",
+            json!({"fids": ["dir-a"], "to_fid": "dir-a-child"}),
+        )
+        .await;
         assert_eq!(out["error"]["code"], "AGENT_INVALID_ARG");
         assert!(out["error"]["message"].as_str().unwrap().contains("子目录"));
         // 移动到自身
-        let out2 = run(&h, &ctx, "move_entries", json!({"fids": ["dir-a"], "to_fid": "dir-a"})).await;
+        let out2 = run(
+            &h,
+            &ctx,
+            "move_entries",
+            json!({"fids": ["dir-a"], "to_fid": "dir-a"}),
+        )
+        .await;
         assert_eq!(out2["error"]["code"], "AGENT_INVALID_ARG");
     }
 
@@ -3563,12 +4582,30 @@ mod fake_tests {
         let h = harness(scope(&["root"], true, &[]));
         h.deps.transfers.lock().unwrap().push(json!({"id":"t1","kind":"download","fid":"root","name":"a","size":1,"transferred":0,"status":"running","attempts":0,"createdAt":0,"updatedAt":0}));
         let ctx = ctx_with(scope(&["root"], true, &[]));
-        let bad = run(&h, &ctx, "transfer_control", json!({"task_id":"t1","action":"clear"})).await;
+        let bad = run(
+            &h,
+            &ctx,
+            "transfer_control",
+            json!({"task_id":"t1","action":"clear"}),
+        )
+        .await;
         assert_eq!(bad["error"]["code"], "AGENT_INVALID_ARG");
         let ro_ctx = ctx_with(scope(&["root"], false, &[]));
-        let ro = run(&h, &ro_ctx, "transfer_control", json!({"task_id":"t1","action":"pause"})).await;
+        let ro = run(
+            &h,
+            &ro_ctx,
+            "transfer_control",
+            json!({"task_id":"t1","action":"pause"}),
+        )
+        .await;
         assert_eq!(ro["error"]["code"], "AGENT_READ_ONLY");
-        let ok = run(&h, &ctx, "transfer_control", json!({"task_id":"t1","action":"pause"})).await;
+        let ok = run(
+            &h,
+            &ctx,
+            "transfer_control",
+            json!({"task_id":"t1","action":"pause"}),
+        )
+        .await;
         assert_eq!(ok["action"], "pause");
         assert_eq!(ok["status_before"], "running");
     }
@@ -3583,17 +4620,40 @@ mod fake_tests {
         h.deps.add("f-in-d2", "c.txt", false, "d2", 1);
         let ctx = ctx_with(scope(&["root"], true, &[]));
         // 深度 1：只能看到根下文件；子目录因深度上限 incomplete_subtrees+1
-        let out = run(&h, &ctx, "tree_dir", json!({"root_fid": "root", "max_depth": 1, "max_entries": 100})).await;
+        let out = run(
+            &h,
+            &ctx,
+            "tree_dir",
+            json!({"root_fid": "root", "max_depth": 1, "max_entries": 100}),
+        )
+        .await;
         assert_eq!(out["count"], 1);
         assert_eq!(out["incomplete_subtrees"], 1);
         // 深度 2 + include_dirs：看到 D1 与其中文件；D2 计为未展开
-        let out2 = run(&h, &ctx, "tree_dir", json!({"root_fid": "root", "max_depth": 2, "max_entries": 100, "include_dirs": true})).await;
-        let rels: Vec<&str> = out2["entries"].as_array().unwrap().iter().map(|e| e["rel_path"].as_str().unwrap()).collect();
+        let out2 = run(
+            &h,
+            &ctx,
+            "tree_dir",
+            json!({"root_fid": "root", "max_depth": 2, "max_entries": 100, "include_dirs": true}),
+        )
+        .await;
+        let rels: Vec<&str> = out2["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["rel_path"].as_str().unwrap())
+            .collect();
         assert!(rels.contains(&"D1"));
         assert!(rels.contains(&"D1/b.txt"));
         assert_eq!(out2["incomplete_subtrees"], 1);
         // 条目上限截断
-        let out3 = run(&h, &ctx, "tree_dir", json!({"root_fid": "root", "max_depth": 8, "max_entries": 1})).await;
+        let out3 = run(
+            &h,
+            &ctx,
+            "tree_dir",
+            json!({"root_fid": "root", "max_depth": 8, "max_entries": 1}),
+        )
+        .await;
         assert_eq!(out3["truncated"], true);
     }
 
@@ -3603,21 +4663,45 @@ mod fake_tests {
         h.deps.add("p1", "photo.jpg", false, "root", 3);
         h.deps.add("p2", "doc.pdf", false, "root", 3);
         let ctx = ctx_with(scope(&["root"], true, &[]));
-        let out = run(&h, &ctx, "plan_create", json!({"root_fid": "root", "by": "ext"})).await;
+        let out = run(
+            &h,
+            &ctx,
+            "plan_create",
+            json!({"root_fid": "root", "by": "ext"}),
+        )
+        .await;
         let plan = out["plan"].clone();
         let plan_id = plan["plan_id"].as_str().unwrap().to_string();
         let revision = plan["revision"].as_u64().unwrap();
         let hash = plan["content_hash"].as_str().unwrap().to_string();
         assert_eq!(plan["summary"]["total"], 2);
         // 缺哈希 → PLAN_STALE
-        let exec1 = run(&h, &ctx, "plan_execute", json!({"plan_id": plan_id, "revision": revision})).await;
+        let exec1 = run(
+            &h,
+            &ctx,
+            "plan_execute",
+            json!({"plan_id": plan_id, "revision": revision}),
+        )
+        .await;
         assert_eq!(exec1["error"]["code"], "AGENT_PLAN_STALE");
         // 正确授权 → 执行成功（move 到「图片」「文档」目录）
-        let exec2 = run(&h, &ctx, "plan_execute", json!({"plan_id": plan_id, "revision": revision, "content_hash": hash})).await;
+        let exec2 = run(
+            &h,
+            &ctx,
+            "plan_execute",
+            json!({"plan_id": plan_id, "revision": revision, "content_hash": hash}),
+        )
+        .await;
         assert_eq!(exec2["summary"]["accepted"], 2);
         assert_eq!(exec2["partial"], false);
         // 重复执行 → CONFLICT
-        let exec3 = run(&h, &ctx, "plan_execute", json!({"plan_id": plan_id, "revision": revision, "content_hash": plan["content_hash"]})).await;
+        let exec3 = run(
+            &h,
+            &ctx,
+            "plan_execute",
+            json!({"plan_id": plan_id, "revision": revision, "content_hash": plan["content_hash"]}),
+        )
+        .await;
         assert_eq!(exec3["error"]["code"], "AGENT_CONFLICT");
     }
 
@@ -3628,10 +4712,22 @@ mod fake_tests {
         let src = std::env::temp_dir().join("qk-agent-src.txt");
         std::fs::write(&src, b"hi").unwrap();
         let ctx = ctx_with(scope(&["root"], true, &[&tmp]));
-        let bad = run(&h, &ctx, "upload_file", json!({"local_path": src.to_string_lossy(), "name": "../evil.txt"})).await;
+        let bad = run(
+            &h,
+            &ctx,
+            "upload_file",
+            json!({"local_path": src.to_string_lossy(), "name": "../evil.txt"}),
+        )
+        .await;
         assert_eq!(bad["error"]["code"], "AGENT_INVALID_ARG");
         // 改名上传 → 使用 staged 副本，原文件不动
-        let ok = run(&h, &ctx, "upload_file", json!({"local_path": src.to_string_lossy(), "name": "renamed.txt", "wait": false})).await;
+        let ok = run(
+            &h,
+            &ctx,
+            "upload_file",
+            json!({"local_path": src.to_string_lossy(), "name": "renamed.txt", "wait": false}),
+        )
+        .await;
         assert_eq!(ok["name"], "renamed.txt");
         let uploads = h.deps.uploads.lock().unwrap().clone();
         assert_eq!(uploads.len(), 1);
@@ -3653,7 +4749,10 @@ mod fake_tests {
         }
         impl ConfigSource for Source {
             fn access(&self) -> AccessSnapshot {
-                AccessSnapshot { enabled: true, token: self.token.clone() }
+                AccessSnapshot {
+                    enabled: true,
+                    token: self.token.clone(),
+                }
             }
             fn scope(&self) -> ScopeSnapshot {
                 self.scope.clone()
@@ -3667,12 +4766,23 @@ mod fake_tests {
         let registry: std::sync::Arc<dyn crate::registry::ToolRegistry> = h.tools.clone();
         let journal = std::sync::Arc::new(crate::journal::Journal::open(&h.dir).unwrap());
         let gateway = std::sync::Arc::new(AgentGateway::new(source, registry, journal));
-        #[cfg(unix)] let sock = h.dir.join("bridge.sock");
-        #[cfg(windows)] let sock=std::path::PathBuf::from(format!(r"\\.\pipe\qk-cli-test-{}",uuid::Uuid::new_v4()));
-        gateway.clone().start(&sock.to_string_lossy()).await.unwrap();
+        #[cfg(unix)]
+        let sock = h.dir.join("bridge.sock");
+        #[cfg(windows)]
+        let sock =
+            std::path::PathBuf::from(format!(r"\\.\pipe\qk-cli-test-{}", uuid::Uuid::new_v4()));
+        gateway
+            .clone()
+            .start(&sock.to_string_lossy())
+            .await
+            .unwrap();
 
         let script = std::env::var_os("QDL_REPO_ROOT")
-            .map(|r| std::path::PathBuf::from(r).join("tools").join("agent-cli.js"))
+            .map(|r| {
+                std::path::PathBuf::from(r)
+                    .join("tools")
+                    .join("agent-cli.js")
+            })
             .filter(|p| p.exists())
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| format!("{}/../../tools/agent-cli.js", env!("CARGO_MANIFEST_DIR")));
@@ -3696,7 +4806,11 @@ mod fake_tests {
 
         // 1) status：真实 CLI 能认证并读到网关状态
         let out = run_cli(vec!["status".into()]).await.unwrap();
-        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("\"toolCount\": 20"), "output={stdout}");
 
@@ -3714,7 +4828,11 @@ mod fake_tests {
         ])
         .await
         .unwrap();
-        assert!(out3.status.success(), "stderr={}", String::from_utf8_lossy(&out3.stderr));
+        assert!(
+            out3.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out3.stderr)
+        );
         let stdout3 = String::from_utf8_lossy(&out3.stdout);
         assert!(stdout3.contains("a.txt"), "output={stdout3}");
 
@@ -3745,7 +4863,14 @@ mod fake_tests {
         let ctx = ctx_with(scope(&["root"], true, &[]));
         let out = run(&h, &ctx, "drive_status", json!({})).await;
         let text = out.to_string().to_lowercase();
-        for bad in ["token", "cookie", "authorization", "secret", "password", "session"] {
+        for bad in [
+            "token",
+            "cookie",
+            "authorization",
+            "secret",
+            "password",
+            "session",
+        ] {
             assert!(!text.contains(bad), "drive_status 不应包含 {bad}");
         }
         assert_eq!(out["logged_in"], true);
@@ -3876,7 +5001,13 @@ mod fake_tests {
     async fn search_files_requires_remote_roots_and_defaults_to_only_in_scope() {
         let h = harness(scope(&[], false, &[]));
         // 无授权目录 → 拒绝
-        let denied = run(&h, &ctx_with(scope(&[], false, &[])), "search_files", json!({"keyword": "doc"})).await;
+        let denied = run(
+            &h,
+            &ctx_with(scope(&[], false, &[])),
+            "search_files",
+            json!({"keyword": "doc"}),
+        )
+        .await;
         assert_eq!(denied["error"]["code"], "AGENT_OUT_OF_SCOPE");
 
         // 有授权目录：默认 only_in_scope=true，不泄漏未授权目录的同名文件
@@ -3908,7 +5039,10 @@ mod fake_tests {
         struct Src(PathBuf);
         impl ConfigSource for Src {
             fn access(&self) -> AccessSnapshot {
-                AccessSnapshot { enabled: true, token: "a".repeat(64) }
+                AccessSnapshot {
+                    enabled: true,
+                    token: "a".repeat(64),
+                }
             }
             fn scope(&self) -> ScopeSnapshot {
                 ScopeSnapshot {
@@ -3937,8 +5071,14 @@ mod fake_tests {
         let records = h.tools.journal.list(20, None);
         assert_eq!(records.len(), 1, "不得重复写两条审计记录: {records:?}");
         let dumped = serde_json::to_string(&records).unwrap();
-        assert!(!dumped.contains(secret_body), "审计日志绝不能包含正文内容: {dumped}");
-        assert_eq!(records[0]["detail"]["args"]["text_bytes"], json!(secret_body.len()));
+        assert!(
+            !dumped.contains(secret_body),
+            "审计日志绝不能包含正文内容: {dumped}"
+        );
+        assert_eq!(
+            records[0]["detail"]["args"]["text_bytes"],
+            json!(secret_body.len())
+        );
     }
 
     #[tokio::test]
@@ -3953,10 +5093,21 @@ mod fake_tests {
             json!({"id":"in-local","kind":"download","name":"ok.bin","status":"done","localPath": work.path().join("ok.bin").to_string_lossy()}),
         ]);
         let listed = run(&h, &ctx, "list_transfers", json!({})).await;
-        let ids: Vec<&str> = listed["tasks"].as_array().unwrap().iter().filter_map(|t| t["id"].as_str()).collect();
+        let ids: Vec<&str> = listed["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
         assert_eq!(ids, vec!["in-local"]);
 
-        let denied = run(&h, &ctx, "transfer_control", json!({"task_id": "no-ref", "action": "pause"})).await;
+        let denied = run(
+            &h,
+            &ctx,
+            "transfer_control",
+            json!({"task_id": "no-ref", "action": "pause"}),
+        )
+        .await;
         assert_eq!(denied["error"]["code"], "AGENT_OUT_OF_SCOPE");
     }
 
@@ -3969,10 +5120,22 @@ mod fake_tests {
         // A14 offset reading with multibyte UTF-8 boundary
         let large_p = work.path().join("utf8.txt");
         std::fs::write(&large_p, "你好世界ABC".as_bytes()).unwrap();
-        let r1 = run(&h, &ctx, "read_text_file", json!({"path": large_p.to_string_lossy(), "offset": 0, "max_bytes": 6})).await;
+        let r1 = run(
+            &h,
+            &ctx,
+            "read_text_file",
+            json!({"path": large_p.to_string_lossy(), "offset": 0, "max_bytes": 6}),
+        )
+        .await;
         assert_eq!(r1["text"], "你好");
         assert_eq!(r1["has_more"], true);
-        let r2 = run(&h, &ctx, "read_text_file", json!({"path": large_p.to_string_lossy(), "offset": 7, "max_bytes": 100})).await;
+        let r2 = run(
+            &h,
+            &ctx,
+            "read_text_file",
+            json!({"path": large_p.to_string_lossy(), "offset": 7, "max_bytes": 100}),
+        )
+        .await;
         assert_eq!(r2["text"], "界ABC");
         assert_eq!(r2["sha256_of"], "read_slice");
 
@@ -3984,22 +5147,40 @@ mod fake_tests {
             "id": "dl-stale", "kind": "download", "fid": "f-cloud", "status": "done",
             "localPath": cached.to_string_lossy(), "updatedAt": 1000
         }));
-        let stale = run(&h, &ctx, "read_text_file", json!({"fid": "f-cloud", "download_if_missing": false})).await;
+        let stale = run(
+            &h,
+            &ctx,
+            "read_text_file",
+            json!({"fid": "f-cloud", "download_if_missing": false}),
+        )
+        .await;
         assert_eq!(stale["error"]["code"], "AGENT_CONFLICT");
 
         // S04 move filters already_in_target and verifies target is dir
         h.deps.add("f-in-root", "inroot.txt", false, "root", 1);
         h.deps.mkdir("dir-target", "目标", "root");
-        let not_dir = run(&h, &ctx, "move_entries", json!({"fids": ["f-in-root"], "to_fid": "f-cloud"})).await;
+        let not_dir = run(
+            &h,
+            &ctx,
+            "move_entries",
+            json!({"fids": ["f-in-root"], "to_fid": "f-cloud"}),
+        )
+        .await;
         assert_eq!(not_dir["error"]["code"], "AGENT_INVALID_ARG");
 
         // S05 custom ext_groups priority + plan parent drift A01
         h.deps.add("pdf-1", "report.pdf", false, "root", 10);
-        let created = run(&h, &ctx, "plan_create", json!({
-            "root_fid": "root",
-            "by": "ext",
-            "ext_groups": {"资料": ["pdf"]}
-        })).await;
+        let created = run(
+            &h,
+            &ctx,
+            "plan_create",
+            json!({
+                "root_fid": "root",
+                "by": "ext",
+                "ext_groups": {"资料": ["pdf"]}
+            }),
+        )
+        .await;
         let pdf_entry = created["entries"]
             .as_array()
             .unwrap()
@@ -4009,11 +5190,17 @@ mod fake_tests {
         assert_eq!(pdf_entry["to_dir"], "资料");
         // Move pdf-1 to dir-target before plan_execute -> A01 marks unknown
         h.deps.nodes.lock().unwrap().get_mut("pdf-1").unwrap()["pdirFid"] = json!("dir-target");
-        let exec = run(&h, &ctx, "plan_execute", json!({
-            "plan_id": created["plan"]["plan_id"],
-            "revision": created["plan"]["revision"],
-            "content_hash": created["plan"]["content_hash"],
-        })).await;
+        let exec = run(
+            &h,
+            &ctx,
+            "plan_execute",
+            json!({
+                "plan_id": created["plan"]["plan_id"],
+                "revision": created["plan"]["revision"],
+                "content_hash": created["plan"]["content_hash"],
+            }),
+        )
+        .await;
         let pdf_res = exec["results"]
             .as_array()
             .unwrap()

@@ -9,6 +9,8 @@ loopback control port or sidecar process is required.
 once from `downloadConcurrency`. A file uses one connection by default. The
 `downloadSegments` setting can opt a new file into 2–4 parallel Range segments
 when the file is at least 16 MiB and the server proves stable Range support.
+Value `0` selects automatic mode: it stays single-connection until measured
+samples from that host prove a segmented mode is consistently faster.
 
 Old profiles are migrated once on open: the retired `downloadParallel` and
 `downloadStrategy` fields are removed while unknown future fields are kept.
@@ -70,6 +72,31 @@ whole file is MD5-verified before publication.
 The manager owns a global 16-connection budget across active downloads. Range
 requests that stop being supported, return invalid boundaries or exceed a
 segment are never merged silently.
+
+Each host is additionally limited to eight connections. Acquiring a connection
+first reserves the host slot and then the global slot, so a saturated host
+cannot consume the full global budget while another host remains workable.
+The scheduler keeps a five-minute in-memory Range capability cache and
+per-host EWMA throughput samples for 1/2/4-way modes. Automatic mode requires
+at least two samples and a 15% gain over single-connection throughput. If a
+segmented mode receives at least two samples and remains more than 10% slower
+than a measured single connection, the host enters a ten-minute cooldown and
+new automatic/fixed tasks fall back to one connection. Signed URLs and Cookie
+values are never part of this cache.
+
+Resumed single-connection downloads scan the already written prefix while the
+remaining bytes are downloaded. The scanner reports percentage, byte rate and
+ETA through the normal task snapshot, then continues the same MD5 state over
+the suffix; it never skips full-file verification. Segmented tasks verify the
+assembled file once and report the same progress fields. Cancellation is
+checked on every read buffer and clears the ephemeral verification fields.
+
+The manager samples local interfaces, proxy environment changes and
+sleep-induced wall-clock jumps every three seconds. A detected change rebuilds
+the download HTTP client, advances a network epoch, wakes retry waits and lets
+the next attempt fetch a fresh signed URL. Waiting tasks retain the global
+concurrency budget; a retry interrupted by a real network change uses a short
+80 ms first delay before returning to bounded exponential backoff.
 
 ## Pause, cancel, retry and restart
 

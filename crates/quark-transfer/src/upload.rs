@@ -7,18 +7,11 @@
 use crate::manager::{
     current_file_stamp, err, is_upload_checkpoint_fresh, Result, RunTelemetry, TransferManager,
 };
-use libquarkpan::{
-    QuarkPan, QuarkPanError, UploadPrepareResult, UploadResume, UploadResumeState,
-};
+use libquarkpan::{QuarkPan, QuarkPanError, UploadPrepareResult, UploadResume, UploadResumeState};
 use md5::Md5;
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
-use std::{
-    fs::File,
-    io::Read,
-    path::Path,
-    sync::Arc,
-};
+use std::{fs::File, io::Read, path::Path, sync::Arc};
 use tokio::io::AsyncSeekExt;
 use tokio_util::{io::ReaderStream, sync::CancellationToken};
 
@@ -64,8 +57,8 @@ fn map_upload_error(error: QuarkPanError) -> quark_core::Error {
 }
 
 fn hash_file_sync(path: &str, token: CancellationToken) -> Result<FileHashes> {
-    let mut file = File::open(path)
-        .map_err(|error| err("LOCAL_IO", format!("无法打开上传文件：{error}")))?;
+    let mut file =
+        File::open(path).map_err(|error| err("LOCAL_IO", format!("无法打开上传文件：{error}")))?;
     let mut md5 = Md5::new();
     let mut sha1 = Sha1::new();
     let mut buffer = vec![0_u8; 1024 * 1024];
@@ -120,8 +113,28 @@ fn checkpoint_with_source_stamp(
     Value::Object(checkpoint)
 }
 
-fn client_for_cookie(cookie: String, api_base: Option<&str>) -> quark_core::Result<QuarkPan> {
-    let mut builder = QuarkPan::builder().cookie(cookie);
+pub(crate) fn make_upload_client(no_proxy: bool) -> Result<reqwest::Client> {
+    let mut builder = libquarkpan::http_client_builder();
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|_| err("NETWORK", "上传网络客户端初始化失败"))
+}
+
+fn client_for_cookie<F>(
+    cookie_provider: F,
+    manager: &TransferManager,
+    api_base: Option<&str>,
+) -> quark_core::Result<QuarkPan>
+where
+    F: Fn() -> String + Send + Sync + 'static,
+{
+    let client_manager = manager.clone();
+    let mut builder = QuarkPan::builder()
+        .cookie_provider(cookie_provider)
+        .http_client_provider(move || client_manager.upload_client_snapshot());
     if let Some(api_base) = api_base.map(str::trim).filter(|base| !base.is_empty()) {
         builder = builder.api_base_url(api_base);
     }
@@ -139,7 +152,20 @@ pub(crate) async fn run_upload(
     tel: &Arc<RunTelemetry>,
 ) -> Result<()> {
     let api_base = std::env::var(API_BASE_ENV).ok();
-    run_upload_with_base(manager, id, token, tel, api_base.as_deref()).await
+    let part_concurrency = std::env::var("QDL_UPLOAD_PART_CONCURRENCY")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 2);
+    run_upload_with_base(
+        manager,
+        id,
+        token,
+        tel,
+        api_base.as_deref(),
+        part_concurrency,
+    )
+    .await
 }
 
 async fn run_upload_with_base(
@@ -148,6 +174,7 @@ async fn run_upload_with_base(
     token: &CancellationToken,
     tel: &Arc<RunTelemetry>,
     api_base: Option<&str>,
+    part_concurrency: usize,
 ) -> Result<()> {
     let task = manager.task(id)?;
     if task.kind != "upload" {
@@ -205,8 +232,7 @@ async fn run_upload_with_base(
         } else {
             resume_state.part_etags.len().saturating_add(1) == next as usize
         };
-        let offset = u64::from(next.max(1).saturating_sub(1))
-            .checked_mul(resume.part_size);
+        let offset = u64::from(next.max(1).saturating_sub(1)).checked_mul(resume.part_size);
         etags_match && offset.is_some_and(|offset| offset <= resume.size)
     });
     if resume.is_some() && !state_offset_matches {
@@ -214,9 +240,11 @@ async fn run_upload_with_base(
         resume_state = UploadResumeState::default();
     }
 
-    let client = client_for_cookie(cookie, api_base)?;
+    let cookie_core = manager.inner.core.clone();
+    let client = client_for_cookie(move || cookie_core.cookie_header(), manager, api_base)?;
     let (session, state, checkpoint, part_size, size) = if let Some(resume) = resume {
-        tel.resumed.store(true, std::sync::atomic::Ordering::Relaxed);
+        tel.resumed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let part_size = resume.part_size;
         let size = resume.size;
         let state = resume_state;
@@ -264,8 +292,7 @@ async fn run_upload_with_base(
                 let resume = session.to_resume();
                 let part_size = resume.part_size;
                 let size = resume.size;
-                let mut checkpoint =
-                    checkpoint_with_source_stamp(&task.checkpoint, &stamp_before);
+                let mut checkpoint = checkpoint_with_source_stamp(&task.checkpoint, &stamp_before);
                 checkpoint[RESUME_KEY] = serde_json::to_value(&resume)
                     .map_err(|error| err("LOCAL_IO", format!("保存上传会话失败：{error}")))?;
                 let state = UploadResumeState::default();
@@ -300,24 +327,29 @@ async fn run_upload_with_base(
     let checkpoint_id = id.to_owned();
     let progress_id = id.to_owned();
     let progress_tel = tel.clone();
-    let upload = session.upload_stream_resumable(stream, state, move |part_state| {
-        checkpoint_manager
-            .check_session()
-            .map_err(checkpoint_error)?;
-        let uploaded = (part_state.next_part_number.saturating_sub(1) as u64)
-            .saturating_mul(part_size)
-            .min(size);
-        let mut next = checkpoint.clone();
-        next[RESUME_STATE_KEY] = serde_json::to_value(part_state)
-            .map_err(|error| QuarkPanError::invalid_argument(error.to_string()))?;
-        checkpoint_manager
-            .checkpoint(&checkpoint_id, next)
-            .map_err(checkpoint_error)?;
-        progress_manager
-            .progress_with_telemetry(&progress_id, uploaded, size, Some(&progress_tel))
-            .map_err(checkpoint_error)?;
-        Ok(())
-    });
+    let upload = session.upload_stream_resumable_with_concurrency(
+        stream,
+        state,
+        part_concurrency.clamp(1, 2),
+        move |part_state| {
+            checkpoint_manager
+                .check_session()
+                .map_err(checkpoint_error)?;
+            let uploaded = (part_state.next_part_number.saturating_sub(1) as u64)
+                .saturating_mul(part_size)
+                .min(size);
+            let mut next = checkpoint.clone();
+            next[RESUME_STATE_KEY] = serde_json::to_value(part_state)
+                .map_err(|error| QuarkPanError::invalid_argument(error.to_string()))?;
+            checkpoint_manager
+                .checkpoint(&checkpoint_id, next)
+                .map_err(checkpoint_error)?;
+            progress_manager
+                .progress_with_telemetry(&progress_id, uploaded, size, Some(&progress_tel))
+                .map_err(checkpoint_error)?;
+            Ok(())
+        },
+    );
     tokio::pin!(upload);
     let completed = tokio::select! {
         biased;
@@ -362,12 +394,7 @@ mod tests {
     use super::*;
     use crate::manager::{fixture, now};
     use serde_json::json;
-    use std::{
-        io::Write as _,
-        net::TcpListener,
-        thread,
-        time::Duration,
-    };
+    use std::{io::Write as _, net::TcpListener, thread, time::Duration};
 
     #[test]
     fn hashes_are_computed_in_one_pass() {
@@ -470,6 +497,7 @@ mod tests {
             &CancellationToken::new(),
             &telemetry,
             Some(&format!("http://{address}")),
+            1,
         )
         .await
         .unwrap();
@@ -477,10 +505,8 @@ mod tests {
 
         let task = manager.task(&id).unwrap();
         assert_eq!(task.fid.as_deref(), Some("fid-rapid"));
-        assert!(
-            telemetry
-                .rapid_upload
-                .load(std::sync::atomic::Ordering::Relaxed)
-        );
+        assert!(telemetry
+            .rapid_upload
+            .load(std::sync::atomic::Ordering::Relaxed));
     }
 }

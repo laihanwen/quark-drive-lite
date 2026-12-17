@@ -3,6 +3,7 @@
 //! Downloads use the native Rust HTTP backend and uploads use `libquarkpan`.
 
 mod download;
+mod host_scheduler;
 mod manager;
 mod protocol;
 mod upload;

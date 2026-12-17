@@ -695,6 +695,10 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
           case 'app.closeChoice':
             if (p.remember) fixture.settings.closeAction=p.action;
             return {ok:true,settings:snapshot(fixture.settings)};
+          case 'app.diagnostics': return {
+            webviewMemory:{supported:true,count:5,browser:1,renderer:1,gpu:1,utility:2,workingSetBytes:157286400,privateBytes:104857600},
+            lifecycle:{lastReleaseMs:412,lastRestoreMs:187,releaseCount:1,restoreCount:1,releaseFailures:0,restoreFailures:0}
+          };
           case 'app.info': return {version:'1.0.0',runtime:'Tauri 2 + Rust (Fixture)',platform:'test',arch:'x64'};
           case 'dialog.openPath': case 'dialog.showInFolder': case 'app.quit': return null;
           default: throw {code:'FIXTURE_UNEXPECTED',message:request.method};
@@ -945,7 +949,11 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     for (const [id, value] of [['set-up-part', '5'], ['set-down-segments', '4'], ['set-metadata-timeout', '0'], ['set-close-action', 'tray']]) {
       await evaluate('document.getElementById(' + JSON.stringify(id) + ').value=' + JSON.stringify(value) + ';document.getElementById(' + JSON.stringify(id) + ').dispatchEvent(new Event("change",{bubbles:true}))');
     }
+    await until('__fixture.settings.closeAction==="tray" && !document.getElementById("set-close-warning").hidden', 'close policy warning shown');
+    assert.match(await evaluate('document.getElementById("set-close-summary").textContent'), /直接保留在系统托盘/);
+    assert.match(await evaluate('document.getElementById("set-close-warning-text").textContent'), /不会释放 WebView 内存/);
     await click('#set-release-webview');
+    await until('document.getElementById("set-close-warning").hidden', 'memory warning clears after enabling background release');
     await click('#settings-tab-appearance');
     await click('[data-theme="dark"].seg');
     await until('__fixture.settings.uploadPartConcurrency===5 && __fixture.settings.downloadSegments===4 && __fixture.settings.releaseWebViewInBackground===true && __fixture.settings.closeAction==="tray" && __fixture.settings.backgroundMetadataTimeoutSeconds===0 && document.documentElement.dataset.theme==="dark"', 'settings saved');
@@ -1016,6 +1024,85 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await until('__fixtureCalls.filter(c=>c.method==="app.closeChoice").at(-1)?.params.action==="quit"', 'quit choice reaches native app');
     assert.equal(await evaluate('__fixtureCalls.filter(c=>c.method==="app.closeChoice").at(-1).params.remember'), false);
     assert.equal(await evaluate('__fixture.settings.closeAction'), 'ask');
+  });
+
+  await t.test('tray restore uses a bounded metadata snapshot without credentials', async () => {
+    const result = await evaluate(`(() => {
+      const account = QKUI.state.account;
+      QKUI.state.mode = 'browse';
+      QKUI.state.fid = 'snapshot-folder';
+      QKUI.state.crumbs = [{fid:'0',name:'全部文件'},{fid:'snapshot-folder',name:'快照目录'}];
+      QKUI.state.items = Array.from({length: 420}, (_, i) => ({
+        fid: 'snap-' + i,
+        name: '快照文件-' + i,
+        dir: false,
+        size: i + 1,
+        sizeKnown: true,
+        updatedAt: 10 + i,
+        ext: 'txt',
+        category: 3,
+        downloadUrl: 'https://signed.invalid/private?token=secret',
+        cookie: 'sensitive'
+      }));
+      QKUI.state.itemMap = Object.create(null);
+      QKUI.state.items.forEach(item => { QKUI.state.itemMap[item.fid] = item; });
+      QKUI.state.selected = new Set(['snap-0', 'snap-1']);
+      QKUI.state.sortBy = 'file_type:asc,size:desc';
+      QKUI.state.filter = 'doc';
+      QKUI.state.viewMode = 'grid';
+      const prepared = window.__qdlPrepareBackground();
+      const raw = localStorage.getItem('qdl-directory-snapshots-v1') || '';
+      const saved = JSON.parse(raw);
+      QKUI.state.items = [];
+      QKUI.state.itemMap = Object.create(null);
+      QKUI.state.fid = '0';
+      const restored = QKUI.restoreBackgroundState();
+      return {
+        prepared,
+        restored,
+        directories: saved.length,
+        items: saved[0].items.length,
+        containsCredential: /signed\\.invalid|cookie|downloadUrl|token/i.test(raw),
+        fid: QKUI.state.fid,
+        restoredItems: QKUI.state.items.length,
+        selected: QKUI.state.selected.size,
+        sortBy: QKUI.state.sortBy,
+        filter: QKUI.state.filter,
+        viewMode: QKUI.state.viewMode,
+        account: account.userId
+      };
+    })()`);
+    assert.equal(result.prepared, true);
+    assert.equal(result.restored, true);
+    assert.ok(result.directories >= 1 && result.directories <= 4);
+    assert.equal(result.items, 300);
+    assert.equal(result.containsCredential, false);
+    assert.equal(result.fid, 'snapshot-folder');
+    assert.equal(result.restoredItems, 300);
+    assert.equal(result.selected, 2);
+    assert.equal(result.sortBy, 'file_type:asc,size:desc');
+    assert.equal(result.filter, 'doc');
+    assert.equal(result.viewMode, 'grid');
+
+    await evaluate(`(() => {
+      localStorage.setItem('qdl-directory-snapshots-v1', '{broken');
+      QKUI.state.filter = 'all';
+      QKUI.state.sortBy = 'file_type:asc,updated_at:desc';
+      QKUI.applyViewMode('list', false);
+      __fixtureEmit('qk:auth-changed', {
+        loggedIn: true,
+        expired: false,
+        nickname: 'Other',
+        userId: 'other-user',
+        sessionGeneration: 99
+      });
+      return QKUI.state.account.userId;
+    })()`);
+    await until('localStorage.getItem("qdl-directory-snapshots-v1")===null', 'account change clears snapshots');
+    await evaluate(`__fixtureEmit('qk:auth-changed', __fixture.account)`);
+    await until('QKUI.state.account.userId==="fixture-user" && QKUI.state.fid==="0"', 'fixture account restored');
+    await evaluate('QKUI.state.fid="0";QKUI.state.crumbs=[{fid:"0",name:"全部文件"}];QKUI.state.history=[];QKUI.state.historyIndex=-1;QKUI.setView("files");document.getElementById("search-input").value="fixture";document.getElementById("search-input").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))');
+    await until('QKUI.state.mode==="search" && QKUI.state.items[0]?.fid==="7000" && !QKUI.state.loading', 'snapshot test reset to search fixture');
   });
 
   await t.test('profile settings expose the actual directory and stage or cancel a move', async () => {
@@ -2368,6 +2455,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await click('#settings-tab-support');
     await click('#btn-diagnostics');
     await until('document.querySelector(".diag-wrap tbody tr")', 'diagnostics rows');
+    assert.match(await evaluate('document.querySelector(".diagnostic-panel .dlg-body").textContent'), /WebView 进程：5.*Renderer 1.*最近释放 412 ms/);
     await click('.diag-filter input');
     assert.equal(await evaluate('document.querySelectorAll(".diag-wrap tbody tr").length'), 1);
     assert.equal(await evaluate('document.querySelector(".diag-wrap tbody tr").title'), 'fs.list');

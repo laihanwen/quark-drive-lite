@@ -97,7 +97,13 @@
     }
     const appInfo = await window.qk.app.info();
     check('Rust app info command', typeof appInfo?.version === 'string' && appInfo.version.length > 0);
+    const uiReady = await window.qk.hub.uiReady();
+    check('update readiness handshake', uiReady?.ok === true);
     if (window.qk.platform === 'windows') check('Windows tray initialized', appInfo?.trayAvailable === true);
+    const diagnostics = await window.qk.app.diagnostics();
+    check('WebView process diagnostics contain aggregates only', diagnostics?.webviewMemory?.supported === true &&
+      typeof diagnostics.webviewMemory.count === 'number' && diagnostics.lifecycle &&
+      !JSON.stringify(diagnostics).includes('profile'));
     if (window.qk.platform === 'linux') {
       linuxRuntime = appInfo.linuxRuntime;
       check('Linux runtime reports an active display backend', ['X11', 'Wayland'].includes(linuxRuntime?.display));

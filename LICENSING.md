@@ -6,6 +6,8 @@ Quark Drive Lite 正式采用 **Open Core（混合授权）** 架构：在保护
 
 本文件说明各组件的许可证归属、开源与专有边界、官方完整发行版的双重授权机制、核心引擎源码申请方式及历史版本处理原则。本文件为说明性文档，不修改或限制标准 `LICENSE`（GNU AGPL-3.0）的任何条款。
 
+> 当前仓库在 `vendor/libquarkpan/` 保存了基于 `libquarkpan 0.4.0` 的修改副本，其原许可证为 `GPL-3.0-only`。该目录的完整源码和上游 `LICENSE` 会随公开仓库及包含它的发行物保留；它不是本项目专有引擎，也不改变本项目自有代码的 `AGPL-3.0-only` 许可。分发包含该目录的二进制时，应一并履行适用的 GPL/AGPL 源码与许可告知义务。
+
 ---
 
 ## 1. 组件授权边界总览
@@ -31,7 +33,7 @@ Quark Drive Lite 正式采用 **Open Core（混合授权）** 架构：在保护
 
 > **重要区分**：GitHub Releases 与官方更新通道发布的预编译完整安装包包含 **AGPL 公开组件 + 专有核心自研引擎 + 原有官方私有组件**，因此**官方完整发行版并非纯开源软件**。
 
-- **双重授权合法性**：截至架构迁移基准提交，本仓库全部历史提交均为作者 `xiaodianshiuwu` 单一版权人独立创作，且项目全部第三方依赖中不存在任何 GPL / AGPL / SSPL 强传染性库（详见 [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)）；后续外部贡献者通过 [`CLA.md`](CLA.md) 授予作者对应的双重授权许可。
+- **双重授权与第三方边界**：项目自有代码由作者及适用贡献者按 [`CLA.md`](CLA.md) 授权。当前仓库包含以 `GPL-3.0-only` 发布的 `vendor/libquarkpan/` 修改副本，详见 [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)；任何分发都必须保留该目录与 GPLv3 许可文本，并遵守其源码提供义务。
 - 因此，作为全部自有代码的版权人，作者依法同时：
   1. 将公开部分以标准 **`AGPL-3.0-only`** 协议向社区公开发布；
   2. 将包含专有核心引擎与官方私有组件的**官方预编译完整发行版**以独立软件使用许可（见 [`docs/OFFICIAL_RELEASE_EULA.md`](docs/OFFICIAL_RELEASE_EULA.md)）免费提供给终端用户使用，同时完整履行所有第三方依赖（含 5 个未修改的 MPL-2.0 Crate）的署名与源码告知义务。

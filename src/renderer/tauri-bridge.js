@@ -45,6 +45,7 @@
     app: {
       quit: function () { return call('app.quit'); },
       closeChoice: method('app.closeChoice'),
+      diagnostics: method('app.diagnostics'),
       info: function () { return call('app.info'); },
       profileInfo: method('app.profileInfo'),
       scheduleProfileMove: method('app.scheduleProfileMove'),

@@ -1284,6 +1284,14 @@ body {
   font-weight: 650;
 }
 .close-choice-exit { margin-right: auto; }
+.close-policy-summary {
+  margin: 2px 2px 10px;
+  padding: 8px 10px;
+  border-left: 3px solid var(--primary);
+  border-radius: 0 7px 7px 0;
+  background: var(--primary-soft);
+  color: var(--text-2);
+}
 @media (max-width: 520px) {
   .dlg-close-choice .dlg-foot { align-items: stretch; }
   .close-choice-exit { margin-right: 0; }

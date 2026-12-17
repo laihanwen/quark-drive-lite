@@ -692,10 +692,10 @@
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">单文件下载分片</div>
-            <div class="sethint">默认 1 个连接；可设为 2–4 路 Range 分片。分片仅用于支持 Range 的大文件，总连接数上限为 16。</div>
+            <div class="sethint">默认 1 个连接；0 为实测收益稳定后的自动分片，2–4 为固定档位。分片仅用于支持 Range 的大文件，单主机最多 8 条、全局最多 16 条连接。</div>
           </div>
           <div class="setcontrol">
-            <input type="number" id="set-down-segments" class="input input-num" min="1" max="4" step="1">
+            <input type="number" id="set-down-segments" class="input input-num" min="0" max="4" step="1">
           </div>
         </div>
 
@@ -711,6 +711,10 @@
               <option value="quit">退出应用</option>
             </select>
           </div>
+        </div>
+        <div class="sethint close-policy-summary" id="set-close-summary" role="status" aria-live="polite"></div>
+        <div class="perf-warn" id="set-close-warning" role="status" hidden>
+          <span id="set-close-warning-text"></span>
         </div>
 
         <label class="setrow" for="set-release-webview">
@@ -1314,6 +1318,7 @@
 <script src="tauri-bridge.js" defer></script>
 <script src="api.js" defer></script>
 <script src="virtual-list.js" defer></script>
+<script src="snapshot-store.js" defer></script>
 <script src="app.js" defer></script>
 </body>
 </html>

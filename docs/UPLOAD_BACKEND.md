@@ -1,9 +1,11 @@
 # Native Quark upload backend
 
 Uploads use the public `libquarkpan` crate instead of the legacy proprietary
-transfer engine. The crate is pinned at `0.4.0` and compiled with its
-`native-tls` backend so Windows uses Schannel and the bundled TLS
-implementation does not add an independent `aws-lc` build.
+transfer engine. The local `vendor/libquarkpan/` copy is based on `0.4.0`
+(`GPL-3.0-only`), compiled with its `native-tls` backend so Windows uses
+Schannel. Local modifications inject a shared application HTTP client and a
+dynamic Cookie provider; the full modified source and upstream license remain
+in the repository.
 
 ## Responsibilities
 
@@ -23,6 +25,14 @@ implementation does not add an independent `aws-lc` build.
 5. persist the returned upload session and completed part ETags after each part;
 6. commit and finish the multipart upload and publish the resulting file fid.
 
+All uploads resolve requests through `TransferManager`'s upload HTTP client.
+That client is built once with Quark's required browser/index headers, proxy
+rules and pool limits, then rebuilt when the network monitor detects an
+interface/proxy change. Every request also asks Core for the latest Cookie
+header. A `Set-Cookie` rotation observed by the library overlays that fresh
+provider value until Core publishes the same rotation, so an active long
+upload does not stay pinned to its start snapshot.
+
 The adapter persists local size, modification time and filesystem identity with
 the upload checkpoint. A resumed session is accepted only when those values
 still match the current file and the saved part state is internally consistent.
@@ -41,12 +51,13 @@ local upload buffer are not counted as uploaded.
 
 ## Current limitations
 
-- `libquarkpan 0.4.0` uploads parts sequentially; upload concurrency tuning does
-  not parallelize one file's parts.
-- The library constructs its own HTTP client. It does not directly inherit the
-  Core client's proxy configuration or session-cookie rotation. The adapter
-  passes the current Cookie snapshot when a task starts and rechecks the account
-  session before publishing state.
+- Default upload transport remains sequential. The local library supports a
+  bounded concurrent part stream, but the adapter enables at most two parts
+  only with the explicit live-test environment setting
+  `QDL_UPLOAD_PART_CONCURRENCY=2`; the default remains `1` until real-account
+  protocol and server-limit verification is completed.
+- Completed parts are committed to the durable checkpoint only in contiguous
+  part order. Out-of-order results remain in memory until earlier parts finish.
 - The upload endpoints are the consumer Quark API rather than a stable public
   partner API. Library upgrades require protocol and real-account regression
   testing.

@@ -280,10 +280,7 @@ pub fn rollback(profile_dir: &Path, binary_version: &str, blacklist_current: boo
 }
 
 /// Read and SHA-256-verify a single asset from the active hot-UI directory.
-pub fn read_verified_asset(
-    profile_dir: &Path,
-    rel_path: &str,
-) -> Option<(Vec<u8>, &'static str)> {
+pub fn read_verified_asset(profile_dir: &Path, rel_path: &str) -> Option<(Vec<u8>, &'static str)> {
     let safe_name = normalize_asset_path(rel_path)?;
     let state = load_state(profile_dir);
     let active = state.active_version.as_deref()?;
@@ -318,7 +315,10 @@ pub fn install_verified_bundle(
         return Err(Error::new("INVALID_MANIFEST", "前端热更新版本号格式无效"));
     }
     if bundle_bytes.len() > MAX_UI_BUNDLE_BYTES {
-        return Err(Error::new("INVALID_MANIFEST", "前端热更新包超出安全体积限制"));
+        return Err(Error::new(
+            "INVALID_MANIFEST",
+            "前端热更新包超出安全体积限制",
+        ));
     }
     let actual_bundle_sha = hex::encode(Sha256::digest(bundle_bytes));
     if !actual_bundle_sha.eq_ignore_ascii_case(expected_bundle_sha256) {
@@ -330,7 +330,10 @@ pub fn install_verified_bundle(
     let parsed: Value = serde_json::from_slice(bundle_bytes)
         .map_err(|_| Error::new("INVALID_MANIFEST", "前端热更新包 JSON 解析失败"))?;
     if parsed["version"].as_str() != Some(expected_version) {
-        return Err(Error::new("INVALID_MANIFEST", "前端热更新包内版本号与清单不符"));
+        return Err(Error::new(
+            "INVALID_MANIFEST",
+            "前端热更新包内版本号与清单不符",
+        ));
     }
     let min_bin = parsed["minBinaryVersion"].as_str();
     let max_bin = parsed["maxBinaryVersion"].as_str();
@@ -374,7 +377,10 @@ pub fn install_verified_bundle(
             .ok_or_else(|| Error::new("INVALID_MANIFEST", format!("热更新文件 {name} 内容无效")))?;
         let bytes = text.as_bytes().to_vec();
         if bytes.len() > MAX_SINGLE_FILE_BYTES {
-            return Err(Error::new("INVALID_MANIFEST", format!("热更新文件 {name} 超出大小上限")));
+            return Err(Error::new(
+                "INVALID_MANIFEST",
+                format!("热更新文件 {name} 超出大小上限"),
+            ));
         }
         let sha = hex::encode(Sha256::digest(&bytes));
         if let Some(expected_map) = manifest_file_hashes {
@@ -392,7 +398,11 @@ pub fn install_verified_bundle(
 
     let root = root_dir(profile_dir);
     std::fs::create_dir_all(&root).map_err(|_| Error::new("LOCAL_IO", "无法创建热更新根目录"))?;
-    let stage_dir = root.join(format!(".stage-{}-{}", expected_version, uuid::Uuid::new_v4()));
+    let stage_dir = root.join(format!(
+        ".stage-{}-{}",
+        expected_version,
+        uuid::Uuid::new_v4()
+    ));
     let final_dir = root.join(expected_version);
     std::fs::create_dir_all(&stage_dir)
         .map_err(|_| Error::new("LOCAL_IO", "无法创建热更新暂存目录"))?;
@@ -424,7 +434,11 @@ pub fn install_verified_bundle(
         return Err(e);
     }
 
-    let backup_dir = root.join(format!(".bak-{}-{}", expected_version, uuid::Uuid::new_v4()));
+    let backup_dir = root.join(format!(
+        ".bak-{}-{}",
+        expected_version,
+        uuid::Uuid::new_v4()
+    ));
     let had_existing = final_dir.exists();
     if had_existing {
         std::fs::rename(&final_dir, &backup_dir)
@@ -448,9 +462,7 @@ pub fn install_verified_bundle(
     state.pending_boot_version = None;
     state.active_changelog = changelog.map(|s| s.to_string());
     state.active_files = active_hashes;
-    state
-        .blacklisted_versions
-        .retain(|v| v != expected_version);
+    state.blacklisted_versions.retain(|v| v != expected_version);
     save_state(profile_dir, &state)?;
 
     if let Some(old) = previous {
@@ -506,20 +518,28 @@ mod tests {
         assert_eq!(st.active_version.as_deref(), Some("1.3.0-ui.1"));
 
         // Boot 1: prepare_boot activates and marks pending_boot_version
-        assert_eq!(prepare_boot(dir.path(), "1.3.0").as_deref(), Some("1.3.0-ui.1"));
+        assert_eq!(
+            prepare_boot(dir.path(), "1.3.0").as_deref(),
+            Some("1.3.0-ui.1")
+        );
         let (html, mime) = read_verified_asset(dir.path(), "/index.html").unwrap();
         assert!(String::from_utf8_lossy(&html).contains("hot"));
         assert!(mime.starts_with("text/html"));
 
         // Boot 1 confirms uiReady -> stays active on Boot 2
         mark_boot_ready(dir.path(), "1.3.0");
-        assert_eq!(prepare_boot(dir.path(), "1.3.0").as_deref(), Some("1.3.0-ui.1"));
+        assert_eq!(
+            prepare_boot(dir.path(), "1.3.0").as_deref(),
+            Some("1.3.0-ui.1")
+        );
 
         // Boot 2 simulates crash (no mark_boot_ready) -> Boot 3 auto-rolls back & blacklists!
         assert_eq!(prepare_boot(dir.path(), "1.3.0"), None);
         let after = load_state(dir.path());
         assert_eq!(after.active_version, None);
-        assert!(after.blacklisted_versions.contains(&"1.3.0-ui.1".to_string()));
+        assert!(after
+            .blacklisted_versions
+            .contains(&"1.3.0-ui.1".to_string()));
         assert!(read_verified_asset(dir.path(), "/index.html").is_none());
 
         // Reinstall & verify binary upgrade auto-purges old hot-UI
@@ -544,8 +564,9 @@ mod tests {
         }))
         .unwrap();
         let sha = hex::encode(Sha256::digest(&evil));
-        let err = install_verified_bundle(dir.path(), "1.3.0", "1.3.0-ui.2", &sha, None, None, &evil)
-            .unwrap_err();
+        let err =
+            install_verified_bundle(dir.path(), "1.3.0", "1.3.0-ui.2", &sha, None, None, &evil)
+                .unwrap_err();
         assert_eq!(err.code, "FORBIDDEN");
 
         let bad_sha = install_verified_bundle(

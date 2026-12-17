@@ -34,9 +34,9 @@ use std::path::Path;
 
 trait BridgeIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> BridgeIo for T {}
-type BridgeStream=Box<dyn BridgeIo>;
-type BridgeReader=tokio::io::ReadHalf<BridgeStream>;
-type BridgeWriter=tokio::io::WriteHalf<BridgeStream>;
+type BridgeStream = Box<dyn BridgeIo>;
+type BridgeReader = tokio::io::ReadHalf<BridgeStream>;
+type BridgeWriter = tokio::io::WriteHalf<BridgeStream>;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc as StdArc, Mutex as StdMutex};
 use std::time::Duration;
@@ -160,10 +160,16 @@ pub struct GatewayResponse {
 
 impl GatewayResponse {
     fn reply(payload: Value) -> Self {
-        Self { payload, close: false }
+        Self {
+            payload,
+            close: false,
+        }
     }
     fn reply_close(payload: Value) -> Self {
-        Self { payload, close: true }
+        Self {
+            payload,
+            close: true,
+        }
     }
 }
 
@@ -235,20 +241,35 @@ impl Shared {
 
     /// 迁池；总池满返回 false。锁顺序固定为 connections → pending，避免与 release 交叉死锁。
     fn transition_authenticated(&self, conn_id: u64) -> bool {
-        let mut conns = self.connections.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut conns = self
+            .connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if conns.len() >= MAX_CONNECTIONS {
             return false;
         }
         conns.insert(conn_id);
         drop(conns);
-        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&conn_id);
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&conn_id);
         true
     }
 
     fn release(&self, conn_id: u64) {
-        self.connections.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&conn_id);
-        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&conn_id);
-        self.conn_aborts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&conn_id);
+        self.connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&conn_id);
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&conn_id);
+        self.conn_aborts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&conn_id);
     }
 }
 
@@ -265,7 +286,7 @@ pub struct AgentGateway {
     auth_timeout_ms: u64,
     max_rps: u32,
     now_fn: NowFn,
-    lifecycle:tokio::sync::Mutex<()>,
+    lifecycle: tokio::sync::Mutex<()>,
 }
 
 impl AgentGateway {
@@ -282,7 +303,7 @@ impl AgentGateway {
             auth_timeout_ms: AUTH_TIMEOUT_MS,
             max_rps: MAX_REQUESTS_PER_SECOND,
             now_fn: StdArc::new(crate::journal::now_ms),
-            lifecycle:tokio::sync::Mutex::new(()),
+            lifecycle: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -316,7 +337,8 @@ impl AgentGateway {
     }
 
     fn audit(&self, kind: &str, tool: &str, actor: &str, result: &str, detail: &Value) {
-        self.journal.append(kind, tool, actor, result, &Value::Null, detail);
+        self.journal
+            .append(kind, tool, actor, result, &Value::Null, detail);
     }
 
     /// 启动监听。已运行时幂等。
@@ -324,13 +346,16 @@ impl AgentGateway {
     /// 注意：**不在此处检查/推导端点**——端点由宿主（config.activate 的 endpoint_factory）
     /// 生成并持久化，网关只接受 endpoint 字符串，避免两处各算一份。
     pub async fn start(self: StdArc<Self>, endpoint: &str) -> Result<(), AgentToolError> {
-        let _lifecycle=self.lifecycle.lock().await;
+        let _lifecycle = self.lifecycle.lock().await;
         if self.shared.running.load(Ordering::SeqCst) {
             return Ok(());
         }
         let access = self.source.access();
         if !access.enabled || access.token.is_empty() {
-            return Err(AgentToolError::new(AgentError::Disabled, "Agent 接入未启用"));
+            return Err(AgentToolError::new(
+                AgentError::Disabled,
+                "Agent 接入未启用",
+            ));
         }
         if endpoint.is_empty() {
             return Err(AgentToolError::new(
@@ -433,48 +458,86 @@ impl AgentGateway {
         #[cfg(windows)]
         {
             use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
-            let mut server=ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).pipe_mode(PipeMode::Byte).in_buffer_size(65536).out_buffer_size(65536).create(endpoint)
-                .map_err(|e|AgentToolError::new(AgentError::Internal,format!("无法创建本机命名管道：{e}")))?;
-            *lock_unpoisoned(&self.shared.endpoint)=endpoint.to_string();
-            *lock_unpoisoned(&self.shared.started_at)=(self.now_fn)();
+            let mut server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .pipe_mode(PipeMode::Byte)
+                .in_buffer_size(65536)
+                .out_buffer_size(65536)
+                .create(endpoint)
+                .map_err(|e| {
+                    AgentToolError::new(AgentError::Internal, format!("无法创建本机命名管道：{e}"))
+                })?;
+            *lock_unpoisoned(&self.shared.endpoint) = endpoint.to_string();
+            *lock_unpoisoned(&self.shared.started_at) = (self.now_fn)();
             lock_unpoisoned(&self.shared.last_error).clear();
-            self.shared.running.store(true,Ordering::SeqCst);
-            self.audit("gateway","","client","started",&json!({"transport":"named-pipe"}));
-            let this=self.clone();let endpoint=endpoint.to_string();
-            let accept=tokio::spawn(async move {
+            self.shared.running.store(true, Ordering::SeqCst);
+            self.audit(
+                "gateway",
+                "",
+                "client",
+                "started",
+                &json!({"transport":"named-pipe"}),
+            );
+            let this = self.clone();
+            let endpoint = endpoint.to_string();
+            let accept = tokio::spawn(async move {
                 'accept: loop {
-                    if !this.shared.running.load(Ordering::SeqCst) { break; }
-                    if let Err(e)=server.connect().await {
-                        if !this.shared.running.load(Ordering::SeqCst) { break; }
-                        *lock_unpoisoned(&this.shared.last_error)=format!("命名管道连接失败：{e}");
-                        tokio::time::sleep(Duration::from_millis(100)).await;continue;
+                    if !this.shared.running.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Err(e) = server.connect().await {
+                        if !this.shared.running.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        *lock_unpoisoned(&this.shared.last_error) =
+                            format!("命名管道连接失败：{e}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
                     }
                     // Keep one listening instance alive before handing the connected one off.
                     // This avoids a gap in which another process could squat on the pipe name.
-                    let next=loop {
-                        if !this.shared.running.load(Ordering::SeqCst) { break 'accept; }
-                        match ServerOptions::new().reject_remote_clients(true).pipe_mode(PipeMode::Byte).in_buffer_size(65536).out_buffer_size(65536).create(&endpoint) {
-                            Ok(next)=>break next,
-                            Err(e)=>{
-                                if !this.shared.running.load(Ordering::SeqCst) { break 'accept; }
-                                *lock_unpoisoned(&this.shared.last_error)=format!("命名管道实例创建失败：{e}");
+                    let next = loop {
+                        if !this.shared.running.load(Ordering::SeqCst) {
+                            break 'accept;
+                        }
+                        match ServerOptions::new()
+                            .reject_remote_clients(true)
+                            .pipe_mode(PipeMode::Byte)
+                            .in_buffer_size(65536)
+                            .out_buffer_size(65536)
+                            .create(&endpoint)
+                        {
+                            Ok(next) => break next,
+                            Err(e) => {
+                                if !this.shared.running.load(Ordering::SeqCst) {
+                                    break 'accept;
+                                }
+                                *lock_unpoisoned(&this.shared.last_error) =
+                                    format!("命名管道实例创建失败：{e}");
                                 tokio::time::sleep(Duration::from_millis(100)).await;
                             }
                         }
                     };
-                    Self::attach(&this,std::mem::replace(&mut server,next));
+                    Self::attach(&this, std::mem::replace(&mut server, next));
                 }
             });
-            *lock_unpoisoned(&self.shared.accept_abort)=Some(accept.abort_handle());
+            *lock_unpoisoned(&self.shared.accept_abort) = Some(accept.abort_handle());
             Ok(())
         }
-        #[cfg(not(any(unix,windows)))]
-        {let _=endpoint;Err(AgentToolError::new(AgentError::Internal,"当前平台暂不支持本机Agent网关"))}
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = endpoint;
+            Err(AgentToolError::new(
+                AgentError::Internal,
+                "当前平台暂不支持本机Agent网关",
+            ))
+        }
     }
 
     /// 停止监听并断开所有连接。幂等。
     pub async fn stop(&self) {
-        let _lifecycle=self.lifecycle.lock().await;
+        let _lifecycle = self.lifecycle.lock().await;
         if !self.shared.running.swap(false, Ordering::SeqCst) {
             return;
         }
@@ -482,8 +545,10 @@ impl AgentGateway {
             abort.abort();
         }
         // 两个连接池都要断开：未认证连接同样持有 socket 与定时器。
-        let handles: Vec<tokio::task::AbortHandle> =
-            lock_unpoisoned(&self.shared.conn_aborts).drain().map(|(_, h)| h).collect();
+        let handles: Vec<tokio::task::AbortHandle> = lock_unpoisoned(&self.shared.conn_aborts)
+            .drain()
+            .map(|(_, h)| h)
+            .collect();
         for h in handles {
             h.abort();
         }
@@ -573,7 +638,10 @@ impl AgentGateway {
     ) -> Result<Value, AgentToolError> {
         let access = self.source.access();
         if !access.enabled || access.token.is_empty() {
-            return Err(AgentToolError::new(AgentError::Disabled, "Agent 接入未启用"));
+            return Err(AgentToolError::new(
+                AgentError::Disabled,
+                "Agent 接入未启用",
+            ));
         }
         let tools = self.registry.tools();
         let tool_name = match tools.iter().find(|t| t.name == name) {
@@ -725,7 +793,9 @@ impl AgentGateway {
                     session.client.clone()
                 };
                 match self.call_tool(&name, &args, &actor).await {
-                    Ok(result) => GatewayResponse::reply(json!({ "id": id, "ok": true, "result": result })),
+                    Ok(result) => {
+                        GatewayResponse::reply(json!({ "id": id, "ok": true, "result": result }))
+                    }
                     Err(e) => {
                         // raw_code（白名单上游语义）优先：MCP/CLI 调用方与 IPC 侧
                         // 同样需要 NEED_LOGIN 等原始语义来触发重登/重试。
@@ -827,7 +897,7 @@ impl AgentGateway {
     }
 
     /// 接受一条新连接（池检查 → 注册 → spawn 连接任务）。
-    fn attach<S:BridgeIo+'static>(me:&StdArc<Self>,stream:S) {
+    fn attach<S: BridgeIo + 'static>(me: &StdArc<Self>, stream: S) {
         let conn_id = me.shared.next_conn.fetch_add(1, Ordering::SeqCst);
         // 总连接位已满：新连接不可能再认证成功（认证还要再占一个位置），立即断开。
         {
@@ -847,7 +917,10 @@ impl AgentGateway {
         let closed = StdArc::new(AtomicBool::new(false));
         let closed_for_conn = closed.clone();
         let this = me.clone();
-        let task = tokio::spawn(async move { this.run_connection(Box::new(stream), conn_id, closed_for_conn).await });
+        let task = tokio::spawn(async move {
+            this.run_connection(Box::new(stream), conn_id, closed_for_conn)
+                .await
+        });
         let mut aborts = lock_unpoisoned(&me.shared.conn_aborts);
         if !closed.load(Ordering::SeqCst) {
             aborts.insert(conn_id, task.abort_handle());
@@ -882,7 +955,16 @@ impl AgentGateway {
             let inflight = inflight.clone();
             let active_cancel = active_cancel.clone();
             tokio::spawn(async move {
-                this.worker_loop(line_rx, wr, close_rx, close_tx, control, inflight, active_cancel).await
+                this.worker_loop(
+                    line_rx,
+                    wr,
+                    close_rx,
+                    close_tx,
+                    control,
+                    inflight,
+                    active_cancel,
+                )
+                .await
             })
         };
         // worker 也纳入 stop 追踪：disable/rotate 后正在执行的工具调用被取消，
@@ -894,17 +976,27 @@ impl AgentGateway {
                 aborts.insert(u64::MAX - conn_id, worker.abort_handle());
             }
         }
-        self.reader_loop(rd, wr, line_tx, close_tx, close_rx, authenticated, inflight, active_cancel)
-            .await;
+        self.reader_loop(
+            rd,
+            wr,
+            line_tx,
+            close_tx,
+            close_rx,
+            authenticated,
+            inflight,
+            active_cancel,
+        )
+        .await;
         // 连接一断开就从池中移除（qck 的 close 事件同样立即 cleanup）：
         // 正在执行的工具不能继续占着连接位，否则 8 条慢工具会把适配器全部挡在门外。
         closed.store(true, Ordering::SeqCst);
         self.shared.release(conn_id);
         // Retain both abort handles while an already-started tool finishes. A later
         // disable/rotate must still be able to stop work after the client disconnected.
-        let _=worker.await;
-        let mut aborts=lock_unpoisoned(&self.shared.conn_aborts);
-        aborts.remove(&conn_id);aborts.remove(&(u64::MAX-conn_id));
+        let _ = worker.await;
+        let mut aborts = lock_unpoisoned(&self.shared.conn_aborts);
+        aborts.remove(&conn_id);
+        aborts.remove(&(u64::MAX - conn_id));
     }
 
     /// 读侧：按行切帧、消息上限、认证超时、排队上限。
@@ -924,8 +1016,7 @@ impl AgentGateway {
         active_cancel: StdArc<StdMutex<ActiveCancel>>,
     ) {
         use tokio::io::AsyncReadExt;
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_millis(self.auth_timeout_ms);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(self.auth_timeout_ms);
         let mut buf: Vec<u8> = Vec::new();
         let mut scratch = vec![0u8; 8192];
         loop {
@@ -935,7 +1026,9 @@ impl AgentGateway {
                     Some(rd.read(&mut scratch).await)
                 } else {
                     // 认证超时：qck 直接 destroy（不写响应），只记审计。
-                    tokio::time::timeout_at(deadline, rd.read(&mut scratch)).await.ok()
+                    tokio::time::timeout_at(deadline, rd.read(&mut scratch))
+                        .await
+                        .ok()
                 }
             };
             let read_result = tokio::select! {
@@ -961,12 +1054,8 @@ impl AgentGateway {
                 if pos > MAX_MESSAGE_BYTES {
                     let text = String::from_utf8_lossy(&buf[..pos.min(ID_SCAN_BYTES)]);
                     let id = extract_id_from_buffer(&text);
-                    self.write_payload(
-                        &wr,
-                        &limit_payload(id, "消息过大，已断开连接"),
-                        true,
-                    )
-                    .await;
+                    self.write_payload(&wr, &limit_payload(id, "消息过大，已断开连接"), true)
+                        .await;
                     let _ = close_tx.send(true);
                     overflowed = true;
                     break;
@@ -1017,12 +1106,8 @@ impl AgentGateway {
                 if prev >= MAX_QUEUED_REQUESTS {
                     inflight.fetch_sub(1, Ordering::SeqCst);
                     let id = extract_request_id(&line);
-                    self.write_payload(
-                        &wr,
-                        &limit_payload(id, "请求排队过多，已断开连接"),
-                        true,
-                    )
-                    .await;
+                    self.write_payload(&wr, &limit_payload(id, "请求排队过多，已断开连接"), true)
+                        .await;
                     let _ = close_tx.send(true);
                     overflowed = true;
                     break;
@@ -1030,12 +1115,8 @@ impl AgentGateway {
                 if line_tx.try_send(line.clone()).is_err() {
                     inflight.fetch_sub(1, Ordering::SeqCst);
                     let id = extract_request_id(&line);
-                    self.write_payload(
-                        &wr,
-                        &limit_payload(id, "请求排队过多，已断开连接"),
-                        true,
-                    )
-                    .await;
+                    self.write_payload(&wr, &limit_payload(id, "请求排队过多，已断开连接"), true)
+                        .await;
                     let _ = close_tx.send(true);
                     overflowed = true;
                     break;
@@ -1048,12 +1129,8 @@ impl AgentGateway {
             if buf.len() > MAX_MESSAGE_BYTES {
                 let text = String::from_utf8_lossy(&buf[..buf.len().min(ID_SCAN_BYTES)]);
                 let id = extract_id_from_buffer(&text);
-                self.write_payload(
-                    &wr,
-                    &limit_payload(id, "消息过大，已断开连接"),
-                    true,
-                )
-                .await;
+                self.write_payload(&wr, &limit_payload(id, "消息过大，已断开连接"), true)
+                    .await;
                 let _ = close_tx.send(true);
                 break;
             }
@@ -1144,12 +1221,8 @@ impl AgentGateway {
         *window_count += 1;
         if *window_count > self.max_rps {
             let id = msg.get("id").cloned().unwrap_or(Value::Null);
-            self.write_payload(
-                wr,
-                &limit_payload(id, "请求过于频繁，已断开连接"),
-                true,
-            )
-            .await;
+            self.write_payload(wr, &limit_payload(id, "请求过于频繁，已断开连接"), true)
+                .await;
             let _ = close_tx.send(true);
             return true;
         }
@@ -1169,7 +1242,13 @@ impl AgentGateway {
                 } else {
                     session.client.as_str()
                 };
-                self.audit("tool_call", tool_name, actor, "cancelled", &json!({ "queued": true }));
+                self.audit(
+                    "tool_call",
+                    tool_name,
+                    actor,
+                    "cancelled",
+                    &json!({ "queued": true }),
+                );
                 self.write_payload(
                     wr,
                     &json!({
@@ -1268,12 +1347,7 @@ impl AgentGateway {
 // 响应构造
 // ---------------------------------------------------------------------------
 
-fn error_response(
-    id: Value,
-    code: AgentError,
-    message: &str,
-    hint: Option<&str>,
-) -> Value {
+fn error_response(id: Value, code: AgentError, message: &str, hint: Option<&str>) -> Value {
     let mut error = json!({ "code": code.as_str(), "message": message });
     if let Some(h) = hint {
         error["hint"] = json!(h);
@@ -1352,7 +1426,9 @@ fn client_label(params: Option<&Value>) -> String {
     };
     raw.chars()
         .take(64)
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '@' | '/' | ':' | '+' | '-'))
+        .filter(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '@' | '/' | ':' | '+' | '-')
+        })
         .collect()
 }
 
@@ -1523,12 +1599,13 @@ mod tests {
     use crate::registry::{ToolDef, ToolResult};
     use serde_json::json;
     use std::future::Future;
+    #[cfg(unix)]
+    use std::path::Path;
     use std::pin::Pin;
     use tempfile::TempDir;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     #[cfg(unix)]
     use tokio::net::UnixStream;
-    #[cfg(unix)] use std::path::Path;
 
     // -----------------------------------------------------------------------
     // 测试夹具
@@ -1616,14 +1693,20 @@ mod tests {
                         "generation": ctx.generation,
                         "remote_roots": ctx.scope.remote_roots,
                     })),
-                    "fail_tool" => Err(AgentToolError::new(AgentError::OutOfScope, "不在授权目录内")
-                        .with_hint("请在设置中添加该目录")),
+                    "fail_tool" => Err(AgentToolError::new(
+                        AgentError::OutOfScope,
+                        "不在授权目录内",
+                    )
+                    .with_hint("请在设置中添加该目录")),
                     "slow_tool" => {
                         self.slow_started.notify_one();
                         self.gate.notified().await;
                         Ok(json!({ "ok": true }))
                     }
-                    _ => Err(AgentToolError::new(AgentError::InvalidArg, format!("未知工具：{name}"))),
+                    _ => Err(AgentToolError::new(
+                        AgentError::InvalidArg,
+                        format!("未知工具：{name}"),
+                    )),
                 }
             })
         }
@@ -1644,8 +1727,10 @@ mod tests {
 
     async fn harness_with_clock(auth_timeout_ms: u64, now: Option<NowFn>) -> Harness {
         let tmp = TempDir::new().unwrap();
-        #[cfg(unix)] let endpoint = tmp.path().join("g.sock").to_string_lossy().to_string();
-        #[cfg(windows)] let endpoint=format!(r"\\.\pipe\qk-test-{}",uuid::Uuid::new_v4());
+        #[cfg(unix)]
+        let endpoint = tmp.path().join("g.sock").to_string_lossy().to_string();
+        #[cfg(windows)]
+        let endpoint = format!(r"\\.\pipe\qk-test-{}", uuid::Uuid::new_v4());
         let source = StdArc::new(MockSource::new("tok-0123456789abcdef"));
         let registry = StdArc::new(MockRegistry::default());
         let journal = StdArc::new(Journal::open(&tmp.path().join("journal")).unwrap());
@@ -1656,7 +1741,14 @@ mod tests {
         }
         let gateway = StdArc::new(gateway);
         gateway.clone().start(&endpoint).await.unwrap();
-        Harness { _tmp: tmp, gateway, endpoint, source, registry, journal }
+        Harness {
+            _tmp: tmp,
+            gateway,
+            endpoint,
+            source,
+            registry,
+            journal,
+        }
     }
 
     struct Conn {
@@ -1665,13 +1757,29 @@ mod tests {
     }
 
     async fn connect(endpoint: &str) -> Conn {
-        #[cfg(unix)] let stream:BridgeStream=Box::new(UnixStream::connect(endpoint).await.unwrap());
-        #[cfg(windows)] let stream:BridgeStream={
-            let deadline=tokio::time::Instant::now()+Duration::from_secs(5);
-            loop {match tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint){Ok(stream)=>break Box::new(stream),Err(e)=>{assert!(tokio::time::Instant::now()<deadline,"pipe connect failed: {e}");tokio::time::sleep(Duration::from_millis(10)).await;}}}
+        #[cfg(unix)]
+        let stream: BridgeStream = Box::new(UnixStream::connect(endpoint).await.unwrap());
+        #[cfg(windows)]
+        let stream: BridgeStream = {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint) {
+                    Ok(stream) => break Box::new(stream),
+                    Err(e) => {
+                        assert!(
+                            tokio::time::Instant::now() < deadline,
+                            "pipe connect failed: {e}"
+                        );
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+            }
         };
-        let (rd,wr)=tokio::io::split(stream);
-        Conn { wr, rd: BufReader::new(rd) }
+        let (rd, wr) = tokio::io::split(stream);
+        Conn {
+            wr,
+            rd: BufReader::new(rd),
+        }
     }
 
     impl Conn {
@@ -1743,10 +1851,19 @@ mod tests {
 
     #[test]
     fn extract_request_id_anchors_at_object_and_only_takes_scalars() {
-        assert_eq!(extract_request_id("{\"id\":\"a\",\"method\":\"ping\"}"), json!("a"));
+        assert_eq!(
+            extract_request_id("{\"id\":\"a\",\"method\":\"ping\"}"),
+            json!("a")
+        );
         // 被截断的 JSON 走字段名兜底
-        assert_eq!(extract_request_id("{\"id\":\"a\",\"method\":\"ping\""), json!("a"));
-        assert_eq!(extract_request_id("{\"id\":7,\"method\":\"ping\""), json!(7));
+        assert_eq!(
+            extract_request_id("{\"id\":\"a\",\"method\":\"ping\""),
+            json!("a")
+        );
+        assert_eq!(
+            extract_request_id("{\"id\":7,\"method\":\"ping\""),
+            json!(7)
+        );
         assert_eq!(extract_request_id("{\"id\": -1.5e2}"), json!(-150.0));
         assert_eq!(extract_request_id("{\"id\":true}"), json!(true));
         assert_eq!(extract_request_id("{\"method\":\"ping\""), Value::Null);
@@ -1756,18 +1873,26 @@ mod tests {
         assert_eq!(extract_request_id("   "), Value::Null);
         // 嵌套 params.id 不得被当作请求 id（锚定对象开头）
         assert_eq!(
-            extract_request_id("{\"method\":\"tools.call\",\"params\":{\"id\":\"nested\",\"text\":\"aaa"),
+            extract_request_id(
+                "{\"method\":\"tools.call\",\"params\":{\"id\":\"nested\",\"text\":\"aaa"
+            ),
             Value::Null
         );
         // 字符串未闭合（在扫描上限内被截断）→ null
         assert_eq!(extract_request_id("{\"id\":\"abc"), Value::Null);
         // 转义引号的字符串
-        assert_eq!(extract_request_id("{\"id\":\"a\\\"b\",\"method\":\"ping\""), json!("a\"b"));
+        assert_eq!(
+            extract_request_id("{\"id\":\"a\\\"b\",\"method\":\"ping\""),
+            json!("a\"b")
+        );
     }
 
     #[test]
     fn extract_id_from_buffer_takes_only_the_current_line() {
-        assert_eq!(extract_id_from_buffer("{\"id\":\"old\"}\n{\"id\":\"cur\",\"text\":\"aaa"), json!("cur"));
+        assert_eq!(
+            extract_id_from_buffer("{\"id\":\"old\"}\n{\"id\":\"cur\",\"text\":\"aaa"),
+            json!("cur")
+        );
         assert_eq!(extract_id_from_buffer("{\"id\":\"only\"}\n"), json!("only"));
         assert_eq!(extract_id_from_buffer("   \n  "), Value::Null);
         assert_eq!(extract_id_from_buffer(""), Value::Null);
@@ -1824,7 +1949,8 @@ mod tests {
         c.expect_closed(2000).await;
         let rows = h.journal.list(20, None);
         assert!(
-            rows.iter().any(|r| r["kind"] == "auth" && r["result"] == "rejected"),
+            rows.iter()
+                .any(|r| r["kind"] == "auth" && r["result"] == "rejected"),
             "应记录 auth/rejected"
         );
         h.gateway.stop().await;
@@ -1850,10 +1976,14 @@ mod tests {
         assert_eq!(tools[0]["annotations"], json!({}));
         assert!(tools[0]["inputSchema"].is_object());
         // 工具清单不得包含凭据
-        assert!(!serde_json::to_string(&list).unwrap().contains(&h.source.token));
+        assert!(!serde_json::to_string(&list)
+            .unwrap()
+            .contains(&h.source.token));
         // 审计里有 auth/ok
         let rows = h.journal.list(20, None);
-        assert!(rows.iter().any(|r| r["kind"] == "auth" && r["result"] == "ok"));
+        assert!(rows
+            .iter()
+            .any(|r| r["kind"] == "auth" && r["result"] == "ok"));
         h.gateway.stop().await;
     }
 
@@ -1894,7 +2024,8 @@ mod tests {
         c.expect_closed(2000).await;
         let rows = h.journal.list(20, None);
         assert!(
-            rows.iter().any(|r| r["kind"] == "auth" && r["result"] == "timeout"),
+            rows.iter()
+                .any(|r| r["kind"] == "auth" && r["result"] == "timeout"),
             "认证超时应被审计"
         );
         h.gateway.stop().await;
@@ -1973,7 +2104,10 @@ mod tests {
         let bad = c.next().await;
         assert_eq!(bad["ok"], false);
         assert_eq!(bad["error"]["code"], "AGENT_INVALID_ARG");
-        assert!(bad["error"]["message"].as_str().unwrap().contains("不是合法 JSON"));
+        assert!(bad["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("不是合法 JSON"));
         assert_eq!(bad["id"], json!("bad-1"));
         // 非法 JSON 不关闭连接
         c.send(&json!({ "id": "ok", "method": "ping" })).await;
@@ -2114,20 +2248,31 @@ mod tests {
             .await;
         let unknown = c.next().await;
         assert_eq!(unknown["error"]["code"], "AGENT_INVALID_ARG");
-        assert!(unknown["error"]["message"].as_str().unwrap().contains("未知工具"));
+        assert!(unknown["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("未知工具"));
         // 审计：ok / error 都有，且不落盘凭据
         let rows = h.journal.list(50, None);
-        assert!(rows.iter().any(|r| r["kind"] == "tool_call" && r["result"] == "error"));
-        assert!(rows.iter().any(|r| r["kind"] == "tool_call" && r["result"] == "ok"));
-        assert!(!serde_json::to_string(&rows).unwrap().contains(&h.source.token));
+        assert!(rows
+            .iter()
+            .any(|r| r["kind"] == "tool_call" && r["result"] == "error"));
+        assert!(rows
+            .iter()
+            .any(|r| r["kind"] == "tool_call" && r["result"] == "ok"));
+        assert!(!serde_json::to_string(&rows)
+            .unwrap()
+            .contains(&h.source.token));
         h.gateway.stop().await;
     }
 
     #[tokio::test]
     async fn disabled_source_blocks_start_and_calls() {
         let tmp = TempDir::new().unwrap();
-        #[cfg(unix)] let endpoint = tmp.path().join("g.sock").to_string_lossy().to_string();
-        #[cfg(windows)] let endpoint=format!(r"\\.\pipe\qk-test-{}",uuid::Uuid::new_v4());
+        #[cfg(unix)]
+        let endpoint = tmp.path().join("g.sock").to_string_lossy().to_string();
+        #[cfg(windows)]
+        let endpoint = format!(r"\\.\pipe\qk-test-{}", uuid::Uuid::new_v4());
         let source = StdArc::new(MockSource::new("tok-x"));
         source.enabled.store(false, Ordering::SeqCst);
         let registry = StdArc::new(MockRegistry::default());
@@ -2173,25 +2318,40 @@ mod tests {
         for bad in [json!(["ping"]), json!({}), json!(42), json!(true)] {
             let r = h
                 .gateway
-                .handle_message(&control, &mut session, &json!({ "id": "u1", "method": bad }))
+                .handle_message(
+                    &control,
+                    &mut session,
+                    &json!({ "id": "u1", "method": bad }),
+                )
                 .await;
             assert_eq!(r.payload["error"]["code"], "AGENT_INVALID_ARG");
             assert_eq!(r.payload["error"]["message"], "method 必须是字符串");
             assert_eq!(r.payload["id"], json!("u1"));
         }
         // 缺失 method
-        let r = h.gateway.handle_message(&control, &mut session, &json!({ "id": "u2" })).await;
+        let r = h
+            .gateway
+            .handle_message(&control, &mut session, &json!({ "id": "u2" }))
+            .await;
         assert_eq!(r.payload["error"]["message"], "缺少 method 字段");
         // ping 放行
         let r = h
             .gateway
-            .handle_message(&control, &mut session, &json!({ "id": "u3", "method": "ping" }))
+            .handle_message(
+                &control,
+                &mut session,
+                &json!({ "id": "u3", "method": "ping" }),
+            )
             .await;
         assert_eq!(r.payload["ok"], true);
         // 未认证的 tools.call → UNAUTHORIZED
         let r = h
             .gateway
-            .handle_message(&control, &mut session, &json!({ "id": "u4", "method": "tools.call" }))
+            .handle_message(
+                &control,
+                &mut session,
+                &json!({ "id": "u4", "method": "tools.call" }),
+            )
             .await;
         assert_eq!(r.payload["error"]["code"], "AGENT_UNAUTHORIZED");
         // 认证成功：close 标志不进入响应体
@@ -2216,7 +2376,8 @@ mod tests {
     #[tokio::test]
     async fn start_is_idempotent_stop_removes_socket_and_is_safe_to_repeat() {
         let h = harness_with(AUTH_TIMEOUT_MS).await;
-        #[cfg(unix)] assert!(Path::new(&h.endpoint).exists());
+        #[cfg(unix)]
+        assert!(Path::new(&h.endpoint).exists());
         // 幂等：再次 start 不报错也不换端点
         h.gateway.clone().start(&h.endpoint).await.unwrap();
         // 断连后 stop 删除 socket 文件
@@ -2224,14 +2385,21 @@ mod tests {
         c.authed(&h.source.token).await;
         h.gateway.stop().await;
         #[cfg(unix)]
-        assert!(!Path::new(&h.endpoint).exists(), "stop 后 socket 文件应被删除");
+        assert!(
+            !Path::new(&h.endpoint).exists(),
+            "stop 后 socket 文件应被删除"
+        );
         assert_eq!(h.gateway.status()["running"], false);
         // 重复 stop 安全
         h.gateway.stop().await;
         // 审计里有 started/stopped
         let rows = h.journal.list(50, None);
-        assert!(rows.iter().any(|r| r["kind"] == "gateway" && r["result"] == "started"));
-        assert!(rows.iter().any(|r| r["kind"] == "gateway" && r["result"] == "stopped"));
+        assert!(rows
+            .iter()
+            .any(|r| r["kind"] == "gateway" && r["result"] == "started"));
+        assert!(rows
+            .iter()
+            .any(|r| r["kind"] == "gateway" && r["result"] == "stopped"));
         drop(c);
     }
 
@@ -2246,7 +2414,11 @@ mod tests {
         // 普通文件占位 → 明确拒绝，且不得误删用户文件
         let occupied = tmp.path().join("occupied.sock");
         std::fs::write(&occupied, b"user data").unwrap();
-        let err = gateway.clone().start(&occupied.to_string_lossy()).await.unwrap_err();
+        let err = gateway
+            .clone()
+            .start(&occupied.to_string_lossy())
+            .await
+            .unwrap_err();
         assert_eq!(err.code, AgentError::Internal);
         assert!(err.message.contains("不是 socket 文件"));
         assert_eq!(std::fs::read(&occupied).unwrap(), b"user data");
@@ -2256,7 +2428,11 @@ mod tests {
             let _ = std::os::unix::net::UnixListener::bind(&stale).unwrap();
         }
         assert!(stale.exists());
-        gateway.clone().start(&stale.to_string_lossy()).await.unwrap();
+        gateway
+            .clone()
+            .start(&stale.to_string_lossy())
+            .await
+            .unwrap();
         assert_eq!(gateway.status()["running"], true);
         gateway.stop().await;
     }
@@ -2290,13 +2466,17 @@ mod tests {
         assert_eq!(client_label(None), "unknown");
         assert_eq!(client_label(Some(&json!({}))), "unknown");
         assert_eq!(
-            client_label(Some(&json!({ "client": "mcp client", "client_version": "1.0" }))),
+            client_label(Some(
+                &json!({ "client": "mcp client", "client_version": "1.0" })
+            )),
             "mcpclient/1.0"
         );
         assert_eq!(client_label(Some(&json!({ "client": "只读客户端" }))), "");
         let long = "a".repeat(100);
         assert_eq!(
-            client_label(Some(&json!({ "client": long }))).chars().count(),
+            client_label(Some(&json!({ "client": long })))
+                .chars()
+                .count(),
             64
         );
     }

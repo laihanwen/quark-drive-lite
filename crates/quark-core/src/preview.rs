@@ -836,7 +836,12 @@ mod tests {
             );
             assert!(other_request.touched.lock().unwrap().elapsed() < Duration::from_secs(10));
             *other_request.touched.lock().unwrap() = Instant::now() - IDLE;
-            assert_eq!(c.preview_part("fixture/play.m3u8", None, false).await.status, 404);
+            assert_eq!(
+                c.preview_part("fixture/play.m3u8", None, false)
+                    .await
+                    .status,
+                404
+            );
             publish();
             c.call(end, json!({"mediaPlayback":false})).await.unwrap();
             assert_eq!(

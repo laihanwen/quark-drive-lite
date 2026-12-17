@@ -22,6 +22,7 @@ const HTML_PATH = path.join(ROOT, 'src/renderer/index.html');
 const APP_PATH = path.join(ROOT, 'src/renderer/app.js');
 const API_PATH = path.join(ROOT, 'src/renderer/api.js');
 const VIRTUAL_PATH = path.join(ROOT, 'src/renderer/virtual-list.js');
+const SNAPSHOT_PATH = path.join(ROOT, 'src/renderer/snapshot-store.js');
 const STYLES_PATH = path.join(ROOT, 'src/renderer/styles.css');
 
 const html = fs.readFileSync(HTML_PATH, 'utf8');
@@ -29,6 +30,7 @@ const appSrc = fs.readFileSync(APP_PATH, 'utf8');
 const aiSrc = fs.readFileSync(path.join(path.dirname(APP_PATH), 'feature-ai.js'), 'utf8');
 const apiSrc = fs.readFileSync(API_PATH, 'utf8');
 const virtualSrc = fs.readFileSync(VIRTUAL_PATH, 'utf8');
+const snapshotSrc = fs.readFileSync(SNAPSHOT_PATH, 'utf8');
 const stylesSrc = fs.readFileSync(STYLES_PATH, 'utf8');
 
 /** 让所有已 resolve 的 Promise 走到 settle。 */
@@ -818,6 +820,7 @@ async function bootApp(opts = {}) {
   };
   vm.runInContext(apiSrc, sandbox, { filename: API_PATH });
   vm.runInContext(virtualSrc, sandbox, { filename: VIRTUAL_PATH });
+  vm.runInContext(snapshotSrc, sandbox, { filename: SNAPSHOT_PATH });
   vm.runInContext(appSrc, sandbox, { filename: APP_PATH });
   await flush();
   await flush();
@@ -948,7 +951,7 @@ async function bootApp(opts = {}) {
 module.exports = {
   ROOT,
   HTML_PATH, APP_PATH, API_PATH, VIRTUAL_PATH, STYLES_PATH,
-  html, appSrc, aiSrc, apiSrc, virtualSrc, stylesSrc,
+  html, appSrc, aiSrc, apiSrc, virtualSrc, snapshotSrc, stylesSrc,
   loadApi, fakeQk, bootApp, flush, plain, clone,
   Document, Element,
   BASE_AGENT_STATUS, BASE_JOURNAL, BASE_MCP,

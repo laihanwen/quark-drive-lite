@@ -236,6 +236,7 @@
     app: {
       quit: expose('app', 'quit'),
       closeChoice: expose('app', 'closeChoice'),
+      diagnostics: expose('app', 'diagnostics', { silent: true, fallback: null }),
       info: expose('app', 'info', { silent: true, fallback: null }),
       profileInfo: expose('app', 'profileInfo'),
       scheduleProfileMove: expose('app', 'scheduleProfileMove'),
