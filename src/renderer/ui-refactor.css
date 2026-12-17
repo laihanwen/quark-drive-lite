@@ -333,8 +333,9 @@ body {
 }
 
 @media (max-width: 1320px) {
-  .topbar-tools .search { width: 142px; }
-  .topbar-tools .search:focus-within { width: 168px; }
+  .topbar-tools .search { width: 152px; }
+  .topbar-tools .search:focus-within { width: 176px; }
+  .topbar-tools .search-kbd { display: none; }
   /* Sidebar already carries quota/account context; give long paths room at laptop widths. */
   .topbar-tools .acct-meta { display: none; }
 }
@@ -469,12 +470,12 @@ body {
   padding-bottom: 14px;
 }
 #view-settings {
-  padding-bottom: 28px;
+  padding: 0;
+  overflow: hidden;
 }
 #view-settings > * {
-  width: min(100%, 1120px);
-  margin-left: auto;
-  margin-right: auto;
+  width: auto;
+  margin: 0;
 }
 
 .section-head {
@@ -767,37 +768,267 @@ body {
 }
 
 /* Settings */
-#view-settings .section-head,
 .module-filter {
   background: color-mix(in srgb, var(--bg) 94%, transparent);
 }
-#view-settings .section-head {
-  top: 0;
-  padding: 8px 2px 12px;
-  margin-bottom: 12px;
-  border-bottom: 1px solid var(--border);
+.settings-layout {
+  display: grid;
+  grid-template-columns: 216px minmax(0, 1fr);
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  background: var(--bg);
 }
-.settings-jumps {
-  gap: 2px;
-  margin-right: auto;
-  padding: 3px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
+.settings-nav-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  padding: 18px 14px 14px;
+  overflow: hidden;
   background: var(--panel);
-  box-shadow: var(--shadow-card);
+  border-right: 1px solid var(--border);
 }
-.settings-jumps button {
-  min-height: 28px;
-  padding: 6px 10px;
-  border-radius: 6px;
+.settings-nav-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 5px 12px;
+}
+.settings-nav-head strong {
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 700;
+}
+.settings-nav-head span {
+  color: var(--text-3);
+  font-size: 10.5px;
+}
+.settings-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  margin-bottom: 12px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--text-3);
+}
+.settings-search:focus-within {
+  border-color: var(--primary);
+  background: var(--panel);
+  box-shadow: 0 0 0 3px var(--primary-ring);
+}
+.settings-search .ic {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.settings-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+}
+.settings-nav-list {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-height: 0;
+  padding: 2px;
+  overflow-y: auto;
+}
+.settings-nav-button {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 50px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
   color: var(--text-2);
-  font-size: 12px;
-  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease;
 }
-.settings-jumps button:hover,
-.settings-jumps button:focus-visible {
+.settings-nav-button .ic {
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
+.settings-nav-button > span {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+.settings-nav-button strong {
+  color: inherit;
+  font-size: 12.5px;
+  font-weight: 650;
+}
+.settings-nav-button small {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.settings-nav-button:hover {
   background: var(--panel-2);
   color: var(--text);
+}
+.settings-nav-button.active {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+.settings-nav-button.active::before {
+  position: absolute;
+  top: 10px;
+  bottom: 10px;
+  left: 3px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--primary);
+  content: "";
+}
+.settings-nav-empty {
+  padding: 18px 8px;
+  color: var(--text-3);
+  font-size: 12px;
+  text-align: center;
+}
+.settings-feature-link {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 48px;
+  margin-top: 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel-2);
+  color: var(--text-2);
+  text-align: left;
+  cursor: pointer;
+}
+.settings-feature-link:hover {
+  border-color: var(--border-strong);
+  background: var(--panel);
+  color: var(--text);
+}
+.settings-feature-link .ic {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  color: var(--primary);
+}
+.settings-feature-link > span {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+}
+.settings-feature-link strong {
+  font-size: 12px;
+  font-weight: 650;
+}
+.settings-feature-link small {
+  color: var(--text-3);
+  font-size: 10.5px;
+}
+.settings-feature-arrow {
+  color: var(--text-3) !important;
+}
+.settings-content-pane {
+  min-width: 0;
+  min-height: 0;
+  padding: 20px 24px 32px;
+  overflow-y: auto;
+}
+.settings-panel {
+  width: min(100%, 900px);
+  margin: 0 auto;
+}
+.settings-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 14px;
+  padding: 2px 2px 15px;
+  border-bottom: 1px solid var(--border);
+}
+.settings-panel-head h2 {
+  margin: 0;
+  color: var(--text);
+  font-size: 21px;
+  line-height: 1.25;
+  font-weight: 700;
+  letter-spacing: -.025em;
+}
+.settings-panel-head p {
+  max-width: 68ch;
+  margin: 5px 0 0;
+  color: var(--text-3);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.settings-card-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.settings-card-stack > .setcard {
+  overflow: hidden;
+  margin-bottom: 0;
+}
+.settings-update-controls {
+  max-width: 340px;
+  justify-content: flex-end;
+}
+#hub-update-channel {
+  width: 124px;
+  flex: none;
+}
+#set-profile-location {
+  flex-wrap: wrap;
+}
+#set-profile-location .setlabel {
+  min-width: 240px;
+  flex: 1 1 260px;
+}
+#set-profile-location .setcontrol {
+  flex: 1 1 100%;
+  justify-content: flex-end;
+}
+.settings-empty-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 18px;
+  color: var(--text-2);
+}
+.settings-empty-card strong {
+  color: var(--text);
+  font-size: 13.5px;
+}
+.settings-empty-card span {
+  color: var(--text-3);
+  font-size: 12px;
 }
 .setcard {
   margin-bottom: 12px;
@@ -825,6 +1056,7 @@ body {
   transition: background-color var(--motion-fast) ease;
 }
 .setrow:hover { background: color-mix(in srgb, var(--panel-2) 62%, transparent); }
+.setcard .setrow:last-child { border-bottom: 0; }
 .setname { font-size: 13.5px; font-weight: 650; }
 .sethint {
   margin-top: 3px;
@@ -1036,6 +1268,59 @@ body {
   .transfer-metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+  .settings-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .settings-nav-pane {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    overflow: hidden;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .settings-nav-head { display: none; }
+  .settings-search {
+    width: 150px;
+    flex: none;
+    margin: 0;
+  }
+  .settings-nav-list {
+    flex: 1;
+    flex-direction: row;
+    gap: 4px;
+    padding: 1px 2px 3px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+  .settings-nav-list::-webkit-scrollbar { display: none; }
+  .settings-nav-button {
+    width: auto;
+    min-height: 38px;
+    flex: none;
+    gap: 7px;
+    padding: 0 11px;
+  }
+  .settings-nav-button small { display: none; }
+  .settings-nav-button.active::before { display: none; }
+  .settings-nav-empty {
+    flex: 1;
+    padding: 8px;
+    text-align: left;
+  }
+  .settings-feature-link {
+    width: auto;
+    min-height: 38px;
+    flex: none;
+    margin: 0;
+    padding: 0 10px;
+  }
+  .settings-feature-link small,
+  .settings-feature-arrow { display: none; }
+  .settings-content-pane { padding: 16px 18px 28px; }
 }
 
 @media (max-width: 920px) {

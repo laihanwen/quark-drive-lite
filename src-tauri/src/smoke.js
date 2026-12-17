@@ -119,6 +119,10 @@
     document.querySelector('[data-view="settings"]').click();
     check('dedicated feature panel', document.querySelectorAll('#view-features input[role=switch]').length === 24 && !document.querySelector('#view-settings #feature-management'));
     check('settings view', !document.querySelector('#view-settings').hidden);
+    check('settings center uses section navigation', document.querySelectorAll('#settings-nav-list [data-settings-section]').length === 5 &&
+      document.querySelectorAll('#view-settings [data-settings-panel]').length === 5 &&
+      document.querySelectorAll('#view-settings [data-settings-panel]:not([hidden])').length === 1 &&
+      !document.querySelector('#view-settings .settings-jumps') && !document.getElementById('btn-copy-qq'));
     document.querySelector('[data-view="transfers"]').click();
     check('transfers view', !document.querySelector('#view-transfers').hidden);
     let aiDisabled;

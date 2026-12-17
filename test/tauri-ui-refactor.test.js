@@ -79,6 +79,16 @@ test('bulk delete keeps a visible semantic danger action', () => {
   assert.match(css, /\.bulk-actions \.btn-danger\s*\{[^}]*background:\s*var\(--danger\);[^}]*color:\s*var\(--on-danger\)/);
 });
 
+test('settings center uses one-panel navigation and omits the QQ group row', () => {
+  assert.equal((html.match(/data-settings-section=/g) || []).length, 5);
+  assert.equal((html.match(/data-settings-panel=/g) || []).length, 5);
+  assert.match(html, /id="settings-search"/);
+  assert.doesNotMatch(html, /id="btn-copy-qq"|项目交流 QQ 群/);
+  assert.doesNotMatch(html, /class="settings-jumps"/);
+  assert.match(css, /\.settings-layout\s*\{[^}]*grid-template-columns:\s*216px minmax\(0, 1fr\)/);
+  assert.match(css, /\.topbar-tools \.search-kbd\s*\{\s*display:\s*none/);
+});
+
 test('transfer center exposes a scan-friendly four-metric summary', () => {
   for (const id of [
     'transfer-metric-active',

@@ -114,7 +114,10 @@
 
 ### Settings And Features
 
-- Settings use centered cards with strong headings and restrained row dividers.
+- Settings use a persistent category rail plus one independently scrolling content panel; settings are never stacked into one long page with sticky overlays.
+- The category rail includes a local settings search, one active section, keyboard arrow navigation, and a separate feature-management entry.
+- Each settings panel has one clear heading, a short purpose statement, and stacked cards with restrained row dividers.
+- Below 1020px the category rail becomes a horizontal tab strip, keeps the active tab in view, and hides its scrollbar.
 - Feature groups form a two-column grid on wide screens and one column below 980px.
 - Switches and segmented controls use clear focus and pressed states.
 - Hints stay under their labels and cap around 64 characters per line where space permits.
@@ -146,7 +149,7 @@
 
 ### Settings
 
-`Page heading/jump navigation > Centered settings stack > Focused section cards`
+`Category rail/search > Single section panel > Section intro > Focused setting cards`
 
 ### Feature Management
 

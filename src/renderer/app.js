@@ -171,6 +171,8 @@
   var transferSyncSupported = true;
   var transferSelected = new Set();
   var systemThemeMedia = null;
+  var activeSettingsSection = 'storage';
+  var settingsNavReady = false;
   var transferPage = 1;
   var TRANSFER_PAGE_SIZE = 120;
   var prevTaskStatus = new Map();  // id -> previous status (驱动下载/上传完成自动刷新)
@@ -6555,6 +6557,7 @@
     state.settings.aiBetaEnabled = on;
     if (el.navChat) el.navChat.hidden = !on;
     if (el.agentCard) el.agentCard.hidden = !on;
+    updateSettingsServicesEmpty();
     if (!on) disposeOptional('ai');
     if (el.aiBetaHint) {
       el.aiBetaHint.textContent = on
@@ -6749,6 +6752,92 @@
     renderSettings();
   }
 
+  function settingsNavButtons() {
+    return el.settingsNavList
+      ? Array.prototype.slice.call(el.settingsNavList.querySelectorAll('[data-settings-section]'))
+      : [];
+  }
+
+  function selectSettingsSection(section, options) {
+    options = options || {};
+    var buttons = settingsNavButtons();
+    if (!buttons.length) return;
+    var target = buttons.find(function (button) {
+      return button.dataset.settingsSection === section && !button.hidden;
+    }) || buttons.find(function (button) { return !button.hidden; });
+    if (!target) return;
+    activeSettingsSection = target.dataset.settingsSection;
+    buttons.forEach(function (button) {
+      var on = button === target;
+      button.classList.toggle('active', on);
+      button.setAttribute('aria-selected', on ? 'true' : 'false');
+      button.tabIndex = on ? 0 : -1;
+    });
+    if (el.settingsNavList && el.settingsNavList.scrollWidth > el.settingsNavList.clientWidth) {
+      var navRect = el.settingsNavList.getBoundingClientRect();
+      var targetRect = target.getBoundingClientRect();
+      if (targetRect.left < navRect.left) {
+        el.settingsNavList.scrollLeft -= navRect.left - targetRect.left + 8;
+      } else if (targetRect.right > navRect.right) {
+        el.settingsNavList.scrollLeft += targetRect.right - navRect.right + 8;
+      }
+    }
+    var panels = el.viewSettings
+      ? Array.prototype.slice.call(el.viewSettings.querySelectorAll('[data-settings-panel]'))
+      : [];
+    panels.forEach(function (panel) {
+      panel.hidden = panel.dataset.settingsPanel !== activeSettingsSection;
+    });
+    if (!options.keepScroll && el.settingsContentPane) el.settingsContentPane.scrollTop = 0;
+    if (options.focusButton) target.focus({ preventScroll: true });
+  }
+
+  function filterSettingsNavigation(query) {
+    if (!el.settingsNavList) return;
+    var needle = String(query || '').trim().toLowerCase();
+    var visible = 0;
+    settingsNavButtons().forEach(function (button) {
+      var match = !needle || (button._settingsSearchText || '').indexOf(needle) >= 0;
+      button.hidden = !match;
+      if (match) visible += 1;
+    });
+    if (el.settingsNavEmpty) el.settingsNavEmpty.hidden = visible !== 0;
+    var active = settingsNavButtons().find(function (button) {
+      return button.dataset.settingsSection === activeSettingsSection;
+    });
+    if ((!active || active.hidden) && visible) {
+      var first = settingsNavButtons().find(function (button) { return !button.hidden; });
+      if (first) selectSettingsSection(first.dataset.settingsSection);
+    }
+  }
+
+  function initSettingsNavigation() {
+    if (settingsNavReady || !el.settingsNavList) return;
+    settingsNavReady = true;
+    settingsNavButtons().forEach(function (button) {
+      var panel = $(button.getAttribute('aria-controls'));
+      button._settingsSearchText = (button.textContent + ' ' + (panel ? panel.textContent : ''))
+        .replace(/\s+/g, ' ').toLowerCase();
+    });
+    selectSettingsSection(activeSettingsSection, { keepScroll: true });
+  }
+
+  function openSettingsSection(section) {
+    initSettingsNavigation();
+    if (el.settingsSearch && el.settingsSearch.value) {
+      el.settingsSearch.value = '';
+      filterSettingsNavigation('');
+    }
+    selectSettingsSection(section);
+  }
+
+  function updateSettingsServicesEmpty() {
+    if (!el.settingsServicesEmpty) return;
+    var hasAgent = el.agentCard && !el.agentCard.hidden;
+    var hasHub = el.hubCard && !el.hubCard.hidden;
+    el.settingsServicesEmpty.hidden = hasAgent || hasHub;
+  }
+
   function renderSettings() {
     el.dlDir.value = state.settings.downloadDir || '';
     el.dlDir.placeholder = state.settings.downloadDir ? '' : '尚未设置（首次下载时会提示选择）';
@@ -6817,6 +6906,7 @@
   function renderHubSettings() {
     var avail = hubAvailable();
     if (el.hubCard) el.hubCard.hidden = !avail;
+    updateSettingsServicesEmpty();
     var navFb = $('nav-feedback');
     if (navFb) navFb.hidden = !avail || !state.settings.serverOptIn;
     if (state.view === 'feedback' && !state.settings.serverOptIn) setView('files');
@@ -6868,13 +6958,6 @@
       recipient.textContent = id ? '本设备公告编号：' + id : '';
     }
     if (el.btnHubCheck) el.btnHubCheck.disabled = !hubBridgeReady() || !on || state.hub.checking;
-    el.viewSettings.querySelectorAll('[data-jump]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        var section = $(btn.dataset.jump);
-        section.scrollIntoView({ block: 'start' });
-        section.querySelector('h3').focus({ preventScroll: true });
-      });
-    });
     if ($('btn-diagnostics')) $('btn-diagnostics').addEventListener('click', openHubLogPreviewModal);
     if (el.btnHubLogs) el.btnHubLogs.disabled = !hubBridgeReady();
     if (el.hubCryptoText && state.hub.config && state.hub.config.cryptoSummary) {
@@ -7378,6 +7461,7 @@
   async function openUpdateSettings() {
     var visit = ++updateSettingsVisit;
     setView('settings');
+    openSettingsSection('services');
     var waitingForCheck = !!(currentHubCheck() || (!state.hub.latest && state.settings.serverOptIn));
     function reveal(useResult) {
       if (state.view !== 'settings' || visit !== updateSettingsVisit) return;
@@ -7747,6 +7831,38 @@
         systemThemeMedia.addListener(syncSystemTheme);
         unsubs.push(function () { systemThemeMedia.removeListener(syncSystemTheme); });
       }
+    }
+    initSettingsNavigation();
+    if (el.settingsNavList) {
+      el.settingsNavList.addEventListener('click', function (event) {
+        var button = event.target.closest ? event.target.closest('[data-settings-section]') : null;
+        if (button) selectSettingsSection(button.dataset.settingsSection);
+      });
+      el.settingsNavList.addEventListener('keydown', function (event) {
+        var button = event.target.closest ? event.target.closest('[data-settings-section]') : null;
+        if (!button) return;
+        var buttons = settingsNavButtons().filter(function (item) { return !item.hidden; });
+        var index = buttons.indexOf(button);
+        var next = -1;
+        if (event.key === 'ArrowDown' || event.key === 'ArrowRight') next = (index + 1) % buttons.length;
+        else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') next = (index - 1 + buttons.length) % buttons.length;
+        else if (event.key === 'Home') next = 0;
+        else if (event.key === 'End') next = buttons.length - 1;
+        if (next < 0 || !buttons[next]) return;
+        event.preventDefault();
+        selectSettingsSection(buttons[next].dataset.settingsSection, { focusButton: true });
+      });
+    }
+    if (el.settingsSearch) {
+      el.settingsSearch.addEventListener('input', function () {
+        filterSettingsNavigation(el.settingsSearch.value);
+      });
+      el.settingsSearch.addEventListener('keydown', function (event) {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        el.settingsSearch.value = '';
+        filterSettingsNavigation('');
+      });
     }
     // 导航
     el.nav.addEventListener('click', function (e) {
@@ -8351,11 +8467,6 @@
       var button = event.target.closest('[data-feature-welcome]');
       if (button) applyFeaturePreset(button.dataset.featureWelcome);
     });
-    if (el.btnCopyQq) {
-      el.btnCopyQq.addEventListener('click', function () {
-        copyText('1054152586', 'QQ 群号（1054152586）');
-      });
-    }
     el.btnVerify.addEventListener('click', async function () {
       try {
         var s = await API.auth.verify();
@@ -8738,6 +8849,10 @@
     el.recycleFoot = $('recycle-foot');
     el.viewTransfers = $('view-transfers');
     el.viewSettings = $('view-settings');
+    el.settingsSearch = $('settings-search');
+    el.settingsNavList = $('settings-nav-list');
+    el.settingsNavEmpty = $('settings-nav-empty');
+    el.settingsContentPane = $('settings-content-pane');
     el.viewFeatures = $('view-features');
     el.viewFeedback = $('view-feedback');
     el.fileSubbar = $('file-subbar');
@@ -8799,8 +8914,8 @@
     el.setPerfWarn = $('set-perf-warn');
     el.setPerfWarnText = $('set-perf-warn-text');
     el.themeSeg = $('set-theme');
-    el.btnCopyQq = $('btn-copy-qq');
     el.aiBetaHint = $('ai-beta-hint');
+    el.settingsServicesEmpty = $('settings-services-empty');
     // 作者服务器与反馈
     el.hubCard = $('hub-card');
     el.hubStatusBadge = $('hub-status-badge');

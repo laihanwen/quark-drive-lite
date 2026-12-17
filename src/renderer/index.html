@@ -540,20 +540,58 @@
       </div>
     </section>
 
-    <section class="view" id="view-settings" hidden>
-      <div class="section-head">
-        <h2 class="section-title">设置</h2>
-        <nav class="settings-jumps" aria-label="快速前往设置">
-          <button type="button" data-jump="settings-storage">保存位置</button>
-          <button type="button" data-jump="settings-transfer">传输</button>
-          <button type="button" data-jump="settings-account">外观与账号</button>
-          <button type="button" data-jump="settings-support">诊断与帮助</button>
-        </nav>
-        <button type="button" class="btn btn-sm" id="btn-manage-features" aria-controls="feature-management">功能管理</button>
-      </div>
+    <section class="view settings-view" id="view-settings" hidden>
+      <div class="settings-layout" id="settings-layout">
+        <aside class="settings-nav-pane" aria-label="设置分类">
+          <div class="settings-nav-head">
+            <strong>偏好设置</strong>
+            <span>全局设置</span>
+          </div>
+          <label class="settings-search">
+            <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-search"></use></svg>
+            <input type="search" id="settings-search" placeholder="搜索设置" aria-label="搜索设置" autocomplete="off" spellcheck="false">
+          </label>
+          <div class="settings-nav-list" id="settings-nav-list" role="tablist" aria-label="设置分类">
+            <button type="button" class="settings-nav-button active" id="settings-tab-storage" data-settings-section="storage" role="tab" aria-controls="settings-panel-storage" aria-selected="true">
+              <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-folder"></use></svg>
+              <span><strong>保存位置</strong><small>下载与应用资料</small></span>
+            </button>
+            <button type="button" class="settings-nav-button" id="settings-tab-transfer" data-settings-section="transfer" role="tab" aria-controls="settings-panel-transfer" aria-selected="false" tabindex="-1">
+              <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-transfer"></use></svg>
+              <span><strong>下载与传输</strong><small>并发、策略与 Motrix</small></span>
+            </button>
+            <button type="button" class="settings-nav-button" id="settings-tab-appearance" data-settings-section="appearance" role="tab" aria-controls="settings-panel-appearance" aria-selected="false" tabindex="-1">
+              <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-settings"></use></svg>
+              <span><strong>外观与账号</strong><small>主题、资料与登录</small></span>
+            </button>
+            <button type="button" class="settings-nav-button" id="settings-tab-services" data-settings-section="services" role="tab" aria-controls="settings-panel-services" aria-selected="false" tabindex="-1">
+              <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-shield"></use></svg>
+              <span><strong>集成与更新</strong><small>Agent、服务与更新</small></span>
+            </button>
+            <button type="button" class="settings-nav-button" id="settings-tab-support" data-settings-section="support" role="tab" aria-controls="settings-panel-support" aria-selected="false" tabindex="-1">
+              <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-info"></use></svg>
+              <span><strong>诊断与帮助</strong><small>版本、教程与快捷键</small></span>
+            </button>
+          </div>
+          <div class="settings-nav-empty" id="settings-nav-empty" hidden>没有匹配的设置分类</div>
+          <button type="button" class="settings-feature-link" id="btn-manage-features" aria-controls="feature-management">
+            <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-features"></use></svg>
+            <span><strong>功能管理</strong><small>预设与可选模块</small></span>
+            <svg viewBox="0 0 24 24" class="ic settings-feature-arrow" aria-hidden="true"><use href="#i-chevron"></use></svg>
+          </button>
+        </aside>
 
+        <div class="settings-content-pane" id="settings-content-pane">
+          <section class="settings-panel" id="settings-panel-storage" data-settings-panel="storage" role="tabpanel" aria-labelledby="settings-tab-storage">
+            <header class="settings-panel-head">
+              <div>
+                <h2>保存位置</h2>
+                <p>管理下载文件、应用数据和目录选择方式。</p>
+              </div>
+            </header>
+            <div class="settings-card-stack">
       <div class="setcard settings-block" id="settings-storage">
-        <h3 tabindex="-1">保存位置</h3>
+        <h3 tabindex="-1">本地目录</h3>
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">下载目录</div>
@@ -596,9 +634,19 @@
         </div>
 
       </div>
+            </div>
+          </section>
 
+          <section class="settings-panel" id="settings-panel-transfer" data-settings-panel="transfer" role="tabpanel" aria-labelledby="settings-tab-transfer" hidden>
+            <header class="settings-panel-head">
+              <div>
+                <h2>下载与传输</h2>
+                <p>调整并发、Motrix 调度策略和后台刷新行为。</p>
+              </div>
+            </header>
+            <div class="settings-card-stack">
       <div class="setcard settings-block" id="settings-transfer">
-        <h3 tabindex="-1">传输与网络</h3>
+        <h3 tabindex="-1">传输与并发</h3>
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">同时上传的文件数</div>
@@ -679,9 +727,19 @@
         </div>
 
       </div>
+            </div>
+          </section>
 
+          <section class="settings-panel" id="settings-panel-appearance" data-settings-panel="appearance" role="tabpanel" aria-labelledby="settings-tab-appearance" hidden>
+            <header class="settings-panel-head">
+              <div>
+                <h2>外观与账号</h2>
+                <p>选择应用外观，并管理当前夸克网盘账号的连接状态。</p>
+              </div>
+            </header>
+            <div class="settings-card-stack">
       <div class="setcard settings-block" id="settings-account">
-        <h3 tabindex="-1">外观与账号</h3>
+        <h3 tabindex="-1">主题与外观</h3>
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">主题外观</div>
@@ -697,7 +755,8 @@
         </div>
       </div>
 
-      <div class="setcard">
+      <div class="setcard settings-block" id="settings-account-access">
+        <h3 tabindex="-1">网盘账号</h3>
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">账号</div>
@@ -711,6 +770,21 @@
           </div>
         </div>
       </div>
+            </div>
+          </section>
+
+          <section class="settings-panel" id="settings-panel-services" data-settings-panel="services" role="tabpanel" aria-labelledby="settings-tab-services" hidden>
+            <header class="settings-panel-head">
+              <div>
+                <h2>集成与更新</h2>
+                <p>管理本机 Agent 授权、作者服务器连接和在线更新。</p>
+              </div>
+            </header>
+            <div class="settings-card-stack">
+      <div class="setcard settings-empty-card" id="settings-services-empty" hidden>
+        <strong>当前没有可用的扩展集成</strong>
+        <span>可在功能管理中启用 AI 实验室，或切换到提供在线更新服务的构建版本。</span>
+      </div>
 
       <!--
         Agent 接入：只做「启停 / 授权范围 / 操作记录 / MCP 配置」，不是聊天窗口。
@@ -718,11 +792,12 @@
         默认折叠隐藏，开启「功能管理」中的「AI 实验室 (Beta)」开关后展示。
       -->
       <div class="setcard" id="agent-card" hidden>
+      <h3 tabindex="-1">Agent 接入</h3>
       <template id="agent-template">
         <div class="setrow">
           <div class="setlabel">
             <div class="setname setname-badge">
-              <span>Agent 接入</span>
+              <span>运行状态</span>
               <span class="beta-badge">Beta</span>
             </div>
             <div class="sethint" id="agent-status-text">未启用</div>
@@ -816,7 +891,8 @@
       </template>
       </div>
 
-      <div class="setcard" id="hub-card">
+      <div class="setcard settings-block" id="hub-card">
+        <h3 tabindex="-1">在线服务与更新</h3>
         <div class="setrow">
           <div class="setlabel">
             <div class="setname setname-badge">
@@ -839,17 +915,16 @@
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">在线更新与公告</div>
-            <label class="sethint" for="hub-update-channel">更新通道</label>
-            <select id="hub-update-channel" aria-label="更新通道" aria-describedby="hub-channel-note">
-              <option value="stable">正式版</option>
-              <option value="beta">Beta 体验版</option>
-            </select>
-            <div class="sethint" id="hub-channel-note">可随时切换后续更新来源。切换后保留当前安装版本。</div>
+            <div class="sethint" id="hub-channel-note">可随时切换正式版或 Beta 体验版更新通道；切换后保留当前安装版本。</div>
             <label class="sethint"><input type="checkbox" id="hub-ann-targeting"> 接收发给本设备的公告</label>
             <div class="sethint" id="hub-ann-recipient" hidden></div>
             <div class="sethint" id="hub-update-summary">开启连接后，可获取作者发布的最新更新日志、公告通知，并直接从服务器高速直链下载经过 SHA-256 校验的新版安装包。</div>
           </div>
-          <div class="setcontrol">
+          <div class="setcontrol settings-update-controls">
+            <select id="hub-update-channel" class="input" aria-label="更新通道" aria-describedby="hub-channel-note">
+              <option value="stable">正式版</option>
+              <option value="beta">Beta 体验版</option>
+            </select>
             <button type="button" class="btn btn-sm" id="btn-hub-check">检查更新</button>
             <button type="button" class="btn btn-sm btn-ghost" id="btn-hub-logs">查看脱敏日志</button>
           </div>
@@ -876,9 +951,19 @@
           </div>
         </div>
       </div>
+            </div>
+          </section>
 
+          <section class="settings-panel" id="settings-panel-support" data-settings-panel="support" role="tabpanel" aria-labelledby="settings-tab-support" hidden>
+            <header class="settings-panel-head">
+              <div>
+                <h2>诊断与帮助</h2>
+                <p>查看版本与运行环境，运行诊断并查阅常用快捷键。</p>
+              </div>
+            </header>
+            <div class="settings-card-stack">
       <div class="setcard settings-block" id="settings-support">
-        <h3 tabindex="-1">诊断与帮助</h3>
+        <h3 tabindex="-1">运行信息与快捷键</h3>
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">版本与运行环境</div>
@@ -893,18 +978,6 @@
         </div>
         <div class="setrow">
           <div class="setlabel">
-            <div class="setname setname-badge">
-              <span>项目交流 QQ 群</span>
-              <span class="qq-group-pill">1054152586</span>
-            </div>
-            <div class="sethint">「夸克网盘项目交流群」——欢迎自愿加入，一起交流使用体验、反馈问题与新功能想法，共同让项目变得更好。</div>
-          </div>
-          <div class="setcontrol">
-            <button type="button" class="btn btn-sm" id="btn-copy-qq">复制群号</button>
-          </div>
-        </div>
-        <div class="setrow">
-          <div class="setlabel">
             <div class="setname">常用快捷键</div>
             <div class="shortcuts-grid">
               <span><kbd>Alt+↑</kbd> / <kbd>Backspace</kbd> 返回上一级</span>
@@ -915,6 +988,10 @@
               <span><kbd>Ctrl/⌘+A</kbd> 全选 · <kbd>Del</kbd> 删除</span>
             </div>
           </div>
+        </div>
+      </div>
+            </div>
+          </section>
         </div>
       </div>
     </section>

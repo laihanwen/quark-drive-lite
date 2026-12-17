@@ -928,6 +928,8 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
 
   await t.test('settings persist upload PUT concurrency, download strategy, connection limit and theme', async () => {
     await click('[data-view="settings"]');
+    await click('#settings-tab-transfer');
+    assert.equal(await evaluate('document.getElementById("settings-panel-transfer").hidden'), false);
     assert.equal(await evaluate('document.getElementById("set-up-part").value'), '3');
     assert.equal(await evaluate('document.getElementById("set-down-strategy").value'), 'auto');
     assert.equal(await evaluate('document.getElementById("manual-download-parallel").hidden'), true);
@@ -936,6 +938,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       await evaluate('document.getElementById(' + JSON.stringify(id) + ').value=' + JSON.stringify(value) + ';document.getElementById(' + JSON.stringify(id) + ').dispatchEvent(new Event("change",{bubbles:true}))');
     }
     await until('!document.getElementById("manual-download-parallel").hidden', 'manual limits only in parallel mode');
+    await click('#settings-tab-appearance');
     await click('[data-theme="dark"].seg');
     await until('__fixture.settings.uploadPartConcurrency===5 && __fixture.settings.downloadParallel===12 && __fixture.settings.downloadStrategy==="parallel" && __fixture.settings.backgroundMetadataTimeoutSeconds===0 && document.documentElement.dataset.theme==="dark"', 'settings saved');
     await click('[data-theme="system"].seg');
@@ -962,6 +965,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
 
   await t.test('profile settings expose the actual directory and stage or cancel a move', async () => {
     await click('[data-view="settings"]');
+    await click('#settings-tab-storage');
     await until('document.getElementById("profile-active").value==="/fixture/profile"', 'active profile shown');
     assert.match(await evaluate('document.getElementById("profile-default").textContent'), /系统默认.*profile/);
     await click('#btn-profile-open');
@@ -982,6 +986,62 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await until('document.getElementById("profile-pending").hidden', 'typed migration cancelled');
     await evaluate('__fixture.customSaveDir=null');
     await click('[data-view="files"]');
+  });
+
+  await t.test('settings center uses sections, search, keyboard navigation and compact layout', async () => {
+    const screenshots = process.env.QCK_AUDIT_SCREENSHOTS;
+    const capture = async name => {
+      if (!screenshots) return;
+      await evaluate('document.querySelectorAll(".toast-close").forEach(b=>b.click())');
+      await new Promise(r => setTimeout(r, 160));
+      fs.mkdirSync(screenshots, { recursive: true });
+      const shot = await cdp('Page.captureScreenshot', { format: 'png' });
+      fs.writeFileSync(path.join(screenshots, name + '.png'), Buffer.from(shot.data, 'base64'));
+    };
+    try {
+      await cdp('Emulation.setDeviceMetricsOverride', { width: 1200, height: 780, deviceScaleFactor: 1, mobile: false });
+      await click('[data-view="files"]');
+      assert.equal(await evaluate('getComputedStyle(document.getElementById("search-kbd")).display'), 'none', 'narrow desktop search hides shortcut badge instead of clipping placeholder');
+      assert.equal(await evaluate('document.getElementById("search-input").getBoundingClientRect().width >= 80'), true);
+      await click('[data-view="settings"]');
+      assert.equal(await evaluate('document.querySelectorAll("#settings-nav-list [data-settings-section]").length'), 5);
+      assert.equal(await evaluate('document.querySelectorAll("#view-settings [data-settings-panel]").length'), 5);
+      assert.equal(await evaluate('document.getElementById("settings-tab-storage").classList.contains("active")'), true);
+      assert.equal(await evaluate('document.getElementById("settings-panel-storage").hidden'), false);
+      assert.equal(await evaluate('document.getElementById("settings-panel-transfer").hidden'), true);
+      assert.equal(await evaluate('document.querySelector("#settings-search").getBoundingClientRect().width > 100'), true);
+      assert.equal(await evaluate('!!document.getElementById("btn-copy-qq") || document.getElementById("view-settings").textContent.includes("项目交流 QQ 群")'), false);
+      assert.equal(await evaluate('!!document.querySelector("#view-settings .settings-jumps")'), false);
+      await capture('settings-storage');
+
+      for (const [section, name] of [['transfer', 'settings-transfer'], ['appearance', 'settings-appearance'], ['services', 'settings-services'], ['support', 'settings-support']]) {
+        await click('#settings-tab-' + section);
+        assert.equal(await evaluate('document.getElementById("settings-tab-' + section + '").classList.contains("active")'), true);
+        assert.equal(await evaluate('document.getElementById("settings-panel-' + section + '").hidden'), false);
+        assert.equal(await evaluate('document.querySelectorAll("[data-settings-panel]:not([hidden])").length'), 1);
+        await capture(name);
+      }
+
+      await evaluate('document.getElementById("settings-search").value="快捷键";document.getElementById("settings-search").dispatchEvent(new Event("input",{bubbles:true}))');
+      assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("#settings-nav-list [data-settings-section]")).filter(b=>!b.hidden).map(b=>b.dataset.settingsSection)'), ['support']);
+      assert.equal(await evaluate('document.getElementById("settings-tab-support").classList.contains("active")'), true);
+      await evaluate('document.getElementById("settings-search").value="";document.getElementById("settings-search").dispatchEvent(new Event("input",{bubbles:true}))');
+      assert.equal(await evaluate('Array.from(document.querySelectorAll("#settings-nav-list [data-settings-section]")).filter(b=>!b.hidden).length'), 5);
+
+      await evaluate('document.getElementById("settings-tab-storage").focus();document.getElementById("settings-tab-storage").dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowDown",bubbles:true}))');
+      assert.equal(await evaluate('document.getElementById("settings-tab-transfer").classList.contains("active")'), true);
+      assert.equal(await evaluate('document.activeElement.id'), 'settings-tab-transfer');
+
+      await cdp('Emulation.setDeviceMetricsOverride', { width: 760, height: 520, deviceScaleFactor: 1, mobile: false });
+      await click('#settings-tab-appearance');
+      assert.equal(await evaluate('(() => { const n=document.getElementById("settings-nav-list").getBoundingClientRect(); const b=document.getElementById("settings-tab-appearance").getBoundingClientRect(); return b.left >= n.left - 1 && b.right <= n.right + 1; })()'), true, 'active compact settings category stays visible');
+      assert.equal(await evaluate('document.documentElement.scrollWidth <= 760'), true);
+      assert.equal(await evaluate('document.getElementById("settings-content-pane").scrollWidth <= document.getElementById("settings-content-pane").clientWidth'), true);
+      await capture('settings-compact');
+    } finally {
+      await cdp('Emulation.clearDeviceMetricsOverride');
+      await click('[data-view="files"]');
+    }
   });
 
   await t.test('rename, mkdir, move, copy and confirmed removal retain their native command parameters', async () => {
@@ -1460,6 +1520,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(await evaluate('QKUI.state.view'), 'files');
     await evaluate('document.querySelector(".announce-popup-body").closest(".dlg").querySelector(".dlg-foot .btn-primary").click()');
     await until('window.__updateAnchor==="download"','popup scrolls to direct download');
+    assert.equal(await evaluate('document.getElementById("settings-tab-services").classList.contains("active") && !document.getElementById("settings-panel-services").hidden'), true, 'update flow opens the services settings section');
     await until('document.activeElement.id==="btn-hub-download"','popup focuses direct download');
 
     await evaluate(`window.__updateAnchor = null; QKUI.setView('files');
