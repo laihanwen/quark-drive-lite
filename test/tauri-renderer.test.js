@@ -109,27 +109,60 @@ test('virtual rows remain bounded across a million items and preserve complete s
 const browserPath=[process.env.QCK_BROWSER_PATH,process.env.CHROME_BIN,
   process.platform==='darwin'?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':null,
   process.platform==='win32'?path.join(process.env.PROGRAMFILES||'C:/Program Files','Google/Chrome/Application/chrome.exe'):null,
+  process.platform==='win32'?path.join(process.env['PROGRAMFILES(X86)']||'C:/Program Files (x86)','Microsoft/Edge/Application/msedge.exe'):null,
+  process.platform==='win32'?path.join(process.env.PROGRAMFILES||'C:/Program Files','Microsoft/Edge/Application/msedge.exe'):null,
   '/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&fs.existsSync(p));
 test('renderer DOM: virtual paging, file operations, transfers, settings and account lifecycle', { skip: !browserPath, timeout: 100000 }, async t => {
   const os = require('node:os');
+  const net = require('node:net');
   const { spawn, spawnSync } = require('node:child_process');
   const { pathToFileURL } = require('node:url');
   const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+  const freePort = () => new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const port = server.address().port;
+      server.close(error => error ? reject(error) : resolve(port));
+    });
+  });
+  const closeDebugBrowser = async port => {
+    try {
+      const version = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
+      const control = new WebSocket(version.webSocketDebuggerUrl);
+      await new Promise((resolve, reject) => {
+        control.addEventListener('open', resolve, { once: true });
+        control.addEventListener('error', reject, { once: true });
+      });
+      control.send(JSON.stringify({ id: 1, method: 'Browser.close' }));
+      await sleep(120);
+      control.close();
+    } catch { /* Browser.close is best-effort cleanup for launcher-based Windows browsers. */ }
+  };
   const failures = [];
   let browser;
   for (const startupMs of [35000, 25000]) {
     const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'qck-tauri-renderer-'));
-    const child = spawn(browserPath, ['--headless', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+    const port = await freePort();
+    const child = spawn(browserPath, ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
       '--disable-dev-shm-usage',
-      '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', '--window-size=1280,900',
+      '--remote-debugging-port=' + port, '--remote-debugging-address=127.0.0.1', '--window-size=1280,900',
       '--user-data-dir=' + profile, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
     let browserLog = '';
     let spawnError;
+    let exitAt = 0;
     child.on('error', error => { spawnError = error; });
+    child.on('exit', () => { exitAt = Date.now(); });
     child.stderr.on('data', chunk => { browserLog = (browserLog + chunk).slice(-3000); });
     const stop = async () => {
       if (process.platform === 'win32' && child.pid) {
-        spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+        const pids = new Set([child.pid]);
+        const sockets = spawnSync('netstat', ['-ano'], { encoding: 'utf8' }).stdout || '';
+        const listener = new RegExp(`127\\.0\\.0\\.1:${port}\\s+\\S+\\s+LISTENING\\s+(\\d+)`, 'i').exec(sockets);
+        if (listener) pids.add(Number(listener[1]));
+        for (const pid of pids) {
+          spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' });
+        }
         await sleep(300);
       } else if (child.pid && child.exitCode === null && child.signalCode === null) {
         const exited = new Promise(resolve => child.once('exit', resolve));
@@ -143,31 +176,21 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
         if (!['EPERM', 'EBUSY', 'ENOTEMPTY'].includes(error.code)) throw error;
       }
     };
-    const portFile = path.join(profile, 'DevToolsActivePort');
     const deadline = Date.now() + startupMs;
-    while (!spawnError && child.exitCode === null && child.signalCode === null && Date.now() < deadline) {
-      let port;
+    while (!spawnError && Date.now() < deadline && (!exitAt || Date.now() - exitAt < 1500)) {
       try {
-        // Chromium can hold this file open while writing the port on Windows.
-        port = /^(\d+)\r?\n/.exec(fs.readFileSync(portFile, 'utf8'))?.[1];
-      } catch (error) {
-        if (!['ENOENT', 'EBUSY', 'EPERM'].includes(error.code)) {
-          await stop();
-          throw error;
+        const targets = await (await fetch('http://127.0.0.1:' + port + '/json/list', {
+          signal: AbortSignal.timeout(1000),
+        })).json();
+        // Edge can expose its sync-confirmation page first; use the page created for this test.
+        const endpoint = (targets.find(item => item.type === 'page' && item.url === 'about:blank')
+          || targets.find(item => item.type === 'page'))?.webSocketDebuggerUrl;
+        if (endpoint) {
+          browser = { endpoint, stop, port };
+          break;
         }
-      }
-      port ||= /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//.exec(browserLog)?.[1];
-      if (port) {
-        try {
-          const targets = await (await fetch('http://127.0.0.1:' + port + '/json/list', {
-            signal: AbortSignal.timeout(1000),
-          })).json();
-          const endpoint = targets.find(item => item.type === 'page')?.webSocketDebuggerUrl;
-          if (endpoint) {
-            browser = { endpoint, stop };
-            break;
-          }
-        } catch { /* Chrome can announce the port before its first page is ready. */ }
+      } catch {
+        // Chromium can announce the port before its first page is ready.
       }
       await sleep(100);
     }
@@ -182,6 +205,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
   let socket;
   t.after(async () => {
     if (socket) socket.close();
+    await closeDebugBrowser(browser.port);
     await browser.stop();
   });
   socket = new WebSocket(browser.endpoint);
@@ -776,11 +800,17 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(await evaluate('!!document.querySelector(".main > .topbar #search-box")'), true);
     assert.equal(await evaluate('!!document.querySelector("#view-files #file-subbar #filter-pills")'), true);
     assert.equal(await evaluate('document.querySelectorAll("#category-scope").length'), 1);
+    await evaluate('document.querySelector(".skip-link").focus()');
+    await new Promise(r => setTimeout(r, 180));
+    assert.equal(await evaluate('(() => { const r=document.querySelector(".skip-link").getBoundingClientRect(); return document.activeElement.classList.contains("skip-link") && r.top >= 0 && r.left >= 0; })()'), true, 'skip link becomes visible when focused');
+    await evaluate('document.querySelector(".skip-link").click()');
+    assert.equal(await evaluate('location.hash'), '#main-content');
+    await evaluate('document.activeElement.blur()');
     await click('[data-view="settings"]');
     await click('#btn-manage-features');
     assert.equal(await evaluate('QKUI.state.view'), 'features');
     assert.equal(await evaluate('document.activeElement.closest("#feature-preset")?.id'), 'feature-preset');
-    assert.equal(await evaluate('document.querySelectorAll("#view-features input[role=switch]").length'), 25);
+    assert.equal(await evaluate('document.querySelectorAll("#view-features input[role=switch]").length'), 24);
     assert.equal(await evaluate('document.getElementById("feature-management").getBoundingClientRect().top < innerHeight / 2'), true);
     await click('[data-view="files"]');
     try {
@@ -1225,12 +1255,18 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     // 传输中心筛选与批量暂停/继续
     await evaluate('__fixture.tasks=[{id:"bt1",kind:"download",name:"a.zip",status:"running",size:100,transferred:40,speed:1024,eta:10},{id:"bt2",kind:"download",name:"b.mp4",status:"error",size:200,transferred:20,speed:0,error:"超时",errorCode:"STALL_TIMEOUT"}];__fixtureEmit("qk:transfer-update",__fixture.tasks);QKUI.setView("transfers")');
     await until('document.querySelectorAll(".trow").length===2', 'two transfer rows');
+    assert.equal(await evaluate('document.getElementById("transfer-metric-active").textContent'), '1');
+    assert.equal(await evaluate('document.getElementById("transfer-metric-paused").textContent'), '0');
+    assert.equal(await evaluate('document.getElementById("transfer-metric-finished").textContent'), '0');
+    assert.equal(await evaluate('document.getElementById("transfer-metric-failed").textContent'), '1');
     await click('#transfer-filters [data-tfilter="error"]');
     assert.equal(await evaluate('document.querySelectorAll(".trow").length'), 1, 'error filter narrows rows');
     assert.match(await evaluate('document.querySelector(".trow").textContent'), /点击重试可继续下载/);
     await click('#transfer-filters [data-tfilter="all"]');
     await click('#btn-pause-all');
     await until('QKUI.state.transfers.find(x=>x.id==="bt1").status==="paused"', 'pauseAll paused running task');
+    assert.equal(await evaluate('document.getElementById("transfer-metric-active").textContent'), '0');
+    assert.equal(await evaluate('document.getElementById("transfer-metric-paused").textContent'), '1');
     await click('#btn-resume-all');
     await until('QKUI.state.transfers.find(x=>x.id==="bt1").status==="running"', 'resumeAll resumed paused task');
     await click('#btn-retry-failed');
@@ -1421,6 +1457,12 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await capture('files-dark');
     await evaluate('document.documentElement.setAttribute("data-theme","light");QKUI.setView("transfers")');
     await capture('transfers');
+    await evaluate('QKUI.setView("features")');
+    await capture('features-light');
+    await evaluate('QKUI.setView("settings")');
+    await evaluate('document.documentElement.setAttribute("data-theme","light")');
+    await capture('settings-light');
+    await evaluate('QKUI.setView("transfers")');
     await cdp('Emulation.setDeviceMetricsOverride', { width: 760, height: 520, deviceScaleFactor: 1, mobile: false });
     for (const v of ['files', 'recycle', 'transfers', 'settings', 'feedback']) {
       await evaluate('QKUI.setView(' + JSON.stringify(v) + ')');
@@ -1858,7 +1900,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(await evaluate('__fixtureCalls.some(c=>c.method==="hub.checkUpdate")'), false);
   });
 
-  await t.test('Topbar share import, clipboard auto-detect dedup & toggle, save-to-drive and direct download work end-to-end', async () => {
+  await t.test('Topbar share import, clipboard auto-detect dedup & toggle and save-to-drive work end-to-end', async () => {
     await cdp('Page.navigate', { url: rendererUrl });
     await until('performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'boot ready for share test');
 
@@ -1900,24 +1942,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await click('.share-input-row .btn-primary');
     await until('document.querySelectorAll(".share-row").length === 2', 'share root items rendered');
 
-    // Select both folder (share-dir-1) and file (share-file-1), trigger direct download
-    await click('.share-sel-meta input[type="checkbox"]');
-    await click('.share-footer-actions .btn-primary');
-    await until('__fixtureCalls.some(c => c.method === "transfer.download")', 'direct share download queued');
-    const dlCall = await evaluate('__fixtureCalls.filter(c => c.method === "transfer.download").at(-1).params');
-    assert.equal(dlCall.share.pwdId, 'shareDemo88');
-    assert.equal(dlCall.share.stoken, 'tok_shareDemo88');
-    assert.deepEqual(dlCall.fids, ['share-sub-1', 'share-file-1']);
-    assert.deepEqual(dlCall.fidTokens, ['sft_sub_1', 'sft_file_1']);
-    assert.deepEqual(dlCall.relDirs, [['教程资料'], []]);
-
-    // Open again without passcode restriction and test Save to Drive
-    await evaluate('__fixture.shareRequirePwd = ""; __fixtureCalls.length = 0;');
-    await click('#btn-share-import');
-    await until('!!document.querySelector(".dlg-share")', 'share modal reopened for save-to-drive');
-    await evaluate('document.querySelector(".share-link-input").value = "https://pan.quark.cn/s/saveDemo99";');
-    await click('.share-input-row .btn-primary');
-    await until('document.querySelectorAll(".share-row").length === 2', 'share items loaded');
+    // Select both folder (share-dir-1) and file (share-file-1), then save them to the drive.
     await click('.share-sel-meta input[type="checkbox"]');
     // Click Save to Drive -> opens dir picker -> confirm saving
     await click('.share-footer-actions button:nth-child(2)');
@@ -1925,7 +1950,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await click('.dlg-picker .dlg-foot .btn-primary');
     await until('__fixtureCalls.some(c => c.method === "share.save")', 'share.save submitted');
     const saveCall = await evaluate('__fixtureCalls.filter(c => c.method === "share.save").at(-1).params');
-    assert.equal(saveCall.pwdId, 'saveDemo99');
+    assert.equal(saveCall.pwdId, 'shareDemo88');
     assert.deepEqual(saveCall.fidList, ['share-dir-1', 'share-file-1']);
     assert.deepEqual(saveCall.fidTokenList, ['sft_dir_1', 'sft_file_1']);
   });

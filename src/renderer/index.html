@@ -12,8 +12,11 @@
 <meta name="color-scheme" content="light dark">
 <title>夸克网盘 · 极简版</title>
 <link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="ui-refactor.css">
 </head>
 <body>
+
+<a class="skip-link" href="#main-content">跳到主要内容</a>
 
 <!-- 顶部提示条（未注入桥接层 / 登录态失效 / 开发假数据模式） -->
 <div class="banners" id="banners" role="status" aria-live="polite"></div>
@@ -100,7 +103,7 @@
   </aside>
 
   <!-- ======================= 右侧主区 ======================= -->
-  <main class="main">
+  <main class="main" id="main-content" tabindex="-1">
 
     <!-- 顶栏：导航控制组 + 面包屑 + 搜索 + 操作 + 账号区 -->
     <header class="topbar">
@@ -333,11 +336,30 @@
       <div class="section-head">
         <h2 class="section-title">传输列表</h2>
         <div class="section-actions">
-          <span class="muted" id="transfers-summary"></span>
+          <span class="muted" id="transfers-summary" role="status" aria-live="polite"></span>
           <button type="button" class="btn btn-sm btn-ghost" id="btn-pause-all" hidden>全部暂停</button>
           <button type="button" class="btn btn-sm btn-ghost" id="btn-resume-all" hidden>全部继续</button>
           <button type="button" class="btn btn-sm btn-ghost" id="btn-retry-failed" hidden>重试失败</button>
           <button type="button" class="btn btn-sm btn-ghost" id="btn-clear-finished">清除已结束记录</button>
+        </div>
+      </div>
+
+      <div class="transfer-metrics" id="transfer-metrics" aria-label="传输任务概览">
+        <div class="transfer-metric active">
+          <span>进行中</span>
+          <strong id="transfer-metric-active">0</strong>
+        </div>
+        <div class="transfer-metric paused">
+          <span>已暂停</span>
+          <strong id="transfer-metric-paused">0</strong>
+        </div>
+        <div class="transfer-metric done">
+          <span>已结束</span>
+          <strong id="transfer-metric-finished">0</strong>
+        </div>
+        <div class="transfer-metric failed">
+          <span>失败</span>
+          <strong id="transfer-metric-failed">0</strong>
         </div>
       </div>
 

@@ -1,0 +1,76 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+
+const root = path.join(__dirname, '..');
+const renderer = path.join(root, 'src', 'renderer');
+const html = fs.readFileSync(path.join(renderer, 'index.html'), 'utf8');
+const css = fs.readFileSync(path.join(renderer, 'ui-refactor.css'), 'utf8');
+const app = fs.readFileSync(path.join(renderer, 'app.js'), 'utf8');
+
+test('UI refactor stylesheet stays local and loads after the legacy theme', () => {
+  const legacyIndex = html.indexOf('<link rel="stylesheet" href="styles.css">');
+  const refactorIndex = html.indexOf('<link rel="stylesheet" href="ui-refactor.css">');
+
+  assert.ok(legacyIndex >= 0, 'styles.css should be linked');
+  assert.ok(refactorIndex > legacyIndex, 'ui-refactor.css should override styles.css');
+  assert.doesNotMatch(css, /@import\s|url\(\s*['"]?https?:/i);
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
+});
+
+test('light and dark semantic text tokens meet normal-text contrast', () => {
+  const root = /:root\s*\{([\s\S]*?)\}/.exec(css)?.[1] || '';
+  const dark = /\[data-theme="dark"\]\s*\{([\s\S]*?)\}/.exec(css)?.[1] || '';
+  const token = (block, name) => new RegExp(`--${name}:\\s*(#[0-9a-f]{6})`, 'i').exec(block)?.[1];
+  const luminance = hex => {
+    const channels = hex.match(/[0-9a-f]{2}/ig).map(value => parseInt(value, 16) / 255)
+      .map(value => value <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
+    return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
+  };
+  const contrast = (left, right) => {
+    const a = luminance(left);
+    const b = luminance(right);
+    return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+  };
+
+  const lightPairs = [
+    ['panel', 'text'], ['panel', 'text-2'], ['panel', 'text-3'],
+    ['panel', 'primary'], ['panel', 'ok'], ['panel', 'warn'], ['panel', 'danger'],
+    ['primary-soft', 'primary'], ['ok-soft', 'ok'], ['warn-soft', 'warn'], ['danger-soft', 'danger'],
+  ];
+  for (const [background, foreground] of lightPairs) {
+    const ratio = contrast(token(root, background), token(root, foreground));
+    assert.ok(ratio >= 4.5, `light ${foreground}/${background} contrast is ${ratio.toFixed(2)}`);
+  }
+
+  for (const foreground of ['text', 'text-2', 'text-3', 'primary', 'ok', 'warn', 'danger']) {
+    const ratio = contrast(token(dark, 'panel'), token(dark, foreground));
+    assert.ok(ratio >= 4.5, `dark ${foreground}/panel contrast is ${ratio.toFixed(2)}`);
+  }
+});
+
+test('renderer exposes keyboard access to the main workspace', () => {
+  assert.match(html, /<a class="skip-link" href="#main-content">跳到主要内容<\/a>/);
+  assert.match(html, /<main class="main" id="main-content" tabindex="-1">/);
+});
+
+test('transfer center exposes a scan-friendly four-metric summary', () => {
+  for (const id of [
+    'transfer-metric-active',
+    'transfer-metric-paused',
+    'transfer-metric-finished',
+    'transfer-metric-failed',
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`));
+    assert.match(app, new RegExp(`\\$\\('${id}'\\)`));
+  }
+
+  assert.match(app, /el\.transferMetricActive\.textContent = String\(active\)/);
+  assert.match(app, /el\.transferMetricPaused\.textContent = String\(paused\)/);
+  assert.match(app, /el\.transferMetricFinished\.textContent = String\(finished\)/);
+  assert.match(app, /el\.transferMetricFailed\.textContent = String\(failed\)/);
+  assert.match(html, /id="transfers-summary"[^>]*role="status"[^>]*aria-live="polite"/);
+});

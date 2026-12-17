@@ -5699,6 +5699,10 @@
         + (failed ? '，失败 ' + failed + ' 个' : '')
         + (finished ? '，已结束 ' + finished + ' 个' : ''))
       : '';
+    if (el.transferMetricActive) el.transferMetricActive.textContent = String(active);
+    if (el.transferMetricPaused) el.transferMetricPaused.textContent = String(paused);
+    if (el.transferMetricFinished) el.transferMetricFinished.textContent = String(finished);
+    if (el.transferMetricFailed) el.transferMetricFailed.textContent = String(failed);
 
     if (el.btnPauseAll) el.btnPauseAll.hidden = active === 0;
     if (el.btnResumeAll) el.btnResumeAll.hidden = paused === 0;
@@ -8742,6 +8746,10 @@
     el.btnResumeAll = $('btn-resume-all');
     el.btnRetryFailed = $('btn-retry-failed');
     el.transfersSummary = $('transfers-summary');
+    el.transferMetricActive = $('transfer-metric-active');
+    el.transferMetricPaused = $('transfer-metric-paused');
+    el.transferMetricFinished = $('transfer-metric-finished');
+    el.transferMetricFailed = $('transfer-metric-failed');
     el.btnClearFinished = $('btn-clear-finished');
     el.transferSelection = $('transfer-selection');
     el.transferSelectAll = $('transfer-select-all');
