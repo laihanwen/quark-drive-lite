@@ -167,6 +167,11 @@
           <span class="btn-label">上传文件夹</span>
         </button>
 
+        <button type="button" class="btn btn-icon notif-trigger" id="btn-notifications" title="通知中心" aria-label="通知中心" aria-haspopup="dialog" aria-controls="notif-popover" aria-expanded="false">
+          <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-bell"></use></svg>
+          <span class="notif-count" id="notif-count" hidden></span>
+        </button>
+
         <div class="account" id="account"></div>
       </div>
     </header>
@@ -364,6 +369,16 @@
         </div>
       </div>
 
+      <div class="motrix-alert" id="transfer-motrix-alert" role="status" hidden>
+        <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-warn"></use></svg>
+        <div class="motrix-alert-copy">
+          <strong>本机 Motrix 2 尚未连接</strong>
+          <span id="transfer-motrix-alert-text">下载任务暂时无法提交，请先启动 Motrix 再重新检测。</span>
+        </div>
+        <button type="button" class="btn btn-sm" id="btn-transfer-motrix-check">重新检测</button>
+        <button type="button" class="btn btn-sm btn-ghost" id="btn-transfer-motrix-settings">查看设置</button>
+      </div>
+
       <div class="transfer-bar" id="transfer-bar">
         <div class="filter-pills" id="transfer-filters" role="tablist" aria-label="筛选传输状态">
           <button type="button" class="pill active" data-tfilter="all" role="tab" aria-selected="true">全部</button>
@@ -551,6 +566,10 @@
             <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-search"></use></svg>
             <input type="search" id="settings-search" placeholder="搜索设置" aria-label="搜索设置" autocomplete="off" spellcheck="false">
           </label>
+          <div class="settings-search-summary" id="settings-search-summary" role="status" hidden></div>
+          <button type="button" class="settings-nav-arrow settings-nav-prev" id="settings-nav-prev" aria-label="上一组设置标题" title="向左查看更多分类">
+            <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-chevron-left"></use></svg>
+          </button>
           <div class="settings-nav-list" id="settings-nav-list" role="tablist" aria-label="设置分类">
             <button type="button" class="settings-nav-button active" id="settings-tab-storage" data-settings-section="storage" role="tab" aria-controls="settings-panel-storage" aria-selected="true">
               <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-folder"></use></svg>
@@ -573,6 +592,9 @@
               <span><strong>诊断与帮助</strong><small>版本、教程与快捷键</small></span>
             </button>
           </div>
+          <button type="button" class="settings-nav-arrow settings-nav-next" id="settings-nav-next" aria-label="下一组设置标题" title="向右查看更多分类">
+            <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-chevron"></use></svg>
+          </button>
           <div class="settings-nav-empty" id="settings-nav-empty" hidden>没有匹配的设置分类</div>
           <button type="button" class="settings-feature-link" id="btn-manage-features" aria-controls="feature-management">
             <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-features"></use></svg>
@@ -677,13 +699,18 @@
           </div>
         </div>
 
-        <div class="setrow">
+        <div class="setrow settings-motrix-row">
           <div class="setlabel">
-            <div class="setname">下载后端</div>
-            <div class="sethint">普通个人文件下载固定交给本机 Motrix 2，并把临时直链和必要请求头交给 Motrix。请先启动 Motrix 2。</div>
+            <div class="setname">Motrix 2 下载后端</div>
+            <div class="sethint" id="motrix-status-hint">正在检测本机 Motrix 桥接状态…</div>
+            <div class="sethint motrix-status-meta" id="motrix-status-meta" hidden></div>
           </div>
           <div class="setcontrol">
-            <span class="muted">Motrix 2</span>
+            <span class="motrix-status-pill checking" id="motrix-status-pill" role="status">
+              <i aria-hidden="true"></i>
+              <span id="motrix-status-label">检测中</span>
+            </span>
+            <button type="button" class="btn btn-sm" id="btn-motrix-check">重新检测</button>
           </div>
         </div>
 
@@ -704,7 +731,7 @@
         <div class="setrow" id="manual-download-parallel">
           <div class="setlabel">
             <div class="setname">单文件下载连接上限</div>
-            <div class="sethint">普通通道/回退下载的单文件并发连接数（上限 64，建议 1–32，默认 16；新任务及恢复任务生效）。</div>
+            <div class="sethint">Motrix 单文件并发连接数（上限 64，建议 1–32，默认 16；新任务及恢复任务生效）。</div>
           </div>
           <div class="setcontrol">
             <input type="number" id="set-down-parallel" class="input input-num" min="1" max="64" step="1">
@@ -1181,6 +1208,22 @@
 <!-- 面包屑折叠路径下拉菜单 -->
 <div class="ctxmenu crumb-popover" id="crumb-menu" hidden role="menu"></div>
 
+<!-- 通知中心 -->
+<div class="notif-popover" id="notif-popover" hidden role="dialog" aria-label="通知中心">
+  <div class="notif-popover-head">
+    <div>
+      <strong>通知中心</strong>
+      <span>更新、公告与服务提醒</span>
+    </div>
+    <button type="button" class="btn btn-sm btn-ghost" id="btn-notif-clear">全部关闭</button>
+  </div>
+  <div class="notif-list" id="notif-list"></div>
+  <div class="notif-empty" id="notif-empty">暂无通知</div>
+</div>
+
+<!-- 顶部账号信息浮层 -->
+<div class="account-popover" id="account-popover" hidden role="dialog" aria-label="账号信息"></div>
+
 <!-- ======================= 内联图标（精致双色调重绘，无外部资源） ======================= -->
 <svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
   <!-- 品牌图标：与用户定制应用图标同源的云朵+文件夹剪影 -->
@@ -1254,6 +1297,7 @@
   <symbol id="i-user" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8.5" r="3.7"/><path d="M4.8 20a7.2 7.2 0 0 1 14.4 0"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.8 9.5 17 19 7"/></symbol>
   <symbol id="i-info" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.2"/><path d="M12 11v5.5M12 7.8v.02"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6.2 9.4a5.8 5.8 0 0 1 11.6 0c0 5 2 6.1 2 6.1H4.2s2-1.1 2-6.1"/><path d="M9.7 18a2.4 2.4 0 0 0 4.6 0"/></symbol>
   <symbol id="i-warn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.2 21 19.6H3z"/><path d="M12 10v4M12 16.6v.02"/></symbol>
   <symbol id="i-error" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.2"/><path d="M12 8v5M12 15.8v.02"/></symbol>
   <symbol id="i-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 5.5 16 12l-6.5 6.5"/></symbol>

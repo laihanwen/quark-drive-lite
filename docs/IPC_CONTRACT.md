@@ -134,6 +134,7 @@ interface Settings { downloadDir: string; uploadConcurrency: number; downloadCon
 | `retry(id)` | `(id: string) => Promise<void>` | 失败重试 |
 | `cancel(id)` | `(id: string) => Promise<void>` | 取消并清理临时文件 |
 | `clear(ids)` | `(ids: string[]) => Promise<void>` | 从列表移除已结束任务 |
+| `motrixStatus()` | `() => Promise<{ available, state, code, message, endpoint, version, checkedAt }>` | 检测本机 Motrix 2 桥接；只返回本地状态，不返回访问令牌 |
 | `onUpdate(cb)` | `(cb: (tasks: TransferTask[]) => void) => () => void` | 全量推送（节流 ≤ 4 次/秒） |
 | `on('qk:chat-event')` | 对话进度事件（round/assistant_note/tool_start/tool_end/done/error） | Agent 内置对话（0.3.0-alpha，见下方新章节） |
 

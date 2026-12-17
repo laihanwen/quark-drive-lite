@@ -20,6 +20,7 @@ test('Tauri bridge preserves the renderer contract and named scalar parameters',
   await qk.fs.info('file-id');
   await qk.fs.crumbs('dir-id');
   await qk.transfer.pause('task-id');
+  await qk.transfer.motrixStatus();
   await qk.transfer.clear(['a', 'b']);
   await qk.settings.set({ downloadParallel: 6 });
   await qk.dialog.openPath('/fixture/file');
@@ -30,6 +31,7 @@ test('Tauri bridge preserves the renderer contract and named scalar parameters',
     ['qk_call', { method: 'fs.info', params: { fid: 'file-id' } }],
     ['qk_call', { method: 'fs.crumbs', params: { fid: 'dir-id' } }],
     ['qk_call', { method: 'transfer.pause', params: { id: 'task-id' } }],
+    ['qk_call', { method: 'transfer.motrixStatus', params: {} }],
     ['qk_call', { method: 'transfer.clear', params: { ids: ['a', 'b'] } }],
     ['qk_call', { method: 'settings.set', params: { downloadParallel: 6 } }],
     ['qk_call', { method: 'dialog.openPath', params: { path: '/fixture/file' } }],
@@ -266,6 +268,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     window.__fixture = {
       account:{loggedIn:true,expired:false,nickname:'Fixture',userId:'fixture-user'},
       settings:{downloadDir:'/fixture',askDownloadDir:false,uploadConcurrency:2,downloadConcurrency:2,downloadParallel:16,downloadStrategy:'auto',uploadPartConcurrency:3,theme:'light',aiBetaEnabled:false,serverOptIn:hubBeforeAuth,serverPrompted:true,tutorialSeen:true},
+      motrixStatus:{available:true,state:'ready',code:'',message:'Motrix 2 已连接，可以接收下载任务',endpoint:'http://127.0.0.1:16802',version:'2.0.0',checkedAt:Date.now()},
       tasks:[], names:{}, serial:0, customSaveDir:null, deltaTransfers: deltaTransfersOnBoot,
       hubLatest:{
         ok:true,hasUpdate:true,currentVersion:'1.0.0',latestVersion:'1.0.1',
@@ -634,6 +637,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
             if (fixture.transferSummary) res.summary = snapshot(fixture.transferSummary);
             return res;
           }
+          case 'transfer.motrixStatus': return snapshot(fixture.motrixStatus);
           case 'transfer.activity': return fixture.activity || { running: 0, pending: 0, done: 0, total: 0, transferred: 0, downloadSpeed: 0, uploadSpeed: 0 };
           case 'transfer.list': {
             if (fixture.holdTransfers) return new Promise(resolve => fixture.releaseTransfers=resolve);
@@ -1022,9 +1026,11 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
         await capture(name);
       }
 
-      await evaluate('document.getElementById("settings-search").value="快捷键";document.getElementById("settings-search").dispatchEvent(new Event("input",{bubbles:true}))');
+      await evaluate('document.getElementById("settings-search").value="运行诊断";document.getElementById("settings-search").dispatchEvent(new Event("input",{bubbles:true}))');
       assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("#settings-nav-list [data-settings-section]")).filter(b=>!b.hidden).map(b=>b.dataset.settingsSection)'), ['support']);
       assert.equal(await evaluate('document.getElementById("settings-tab-support").classList.contains("active")'), true);
+      assert.equal(await evaluate('document.querySelectorAll("#settings-panel-support .setrow:not(.settings-row-filtered)").length'), 1);
+      assert.match(await evaluate('document.getElementById("settings-search-summary").textContent'), /找到 1 项设置/);
       await evaluate('document.getElementById("settings-search").value="";document.getElementById("settings-search").dispatchEvent(new Event("input",{bubbles:true}))');
       assert.equal(await evaluate('Array.from(document.querySelectorAll("#settings-nav-list [data-settings-section]")).filter(b=>!b.hidden).length'), 5);
 
@@ -1035,6 +1041,14 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       await cdp('Emulation.setDeviceMetricsOverride', { width: 760, height: 520, deviceScaleFactor: 1, mobile: false });
       await click('#settings-tab-appearance');
       assert.equal(await evaluate('(() => { const n=document.getElementById("settings-nav-list").getBoundingClientRect(); const b=document.getElementById("settings-tab-appearance").getBoundingClientRect(); return b.left >= n.left - 1 && b.right <= n.right + 1; })()'), true, 'active compact settings category stays visible');
+      assert.equal(await evaluate('getComputedStyle(document.getElementById("settings-nav-prev")).display'), 'grid');
+      assert.equal(await evaluate('getComputedStyle(document.getElementById("settings-nav-next")).display'), 'grid');
+      const beforeArrow = await evaluate('document.getElementById("settings-nav-list").scrollLeft');
+      if (!(await evaluate('document.getElementById("settings-nav-next").disabled'))) {
+        await click('#settings-nav-next');
+        assert.equal(await evaluate('document.getElementById("settings-nav-list").scrollLeft > ' + beforeArrow), true);
+        await evaluate('document.getElementById("settings-nav-list").scrollLeft=' + beforeArrow + ';document.getElementById("settings-nav-list").dispatchEvent(new Event("scroll"))');
+      }
       assert.equal(await evaluate('document.documentElement.scrollWidth <= 760'), true);
       assert.equal(await evaluate('document.getElementById("settings-content-pane").scrollWidth <= document.getElementById("settings-content-pane").clientWidth'), true);
       await capture('settings-compact');
@@ -1042,6 +1056,54 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       await cdp('Emulation.clearDeviceMetricsOverride');
       await click('[data-view="files"]');
     }
+  });
+
+  await t.test('Motrix status reports ready and unavailable states with recovery actions', async () => {
+    await evaluate('__fixture.motrixStatus={available:false,state:"unavailable",code:"MOTRIX_NOT_FOUND",message:"未发现正在运行的 Motrix 2",endpoint:null,version:null,checkedAt:Date.now()};QKUI.setView("settings")');
+    await click('#settings-tab-transfer');
+    await click('#btn-motrix-check');
+    await until('document.getElementById("motrix-status-label").textContent==="未连接"', 'Motrix unavailable state rendered');
+    assert.match(await evaluate('document.getElementById("motrix-status-hint").textContent'), /未发现正在运行/);
+    await click('[data-view="transfers"]');
+    await until('!document.getElementById("transfer-motrix-alert").hidden', 'transfer center exposes Motrix recovery alert');
+    assert.match(await evaluate('document.getElementById("transfer-motrix-alert-text").textContent'), /启动 Motrix/);
+    if (process.env.QCK_AUDIT_SCREENSHOTS) {
+      await new Promise(r => setTimeout(r, 160));
+      fs.mkdirSync(process.env.QCK_AUDIT_SCREENSHOTS, { recursive: true });
+      const shot = await cdp('Page.captureScreenshot', { format: 'png' });
+      fs.writeFileSync(path.join(process.env.QCK_AUDIT_SCREENSHOTS, 'motrix-unavailable.png'), Buffer.from(shot.data, 'base64'));
+    }
+    await click('#btn-transfer-motrix-settings');
+    assert.equal(await evaluate('QKUI.state.view==="settings" && document.getElementById("settings-tab-transfer").classList.contains("active")'), true);
+    await evaluate('__fixture.motrixStatus={available:true,state:"ready",code:"",message:"Motrix 2 已连接，可以接收下载任务",endpoint:"http://127.0.0.1:16802",version:"2.0.0",checkedAt:Date.now()}');
+    await click('#btn-motrix-check');
+    await until('document.getElementById("motrix-status-label").textContent==="已连接"', 'Motrix ready state rendered');
+    assert.match(await evaluate('document.getElementById("motrix-status-meta").textContent'), /Motrix 2\.0\.0.*127\.0\.0\.1:16802/);
+    await click('[data-view="transfers"]');
+    assert.equal(await evaluate('document.getElementById("transfer-motrix-alert").hidden'), true);
+    await click('[data-view="files"]');
+  });
+
+  await t.test('compact account summary opens details and routes to appearance settings', async () => {
+    await cdp('Emulation.setDeviceMetricsOverride', { width: 1200, height: 780, deviceScaleFactor: 1, mobile: false });
+    await click('[data-view="files"]');
+    await until('!!document.getElementById("account-summary")', 'account summary available');
+    await click('#account-summary');
+    await until('!document.getElementById("account-popover").hidden', 'account popover opened');
+    assert.match(await evaluate('document.getElementById("account-popover").textContent'), /Fixture/);
+    assert.match(await evaluate('document.getElementById("account-popover").textContent'), /外观与账号/);
+    assert.equal(await evaluate('(() => { const r=document.getElementById("account-popover").getBoundingClientRect(); return r.width>250 && r.height>100 && r.top>=0 && r.right<=innerWidth; })()'), true, 'account popover is visible inside the viewport');
+    if (process.env.QCK_AUDIT_SCREENSHOTS) {
+      fs.mkdirSync(process.env.QCK_AUDIT_SCREENSHOTS, { recursive: true });
+      const shot = await cdp('Page.captureScreenshot', { format: 'png' });
+      fs.writeFileSync(path.join(process.env.QCK_AUDIT_SCREENSHOTS, 'account-popover.png'), Buffer.from(shot.data, 'base64'));
+    }
+    await new Promise(r => setTimeout(r, 220));
+    assert.equal(await evaluate('document.getElementById("account-popover").hidden'), false, 'account popover stays open across background renders');
+    await evaluate('Array.from(document.querySelectorAll("#account-popover button")).find(b=>b.textContent==="外观与账号").click()');
+    assert.equal(await evaluate('QKUI.state.view==="settings" && document.getElementById("settings-tab-appearance").classList.contains("active") && document.getElementById("account-popover").hidden'), true);
+    await cdp('Emulation.clearDeviceMetricsOverride');
+    await click('[data-view="files"]');
   });
 
   await t.test('rename, mkdir, move, copy and confirmed removal retain their native command parameters', async () => {
@@ -1301,6 +1363,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.ok(bulkDelete.text.includes('删除'), 'bulk delete action keeps its label');
     assert.ok(bulkDelete.width > 40, 'bulk delete action keeps a usable width');
     assert.notEqual(bulkDelete.color, bulkDelete.background, 'bulk delete text must remain visible against its background');
+    assert.equal(await evaluate('(() => { const b=document.getElementById("bulkbar").getBoundingClientRect(); const s=document.getElementById("file-statusbar").getBoundingClientRect(); return getComputedStyle(document.getElementById("bulkbar")).position === "static" && b.bottom <= s.top + 1; })()'), true, 'bulk actions dock above the status bar without covering file rows');
     if (process.env.QCK_AUDIT_SCREENSHOTS) {
       fs.mkdirSync(process.env.QCK_AUDIT_SCREENSHOTS, { recursive: true });
       const shot = await cdp('Page.captureScreenshot', { format: 'png' });
@@ -1825,8 +1888,17 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await evaluate('QKUI.setView("settings")');
     await click('#btn-hub-check');
     await until('!!document.querySelector("[data-banner=\\"hub-update\\"]") && !document.getElementById("btn-hub-download").hidden', 'update banner and download button shown');
+    await click('#btn-notifications');
+    await until('!document.getElementById("notif-popover").hidden && !document.getElementById("notif-count").hidden', 'notification center exposes update notice');
+    assert.ok(await evaluate('document.getElementById("notif-popover").textContent.includes("查看更新")'));
+    if (process.env.QCK_AUDIT_SCREENSHOTS) {
+      await new Promise(r => setTimeout(r, 160));
+      fs.mkdirSync(process.env.QCK_AUDIT_SCREENSHOTS, { recursive: true });
+      const shot = await cdp('Page.captureScreenshot', { format: 'png' });
+      fs.writeFileSync(path.join(process.env.QCK_AUDIT_SCREENSHOTS, 'notification-center.png'), Buffer.from(shot.data, 'base64'));
+    }
     // 点「稍后再说」必须关闭横幅并记住忽略版本
-    await click('[data-banner="hub-update"] .btn:nth-last-child(2)');
+    await evaluate('Array.from(document.querySelectorAll("[data-banner=\\"hub-update\\"] button")).find(b=>b.textContent==="稍后再说").click()');
     await until('!document.querySelector("[data-banner=\\"hub-update\\"]")', 'dismiss later button closed update banner');
     assert.equal(await evaluate('QKUI.state.hub.dismissedUpdateVersion'), '1.0.1');
     // 手动再查一次并切回文件视图，点「查看更新」必须跳转设置视图并收起横幅
@@ -2143,7 +2215,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await until('__fixtureCalls.some(c => c.method === "auth.qrPoll")', 'auth.qrPoll invoked');
     await until('QKUI.state.account && QKUI.state.account.loggedIn === true && !document.querySelector(".dlg-qr")', 'QR login confirmed and modal closed');
 
-    // 4) Coupon check -> inline banner -> user-triggered consume
+    // 4) Coupon check -> notification center -> user-triggered consume
     await evaluate(`
       __fixtureCalls.length = 0;
       __fixture.couponCheck = { available: true, productId: 'prod-30s', durationSec: 30, accelRatio: 2 };
@@ -2152,7 +2224,9 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await until('!QKUI.state.loading && QKUI.state.items.some(i => !i.dir)', 'files loaded after QR login');
     const fileFid = await evaluate('(() => { const f = QKUI.state.items.find(i => !i.dir); f.size = 64 * 1024 * 1024; return f.fid; })()');
     await click('.row[data-fid="' + fileFid + '"] [data-op="download"]');
-    await until('!!document.querySelector("[data-banner=\\"coupon\\"]")', 'coupon inline banner rendered');
+    await until('!!document.querySelector("[data-banner=\\"coupon\\"]")', 'coupon notice rendered');
+    await click('#btn-notifications');
+    await until('!document.getElementById("notif-popover").hidden', 'notification center opened for coupon');
     await click('[data-banner="coupon"] .btn-primary');
     await until('__fixtureCalls.some(c => c.method === "coupon.consume")', 'coupon.consume called on user click');
     const consumeParams = await evaluate('__fixtureCalls.filter(c => c.method === "coupon.consume").at(-1).params');
@@ -2162,6 +2236,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await evaluate('__fixture.couponReply={consumed:true,effective:false,accelRatio:0}');
     await click('.row[data-fid="' + fileFid + '"] [data-op="download"]');
     await until('!!document.querySelector("[data-banner=coupon]")', 'second coupon');
+    await click('#btn-notifications');
     assert.match(await evaluate('document.querySelector("[data-banner=coupon]").textContent'), /2 倍/);
     await click('[data-banner="coupon"] .btn-primary');
     await until('document.body.textContent.includes("未确认加速生效")','no false success');

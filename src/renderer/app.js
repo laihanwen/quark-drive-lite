@@ -115,6 +115,8 @@
     transferQuery: '',
     transfersDirty: false,
     transferSummary: null,
+    motrixStatus: null,
+    motrixChecking: false,
     shareMetrics: {
       shareParseOk: 0,
       shareParseErr: 0,
@@ -153,6 +155,7 @@
   var dirDetailInflight = new Map(); // fid -> Promise
   var scrollPosMap = new Map();    // fid -> scrollTop
   var recentToasts = new Map();    // key -> timestamp (去重)
+  var noticeMap = new Map();       // key -> 非阻断通知
   var unsubs = [];
   var toastSeq = 0;
   var listSeq = 0;
@@ -737,7 +740,112 @@
     return null;
   }
 
+  function isInlineBanner(key) {
+    return key === 'auth' || key === 'bridge' || key === 'folder-download-scan';
+  }
+
+  function removeNotice(key) {
+    if (!noticeMap.has(key)) return false;
+    noticeMap.delete(key);
+    renderNotifications();
+    return true;
+  }
+
+  function renderNotifications() {
+    if (!el.notifList) return;
+    var notices = Array.from(noticeMap.values()).reverse();
+    if (el.notifCount) {
+      el.notifCount.hidden = notices.length === 0;
+      el.notifCount.textContent = notices.length > 99 ? '99+' : String(notices.length);
+    }
+    if (el.btnNotifications) {
+      el.btnNotifications.setAttribute('aria-label', notices.length
+        ? ('通知中心，' + notices.length + ' 条通知') : '通知中心');
+      el.btnNotifications.title = notices.length ? ('通知中心 · ' + notices.length + ' 条') : '通知中心';
+    }
+    if (el.notifEmpty) el.notifEmpty.hidden = notices.length !== 0;
+    el.notifList.textContent = '';
+    notices.forEach(function (notice) {
+      var item = h('div', 'notice-item ' + notice.level);
+      item.setAttribute('data-banner', String(notice.key));
+      var iconWrap = h('span', 'notice-item-icon');
+      iconWrap.appendChild(icon(notice.level === 'error' ? 'error' : (notice.level === 'warn' ? 'warn' : 'info')));
+      item.appendChild(iconWrap);
+      var body = h('div', 'notice-item-body');
+      body.appendChild(h('div', 'notice-item-text', notice.text));
+      if (notice.actions.length) {
+        var actions = h('div', 'notice-item-actions');
+        notice.actions.forEach(function (action) {
+          var button = h('button', 'btn btn-sm ' + (action.primary ? 'btn-primary' : ''));
+          button.type = 'button';
+          button.textContent = action.label;
+          button.addEventListener('click', function () {
+            var handler = typeof action.onClick === 'function' ? action.onClick : action.run;
+            if (typeof handler === 'function') handler();
+            if (noticeMap.has(notice.key)) removeNotice(notice.key);
+            closeNotificationCenter();
+          });
+          actions.appendChild(button);
+        });
+        body.appendChild(actions);
+      }
+      item.appendChild(body);
+      var close = h('button', 'notice-item-close');
+      close.type = 'button';
+      close.title = '关闭通知';
+      close.setAttribute('aria-label', '关闭通知：' + String(notice.key));
+      close.appendChild(icon('close'));
+      close.addEventListener('click', function () { removeNotice(notice.key); });
+      item.appendChild(close);
+      el.notifList.appendChild(item);
+    });
+  }
+
+  function positionPopover(popover, trigger) {
+    if (!popover || !trigger) return;
+    var rect = trigger.getBoundingClientRect();
+    var width = Math.min(popover.offsetWidth || 360, window.innerWidth - 24);
+    var left = Math.max(12, Math.min(window.innerWidth - width - 12, rect.right - width));
+    var top = rect.bottom + 8;
+    var height = popover.offsetHeight || 0;
+    if (top + height > window.innerHeight - 12) top = Math.max(12, window.innerHeight - height - 12);
+    popover.style.left = left + 'px';
+    popover.style.top = top + 'px';
+  }
+
+  function closeNotificationCenter() {
+    if (!el.notifPopover || el.notifPopover.hidden) return;
+    el.notifPopover.hidden = true;
+    if (el.btnNotifications) {
+      el.btnNotifications.setAttribute('aria-expanded', 'false');
+      el.btnNotifications.classList.remove('active');
+    }
+  }
+
+  function toggleNotificationCenter() {
+    if (!el.notifPopover || !el.btnNotifications) return;
+    closeAccountPopover();
+    var opening = el.notifPopover.hidden;
+    el.notifPopover.hidden = !opening;
+    el.btnNotifications.setAttribute('aria-expanded', opening ? 'true' : 'false');
+    el.btnNotifications.classList.toggle('active', opening);
+    if (opening) {
+      renderNotifications();
+      positionPopover(el.notifPopover, el.btnNotifications);
+    }
+  }
+
   function banner(key, level, text, actions) {
+    if (!isInlineBanner(key)) {
+      noticeMap.set(String(key), {
+        key: String(key),
+        level: level === 'error' ? 'error' : (level === 'warn' ? 'warn' : 'info'),
+        text: String(text),
+        actions: Array.isArray(actions) ? actions.slice() : []
+      });
+      renderNotifications();
+      return;
+    }
     var old = findBanner(key);
     if (old && old.parentNode) old.parentNode.removeChild(old);
     var node = h('div', 'banner banner-' + level);
@@ -762,6 +870,7 @@
   }
 
   function clearBanner(key) {
+    if (removeNotice(String(key))) return;
     var old = findBanner(key);
     if (old && old.parentNode) old.parentNode.removeChild(old);
   }
@@ -860,7 +969,7 @@
         statusEl.setAttribute('role', 'status');
         box.appendChild(svgWrap);
         box.appendChild(statusEl);
-        box.appendChild(h('div', 'qr-status-text', '网盘与快传共用这次登录。'));
+        box.appendChild(h('div', 'qr-status-text', '扫码后同时建立网盘访问与上传所需会话。'));
         ui.panel.appendChild(box);
 
         var foot = h('div', 'dlg-foot');
@@ -1284,7 +1393,80 @@
           : '当前未登录。'));
   }
 
+  function closeAccountPopover() {
+    if (!el.accountPopover || el.accountPopover.hidden) return;
+    el.accountPopover.hidden = true;
+    var summary = $('account-summary');
+    if (summary) summary.setAttribute('aria-expanded', 'false');
+  }
+
+  function renderAccountPopover() {
+    if (!el.accountPopover) return;
+    var a = state.account;
+    var q = state.quota;
+    el.accountPopover.textContent = '';
+    if (!a || !a.loggedIn) return;
+    var head = h('div', 'account-pop-head');
+    var avatar = h('span', 'avatar');
+    if (a.avatar && /^data:image\//i.test(a.avatar)) {
+      var image = h('img');
+      image.src = a.avatar;
+      image.alt = '';
+      avatar.appendChild(image);
+    } else {
+      avatar.appendChild(h('span', 'avatar-text', (a.nickname || '用').trim().charAt(0) || '用'));
+    }
+    var identity = h('div', 'account-pop-identity');
+    identity.appendChild(h('strong', '', a.nickname || '已登录'));
+    identity.appendChild(h('span', '', a.memberLabel || '会员等级暂不可用'));
+    head.appendChild(avatar);
+    head.appendChild(identity);
+    el.accountPopover.appendChild(head);
+    if (q && q.total > 0) {
+      var quota = h('div', 'account-pop-quota');
+      var row = h('div', 'account-pop-quota-row');
+      row.appendChild(h('span', '', '已用 ' + fmtSize(Math.max(0, Number(q.used) || 0)) + ' / ' + fmtSize(q.total)));
+      row.appendChild(h('strong', '', '可用 ' + fmtSize(freeBytesOf(q))));
+      quota.appendChild(row);
+      var bar = h('div', 'quota-bar');
+      var fill = h('i');
+      var pct = Math.min(100, Math.max(0, (Number(q.used) || 0) / q.total * 100));
+      fill.style.width = (pct > 0 && pct < 0.6 ? 0.6 : pct) + '%';
+      bar.appendChild(fill);
+      quota.appendChild(bar);
+      el.accountPopover.appendChild(quota);
+    }
+    var actions = h('div', 'account-pop-actions');
+    var manage = h('button', 'btn btn-sm btn-primary', '外观与账号');
+    manage.type = 'button';
+    manage.addEventListener('click', function () {
+      closeAccountPopover();
+      setView('settings');
+      openSettingsSection('appearance');
+    });
+    var logout = h('button', 'btn btn-sm', '退出登录');
+    logout.type = 'button';
+    logout.addEventListener('click', function () {
+      closeAccountPopover();
+      doLogout();
+    });
+    actions.appendChild(manage);
+    actions.appendChild(logout);
+    el.accountPopover.appendChild(actions);
+  }
+
+  function toggleAccountPopover(trigger) {
+    if (!el.accountPopover || !trigger) return;
+    closeNotificationCenter();
+    var opening = el.accountPopover.hidden;
+    if (opening) renderAccountPopover();
+    el.accountPopover.hidden = !opening;
+    trigger.setAttribute('aria-expanded', opening ? 'true' : 'false');
+    if (opening) positionPopover(el.accountPopover, trigger);
+  }
+
   function renderAccount() {
+    var accountPopoverOpen = !!(el.accountPopover && !el.accountPopover.hidden);
     var ai = optionalViews.get('ai');
     if (ai && ai.view) ai.view.renderAgent();
     renderSidebarQuota();
@@ -1295,10 +1477,12 @@
     var a = state.account;
 
     if (!API.injected) {
+      closeAccountPopover();
       box.appendChild(h('span', 'acct-hint', '未连接后端'));
       return;
     }
     if (!a || (!a.loggedIn && !a.expired)) {
+      closeAccountPopover();
       box.appendChild(h('span', 'acct-hint', a && a.expired ? '登录已失效' : '未登录'));
       var lb = h('button', 'btn btn-sm btn-primary');
       lb.type = 'button';
@@ -1308,6 +1492,7 @@
       return;
     }
     if (a.expired) {
+      closeAccountPopover();
       box.appendChild(h('span', 'acct-hint', '登录已失效'));
       var rb = h('button', 'btn btn-sm btn-primary');
       rb.type = 'button';
@@ -1328,8 +1513,6 @@
       var ch = (a.nickname || '用').trim().charAt(0) || '用';
       av.appendChild(h('span', 'avatar-text', ch));
     }
-    box.appendChild(av);
-
     var meta = h('div', 'acct-meta');
     meta.appendChild(h('div', 'acct-name', a.nickname || '已登录'));
     var sub = h('div', 'acct-sub');
@@ -1355,7 +1538,20 @@
       bar.appendChild(fill);
       meta.appendChild(bar);
     }
-    box.appendChild(meta);
+    var summary = h('button', 'account-summary');
+    summary.type = 'button';
+    summary.id = 'account-summary';
+    summary.setAttribute('aria-haspopup', 'dialog');
+    summary.setAttribute('aria-controls', 'account-popover');
+    summary.setAttribute('aria-expanded', 'false');
+    summary.setAttribute('aria-label', (a.nickname || '已登录') + '，打开账号信息');
+    summary.appendChild(av);
+    summary.appendChild(meta);
+    summary.addEventListener('click', function (event) {
+      event.stopPropagation();
+      toggleAccountPopover(summary);
+    });
+    box.appendChild(summary);
     box.title = [
       a.nickname || '已登录',
       a.memberLabel || '会员等级暂不可用',
@@ -1369,6 +1565,10 @@
     out.appendChild(icon('logout'));
     out.addEventListener('click', doLogout);
     box.appendChild(out);
+    if (accountPopoverOpen) {
+      renderAccountPopover();
+      positionPopover(el.accountPopover, summary);
+    }
   }
 
   function clearUploadQuotaTimer() {
@@ -5613,6 +5813,82 @@
     }, delay);
   }
 
+  function renderMotrixStatus() {
+    var status = state.motrixStatus;
+    var checking = !!state.motrixChecking;
+    var available = !!(status && status.available === true);
+    var label = checking ? '检测中' : (available ? '已连接' : '未连接');
+    var pillClass = checking ? 'checking' : (available ? 'ready' : 'unavailable');
+    if (el.motrixStatusPill) {
+      el.motrixStatusPill.className = 'motrix-status-pill ' + pillClass;
+      if (el.motrixStatusLabel) el.motrixStatusLabel.textContent = label;
+    }
+    if (el.motrixStatusHint) {
+      el.motrixStatusHint.textContent = checking
+        ? '正在检测本机 Motrix 桥接状态…'
+        : (status && status.message
+          ? status.message
+          : (available ? 'Motrix 2 已连接，可以接收下载任务。' : '无法读取 Motrix 连接状态。'));
+    }
+    if (el.motrixStatusMeta) {
+      var metaParts = [];
+      if (status && status.version) metaParts.push('Motrix ' + status.version);
+      if (status && status.endpoint) metaParts.push(String(status.endpoint).replace(/^https?:\/\//, ''));
+      if (!checking && status && status.checkedAt) {
+        try { metaParts.push('检测于 ' + new Date(Number(status.checkedAt)).toLocaleTimeString('zh-CN', { hour12: false })); } catch (_) {}
+      }
+      el.motrixStatusMeta.hidden = metaParts.length === 0;
+      el.motrixStatusMeta.textContent = metaParts.join(' · ');
+    }
+    if (el.btnMotrixCheck) el.btnMotrixCheck.disabled = checking;
+    if (el.btnTransferMotrixCheck) el.btnTransferMotrixCheck.disabled = checking;
+    if (el.transferMotrixAlert) {
+      var showAlert = !checking && status && !available;
+      el.transferMotrixAlert.hidden = !showAlert;
+      if (showAlert && el.transferMotrixAlertText) {
+        var reason = String(status.message || '无法连接本机 Motrix 2。').replace(/[。.!！]+$/, '');
+        el.transferMotrixAlertText.textContent = reason + '。启动 Motrix 后点击“重新检测”。';
+      }
+    }
+  }
+
+  async function refreshMotrixStatus(options) {
+    options = options || {};
+    if (state.motrixChecking) return state.motrixStatus;
+    var checked = state.motrixStatus && Number(state.motrixStatus.checkedAt);
+    if (options.staleMs && checked && Date.now() - checked < options.staleMs) return state.motrixStatus;
+    if (!API.has('transfer', 'motrixStatus')) {
+      state.motrixStatus = {
+        available: false,
+        code: 'NOT_SUPPORTED',
+        message: '当前后端不支持 Motrix 状态检测，请确认已启动 Motrix 2。',
+        checkedAt: Date.now()
+      };
+      renderMotrixStatus();
+      return state.motrixStatus;
+    }
+    state.motrixChecking = true;
+    renderMotrixStatus();
+    try {
+      var status = await API.transfer.motrixStatus();
+      state.motrixStatus = status && typeof status === 'object'
+        ? status
+        : { available: false, code: 'NO_STATUS', message: '未读取到 Motrix 连接状态。', checkedAt: Date.now() };
+    } catch (error) {
+      var normalized = API.normalizeError(error, '无法检测本机 Motrix');
+      state.motrixStatus = {
+        available: false,
+        code: normalized.code,
+        message: normalized.message,
+        checkedAt: Date.now()
+      };
+    } finally {
+      state.motrixChecking = false;
+      renderMotrixStatus();
+    }
+    return state.motrixStatus;
+  }
+
   function renderTransfers(forceDom) {
     if (transferRenderTimer) {
       clearTimeout(transferRenderTimer);
@@ -6781,6 +7057,7 @@
       } else if (targetRect.right > navRect.right) {
         el.settingsNavList.scrollLeft += targetRect.right - navRect.right + 8;
       }
+      updateSettingsNavArrows();
     }
     var panels = el.viewSettings
       ? Array.prototype.slice.call(el.viewSettings.querySelectorAll('[data-settings-panel]'))
@@ -6792,23 +7069,86 @@
     if (options.focusButton) target.focus({ preventScroll: true });
   }
 
+  function updateSettingsNavArrows() {
+    if (!el.settingsNavList) return;
+    var max = Math.max(0, el.settingsNavList.scrollWidth - el.settingsNavList.clientWidth);
+    if (el.settingsNavPrev) el.settingsNavPrev.disabled = el.settingsNavList.scrollLeft <= 2;
+    if (el.settingsNavNext) el.settingsNavNext.disabled = el.settingsNavList.scrollLeft >= max - 2;
+  }
+
+  function hiddenWithinPanel(node, panel) {
+    var current = node;
+    while (current && current !== panel) {
+      if (current.hidden) return true;
+      current = current.parentElement;
+    }
+    return false;
+  }
+
+  function clearSettingsSearchFilters() {
+    if (!el.viewSettings) return;
+    Array.prototype.forEach.call(el.viewSettings.querySelectorAll('.settings-row-filtered'), function (node) {
+      node.classList.remove('settings-row-filtered');
+    });
+    Array.prototype.forEach.call(el.viewSettings.querySelectorAll('.settings-card-filtered'), function (node) {
+      node.classList.remove('settings-card-filtered');
+    });
+    Array.prototype.forEach.call(el.viewSettings.querySelectorAll('.settings-panel-no-match'), function (node) {
+      node.classList.remove('settings-panel-no-match');
+    });
+  }
+
   function filterSettingsNavigation(query) {
     if (!el.settingsNavList) return;
     var needle = String(query || '').trim().toLowerCase();
-    var visible = 0;
+    var visibleCategories = 0;
+    var matchedRows = 0;
+    if (!needle) clearSettingsSearchFilters();
     settingsNavButtons().forEach(function (button) {
-      var match = !needle || (button._settingsSearchText || '').indexOf(needle) >= 0;
-      button.hidden = !match;
-      if (match) visible += 1;
+      var panel = $(button.getAttribute('aria-controls'));
+      if (!panel) return;
+      var panelTitle = panel.querySelector('.settings-panel-head h2');
+      var categoryMatch = !needle
+        || (button.textContent + ' ' + (panelTitle ? panelTitle.textContent : ''))
+          .replace(/\s+/g, ' ').toLowerCase().indexOf(needle) >= 0;
+      var panelMatched = categoryMatch;
+      Array.prototype.forEach.call(panel.querySelectorAll('.setcard'), function (card) {
+        var rows = Array.prototype.slice.call(card.querySelectorAll('.setrow'));
+        var heading = card.querySelector('h3');
+        var cardAvailable = !hiddenWithinPanel(card, panel);
+        var cardMatch = cardAvailable
+          && (!needle || (heading && heading.textContent.toLowerCase().indexOf(needle) >= 0));
+        var cardRows = 0;
+        rows.forEach(function (row) {
+          var rowMatch = categoryMatch || cardMatch || (row._settingsSearchText || '').indexOf(needle) >= 0;
+          var available = !hiddenWithinPanel(row, panel);
+          row.classList.toggle('settings-row-filtered', !!needle && !rowMatch);
+          if (rowMatch && available) cardRows += 1;
+        });
+        var showCard = cardAvailable && (categoryMatch || cardMatch || cardRows > 0);
+        card.classList.toggle('settings-card-filtered', !!needle && !showCard);
+        if (showCard) panelMatched = true;
+        if (cardRows) matchedRows += cardRows;
+      });
+      panel.classList.toggle('settings-panel-no-match', !!needle && !panelMatched);
+      button.hidden = !!needle && !panelMatched;
+      if (!button.hidden) visibleCategories += 1;
     });
-    if (el.settingsNavEmpty) el.settingsNavEmpty.hidden = visible !== 0;
+    if (el.settingsSearchSummary) {
+      el.settingsSearchSummary.hidden = !needle;
+      el.settingsSearchSummary.textContent = needle
+        ? (matchedRows ? ('找到 ' + matchedRows + ' 项设置 · ' + visibleCategories + ' 个分类') : '没有找到匹配的设置')
+        : '';
+    }
+    if (el.settingsNavEmpty) el.settingsNavEmpty.hidden = visibleCategories !== 0;
     var active = settingsNavButtons().find(function (button) {
       return button.dataset.settingsSection === activeSettingsSection;
     });
-    if ((!active || active.hidden) && visible) {
+    if ((!active || active.hidden) && visibleCategories) {
       var first = settingsNavButtons().find(function (button) { return !button.hidden; });
       if (first) selectSettingsSection(first.dataset.settingsSection);
     }
+    updateSettingsNavArrows();
   }
 
   function initSettingsNavigation() {
@@ -6816,10 +7156,13 @@
     settingsNavReady = true;
     settingsNavButtons().forEach(function (button) {
       var panel = $(button.getAttribute('aria-controls'));
-      button._settingsSearchText = (button.textContent + ' ' + (panel ? panel.textContent : ''))
-        .replace(/\s+/g, ' ').toLowerCase();
+      if (!panel) return;
+      Array.prototype.forEach.call(panel.querySelectorAll('.setrow'), function (row) {
+        row._settingsSearchText = row.textContent.replace(/\s+/g, ' ').toLowerCase();
+      });
     });
     selectSettingsSection(activeSettingsSection, { keepScroll: true });
+    updateSettingsNavArrows();
   }
 
   function openSettingsSection(section) {
@@ -7645,6 +7988,9 @@
     if (el.viewFeedback) el.viewFeedback.hidden = view !== 'feedback';
     closeCrumbMenu();
     setTopbarForView();
+    if ((view === 'transfers' || view === 'settings') && API.injected) {
+      refreshMotrixStatus({ staleMs: 30000 });
+    }
     if (view === 'files') {
       lastRenderKey = '';
       refreshCachedRowHeight();
@@ -7862,6 +8208,22 @@
         event.preventDefault();
         el.settingsSearch.value = '';
         filterSettingsNavigation('');
+      });
+    }
+    function scrollSettingsCategories(delta) {
+      if (!el.settingsNavList) return;
+      el.settingsNavList.scrollLeft += delta;
+      updateSettingsNavArrows();
+    }
+    if (el.settingsNavPrev) el.settingsNavPrev.addEventListener('click', function () { scrollSettingsCategories(-180); });
+    if (el.settingsNavNext) el.settingsNavNext.addEventListener('click', function () { scrollSettingsCategories(180); });
+    if (el.settingsNavList) el.settingsNavList.addEventListener('scroll', updateSettingsNavArrows);
+    if (el.btnNotifications) el.btnNotifications.addEventListener('click', toggleNotificationCenter);
+    if (el.btnNotifClear) {
+      el.btnNotifClear.addEventListener('click', function () {
+        noticeMap.clear();
+        renderNotifications();
+        closeNotificationCenter();
       });
     }
     // 导航
@@ -8303,6 +8665,14 @@
         changeTransferFilter(b.dataset.tfilter);
       });
     }
+    if (el.btnMotrixCheck) el.btnMotrixCheck.addEventListener('click', function () { refreshMotrixStatus(); });
+    if (el.btnTransferMotrixCheck) el.btnTransferMotrixCheck.addEventListener('click', function () { refreshMotrixStatus(); });
+    if (el.btnTransferMotrixSettings) {
+      el.btnTransferMotrixSettings.addEventListener('click', function () {
+        setView('settings');
+        openSettingsSection('transfer');
+      });
+    }
     if (el.btnPauseAll) el.btnPauseAll.addEventListener('click', function () { onTransferBatch('pauseAll'); });
     if (el.btnResumeAll) el.btnResumeAll.addEventListener('click', function () { onTransferBatch('resumeAll'); });
     if (el.btnRetryFailed) el.btnRetryFailed.addEventListener('click', function () { onTransferBatch('retryFailed'); });
@@ -8489,13 +8859,28 @@
       if (el.crumbMenu && !el.crumbMenu.hidden && (!e.target.closest || (!e.target.closest('#crumb-menu') && !e.target.closest('.crumb-ellipsis')))) {
         closeCrumbMenu();
       }
+      if (el.notifPopover && !el.notifPopover.hidden
+          && (!e.target.closest || (!e.target.closest('#notif-popover') && !e.target.closest('#btn-notifications')))) {
+        closeNotificationCenter();
+      }
+      if (el.accountPopover && !el.accountPopover.hidden
+          && (!e.target.closest || (!e.target.closest('#account-popover') && !e.target.closest('#account-summary')))) {
+        closeAccountPopover();
+      }
     });
     window.addEventListener('mouseup', function (e) {
       if (state.view !== 'files' || hasActiveOverlay()) return;
       if (e.button === 3) { e.preventDefault(); goBack(); }
       else if (e.button === 4) { e.preventDefault(); goForward(); }
     });
-    window.addEventListener('resize', function () { closeCtx(); closeCrumbMenu(); updateCrumbScrollBtns(); });
+    window.addEventListener('resize', function () {
+      closeCtx();
+      closeCrumbMenu();
+      if (el.notifPopover && !el.notifPopover.hidden) positionPopover(el.notifPopover, el.btnNotifications);
+      if (el.accountPopover && !el.accountPopover.hidden) positionPopover(el.accountPopover, $('account-summary'));
+      updateCrumbScrollBtns();
+      updateSettingsNavArrows();
+    });
     window.addEventListener('blur', function () { closeCtx(); closeCrumbMenu(); });
     document.addEventListener('visibilitychange', function () {
       if (document.hidden) { stopAutoRefreshLoop(true); dirPrefetchQueue.length = 0; return; }
@@ -8580,6 +8965,8 @@
       if (hasActiveOverlay()) return;
 
       if (e.key === 'Escape' && !typing) {
+        if (el.notifPopover && !el.notifPopover.hidden) { closeNotificationCenter(); return; }
+        if (el.accountPopover && !el.accountPopover.hidden) { closeAccountPopover(); return; }
         if (!el.ctx.hidden) { closeCtx(); return; }
         if (el.crumbMenu && !el.crumbMenu.hidden) { closeCrumbMenu(); return; }
         if (state.view === 'files') {
@@ -8797,6 +9184,13 @@
 
   function cacheEls() {
     el.banners = $('banners');
+    el.btnNotifications = $('btn-notifications');
+    el.notifCount = $('notif-count');
+    el.notifPopover = $('notif-popover');
+    el.notifList = $('notif-list');
+    el.notifEmpty = $('notif-empty');
+    el.btnNotifClear = $('btn-notif-clear');
+    el.accountPopover = $('account-popover');
     el.nav = $('nav');
     el.navChat = $('nav-chat');
     el.agentCard = $('agent-card');
@@ -8852,6 +9246,9 @@
     el.settingsSearch = $('settings-search');
     el.settingsNavList = $('settings-nav-list');
     el.settingsNavEmpty = $('settings-nav-empty');
+    el.settingsSearchSummary = $('settings-search-summary');
+    el.settingsNavPrev = $('settings-nav-prev');
+    el.settingsNavNext = $('settings-nav-next');
     el.settingsContentPane = $('settings-content-pane');
     el.viewFeatures = $('view-features');
     el.viewFeedback = $('view-feedback');
@@ -8886,6 +9283,15 @@
     el.transferFilters = $('transfer-filters');
     el.transferSpeedStrip = $('transfer-speed-strip');
     el.transferSpeedText = $('transfer-speed-text');
+    el.motrixStatusPill = $('motrix-status-pill');
+    el.motrixStatusLabel = $('motrix-status-label');
+    el.motrixStatusHint = $('motrix-status-hint');
+    el.motrixStatusMeta = $('motrix-status-meta');
+    el.btnMotrixCheck = $('btn-motrix-check');
+    el.transferMotrixAlert = $('transfer-motrix-alert');
+    el.transferMotrixAlertText = $('transfer-motrix-alert-text');
+    el.btnTransferMotrixCheck = $('btn-transfer-motrix-check');
+    el.btnTransferMotrixSettings = $('btn-transfer-motrix-settings');
     el.btnPauseAll = $('btn-pause-all');
     el.btnResumeAll = $('btn-resume-all');
     el.btnRetryFailed = $('btn-retry-failed');
@@ -9087,6 +9493,7 @@
       renderAccount();
       renderTransfers(true);
       renderSettings();
+      refreshMotrixStatus();
       renderStatusBar();
       return;
     }
@@ -9100,6 +9507,7 @@
     subscribeChannels();
     applyTheme(state.settings.theme);
     applyAiBeta(state.settings.aiBetaEnabled);
+    refreshMotrixStatus();
     updateSortIndicators();
     updateFilterPills();
     pushHistoryEntry({ mode: 'browse', fid: ROOT_FID, name: '全部文件', crumbs: cloneCrumbs(state.crumbs) });

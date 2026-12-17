@@ -114,6 +114,9 @@
     check('Rust auth status', typeof auth.loggedIn === 'boolean');
     const tasks = await window.qk.transfer.list();
     check('Rust persisted tasks', Array.isArray(tasks));
+    const motrix = await window.qk.transfer.motrixStatus();
+    check('Motrix status command reports a safe structured result', motrix && typeof motrix.available === 'boolean' &&
+      typeof motrix.message === 'string' && typeof motrix.checkedAt === 'number' && !('token' in motrix));
     let code; try { await window.qk.fs.list({pdirFid:'0'}); } catch (e) { code = e.code; }
     check('NEED_LOGIN error bridge', auth.loggedIn || code === 'NEED_LOGIN');
     document.querySelector('[data-view="settings"]').click();

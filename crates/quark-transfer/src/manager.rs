@@ -2564,6 +2564,7 @@ impl TransferManager {
             "transfer.list" => Ok(self.snapshot()),
             "transfer.sync" => Ok(self.snapshot_since(params["after"].as_u64())),
             "transfer.activity" => Ok(self.activity()),
+            "transfer.motrixStatus" => Ok(crate::motrix::status().await),
             "transfer.upload" | "transfer.download" => {
                 let expected_gen = match params.get("_expectedSessionGeneration") {
                     Some(value) => value.as_u64().ok_or_else(|| err("INVALID_ARG", "账号会话参数无效"))?,

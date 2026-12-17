@@ -95,11 +95,14 @@
 - Badges use text/numbers and tabular numerals.
 - Deep directory paths collapse ancestors into one `···` menu and reserve the remaining width for the current folder name.
 - At laptop widths, secondary account metadata collapses before the directory path.
+- Account avatar remains interactive at compact widths and opens nickname, membership, quota and account-setting actions.
+- Non-blocking updates, announcements and coupons live in one topbar notification center; only authentication, bridge and active-operation failures remain inline.
 
 ### File Workspace
 
 - Toolbar is one compact surface above the table.
 - The table is a single panel, not floating cards per row.
+- Bulk actions dock between the table and status bar and reserve their own height instead of covering rows.
 - Selected row uses subtle blue fill + 2px start indicator.
 - Row actions appear on hover/focus; always visible on touch/no-hover devices.
 - File-type icons use compact tinted containers. Folder/file accent is amber, document blue, image green, video rose, audio violet.
@@ -108,6 +111,7 @@
 ### Transfer Center
 
 - Header includes compact status metrics: active, paused, completed and failed.
+- Show Motrix availability, endpoint/version metadata and a direct recovery action; unavailable status is repeated in the transfer view before users attempt a download.
 - Queue is a single bordered list with rows separated by 1px borders.
 - Status uses icon + text + semantic color, never color alone.
 - Progress changes width only; hover and buttons never shift layout.
@@ -116,6 +120,7 @@
 
 - Settings use a persistent category rail plus one independently scrolling content panel; settings are never stacked into one long page with sticky overlays.
 - The category rail includes a local settings search, one active section, keyboard arrow navigation, and a separate feature-management entry.
+- Settings search filters matching rows inside a category and reports the result count; clearing search restores every row.
 - Each settings panel has one clear heading, a short purpose statement, and stacked cards with restrained row dividers.
 - Below 1020px the category rail becomes a horizontal tab strip, keeps the active tab in view, and hides its scrollbar.
 - Feature groups form a two-column grid on wide screens and one column below 980px.

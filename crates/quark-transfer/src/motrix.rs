@@ -20,6 +20,7 @@ struct MotrixClient {
     base_url: String,
     token: String,
     client: reqwest::Client,
+    version: Option<String>,
 }
 
 impl MotrixClient {
@@ -46,6 +47,10 @@ impl MotrixClient {
             .as_str()
             .filter(|token| !token.is_empty())
             .ok_or_else(|| err("MOTRIX_NOT_FOUND", "Motrix 本机访问令牌缺失"))?;
+        let version = value["version"]
+            .as_str()
+            .filter(|version| !version.is_empty() && version.len() <= 64)
+            .map(str::to_owned);
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -57,7 +62,60 @@ impl MotrixClient {
             base_url: format!("http://127.0.0.1:{port}"),
             token: token.to_owned(),
             client,
+            version,
         })
+    }
+
+    async fn probe(&self) -> Result<()> {
+        let response = self
+            .client
+            .post(format!("{}/mdxp", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "task/get",
+                "params": {"taskId": "qdl-status-probe-does-not-exist"},
+            }))
+            .send()
+            .await
+            .map_err(|_| err("MOTRIX_UNAVAILABLE", "无法连接本机 Motrix"))?;
+        let status = response.status();
+        if matches!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ) {
+            return Err(err("MOTRIX_AUTH", "Motrix 本机桥接认证失败"));
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(err(
+                "MOTRIX_UNSUPPORTED",
+                "当前 Motrix 不支持 MDXP 桥接，请升级 Motrix",
+            ));
+        }
+        if !status.is_success() {
+            return Err(err("MOTRIX_RPC", "Motrix 桥接返回异常状态"));
+        }
+        let envelope: Value = response
+            .json()
+            .await
+            .map_err(|_| err("MOTRIX_PROTOCOL", "Motrix 返回了无效响应"))?;
+        if envelope.get("result").is_none()
+            && envelope
+                .get("error")
+                .and_then(|error| error.get("code"))
+                .and_then(Value::as_i64)
+                == Some(-32601)
+        {
+            return Err(err(
+                "MOTRIX_UNSUPPORTED",
+                "当前 Motrix 不支持 MDXP task/get，请升级 Motrix",
+            ));
+        }
+        if envelope.get("result").is_none() && envelope.get("error").is_none() {
+            return Err(err("MOTRIX_PROTOCOL", "Motrix 返回了无效响应"));
+        }
+        Ok(())
     }
 
     async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
@@ -136,6 +194,46 @@ impl MotrixClient {
         )
         .await
         .map(|_| ())
+    }
+}
+
+pub(crate) async fn status() -> Value {
+    let checked_at = crate::manager::now();
+    let client = match MotrixClient::discover() {
+        Ok(client) => client,
+        Err(error) => {
+            return json!({
+                "available": false,
+                "state": "unavailable",
+                "code": error.code,
+                "message": error.message,
+                "endpoint": null,
+                "version": null,
+                "checkedAt": checked_at,
+            });
+        }
+    };
+    let endpoint = client.base_url.clone();
+    let version = client.version.clone();
+    match client.probe().await {
+        Ok(()) => json!({
+            "available": true,
+            "state": "ready",
+            "code": "",
+            "message": "Motrix 2 已连接，可以接收下载任务",
+            "endpoint": endpoint,
+            "version": version,
+            "checkedAt": checked_at,
+        }),
+        Err(error) => json!({
+            "available": false,
+            "state": "unavailable",
+            "code": error.code,
+            "message": error.message,
+            "endpoint": endpoint,
+            "version": version,
+            "checkedAt": checked_at,
+        }),
     }
 }
 
@@ -552,12 +650,13 @@ mod tests {
         let path = dir.path().join("endpoint.json");
         fs::write(
             &path,
-            br#"{"port":16802,"pid":42,"localToken":"synthetic-local-token"}"#,
+            br#"{"port":16802,"pid":42,"version":"2.0.0","localToken":"synthetic-local-token"}"#,
         )
         .unwrap();
         let client = MotrixClient::from_endpoint_file(&path).unwrap();
         assert_eq!(client.base_url, "http://127.0.0.1:16802");
         assert_eq!(client.token, "synthetic-local-token");
+        assert_eq!(client.version.as_deref(), Some("2.0.0"));
 
         fs::write(&path, br#"{"port":0,"localToken":""}"#).unwrap();
         assert_eq!(
@@ -585,6 +684,49 @@ mod tests {
                 .code,
             "MOTRIX_PATH"
         );
+    }
+
+    #[tokio::test]
+    async fn probe_distinguishes_connected_bridge_from_unsupported_protocol() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let worker = thread::spawn(move || {
+            for code in [-32602, -32601] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let (_, authorization, body) = read_request(&mut stream);
+                assert_eq!(authorization, "Bearer synthetic-local-token");
+                assert_eq!(body["method"], "task/get");
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "error": {"code": code, "message": "synthetic"}
+                })
+                .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response.len(),
+                    response
+                )
+                .unwrap();
+            }
+        });
+        let client = MotrixClient {
+            base_url,
+            token: "synthetic-local-token".into(),
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+            version: Some("2.0.0".into()),
+        };
+        assert!(client.probe().await.is_ok());
+        assert_eq!(client.probe().await.unwrap_err().code, "MOTRIX_UNSUPPORTED");
+        worker.join().unwrap();
     }
 
     fn read_request(stream: &mut std::net::TcpStream) -> (String, String, Value) {
@@ -682,6 +824,7 @@ mod tests {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap(),
+            version: Some("2.0.0".into()),
         };
         let task = client
             .download_add(json!({"kind":"url","saveDir":"C:\\Downloads","uris":["https://example.test/file"]}))
