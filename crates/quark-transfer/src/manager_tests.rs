@@ -28,6 +28,86 @@ async fn clearing_legacy_public_tasks_preserves_files_named_in_checkpoints() {
 }
 
 #[tokio::test]
+async fn task_removal_retains_the_record_until_the_owned_partial_can_be_cleaned() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, id) = fixture(dir.path());
+    let account = manager.inner.core.account_key();
+    manager
+        .update(
+            &id,
+            |task| {
+                task.account_key = account;
+                task.status = "canceled".into();
+            },
+            true,
+        )
+        .unwrap();
+    let partial = dir.path().join(crate::download::part_file_for(&id));
+    std::fs::create_dir(&partial).unwrap();
+
+    let blocked = manager
+        .call("transfer.clear", json!({"ids": [id]}))
+        .await
+        .unwrap();
+    assert_eq!(blocked["cleanupFailed"], 1);
+    assert_eq!(blocked["removed"], 0);
+    assert!(manager.task(&id).is_ok());
+
+    std::fs::remove_dir(&partial).unwrap();
+    let removed = manager
+        .call("transfer.clear", json!({"ids": [id]}))
+        .await
+        .unwrap();
+    assert_eq!(removed["cleanupFailed"], 0);
+    assert_eq!(removed["removed"], 1);
+    assert!(manager.task(&id).is_err());
+}
+
+#[tokio::test]
+async fn repeated_cancel_retries_cleanup_and_blocks_retry_until_it_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, id) = fixture(dir.path());
+    let account = manager.inner.core.account_key();
+    manager
+        .update(
+            &id,
+            |task| {
+                task.account_key = account;
+            },
+            true,
+        )
+        .unwrap();
+    let partial = dir.path().join(crate::download::part_file_for(&id));
+    std::fs::create_dir(&partial).unwrap();
+
+    assert!(manager
+        .call("transfer.cancel", json!({"id": id}))
+        .await
+        .is_err());
+    let pending = manager.task(&id).unwrap();
+    assert_eq!(pending.status, "canceled");
+    assert!(pending.cancel_cleanup_pending);
+    assert_eq!(
+        manager
+            .call("transfer.retry", json!({"id": id}))
+            .await
+            .unwrap_err()
+            .code,
+        "CANCEL_PENDING"
+    );
+
+    std::fs::remove_dir(&partial).unwrap();
+    manager
+        .call("transfer.cancel", json!({"id": id}))
+        .await
+        .unwrap();
+    let completed = manager.task(&id).unwrap();
+    assert_eq!(completed.status, "canceled");
+    assert!(!completed.cancel_cleanup_pending);
+    assert_eq!(completed.checkpoint, json!({}));
+}
+
+#[tokio::test]
 async fn paused_bulk_removal_is_durable_skips_active_and_preserves_upload_source() {
     let dir = tempfile::tempdir().unwrap();
     let (manager, paused) = fixture(dir.path());
@@ -335,6 +415,7 @@ async fn resumable_upload_discards_stale_or_conflicted_task_and_reuses_matching_
         sample: None,
         view_revision: 0,
         persistence_warning: false,
+        cancel_cleanup_pending: false,
     };
 
     // 1) Matching paused checkpoint is reused.
@@ -431,6 +512,7 @@ async fn batch_transfer_controls_and_change_notifications() {
         sample: None,
         view_revision: 0,
         persistence_warning: false,
+        cancel_cleanup_pending: false,
     };
 
     {
@@ -1096,6 +1178,7 @@ async fn small_download_fast_lane_summary_and_batch_fid_lookup_work() {
         sample: None,
         view_revision: 0,
         persistence_warning: false,
+        cancel_cleanup_pending: false,
     };
 
     {
@@ -1182,6 +1265,7 @@ async fn storage_full_pauses_sibling_pending_downloads() {
         sample: None,
         view_revision: 0,
         persistence_warning: false,
+        cancel_cleanup_pending: false,
     };
     {
         let mut list = manager.inner.tasks.lock().unwrap();
@@ -1259,6 +1343,7 @@ async fn canceled_download_retry_resets_size_known_and_open_heals_legacy_zero_si
         sample: None,
         view_revision: 0,
         persistence_warning: false,
+        cancel_cleanup_pending: false,
     };
     let legacy_bad = Task {
         id: "dl-legacy-zero".into(),
@@ -1439,6 +1524,7 @@ async fn pause_all_returning_ids_and_resume_ids_and_fast_ramp_gating_work() {
         sample: None,
         view_revision: 0,
         persistence_warning: false,
+        cancel_cleanup_pending: false,
     });
     let paused = manager.pause_all_returning_ids().await.unwrap();
     assert_eq!(paused, vec!["q06-1".to_string()]);

@@ -466,7 +466,7 @@ Quark Drive Lite 使用并依赖下列第三方开源软件与对照材料。所
 | `system-configuration` | `0.7.0` | `MIT OR Apache-2.0` | https://github.com/mullvad/system-configuration-rs |
 | `system-configuration-sys` | `0.6.0` | `MIT OR Apache-2.0` | https://github.com/mullvad/system-configuration-rs |
 | `system-deps` | `6.2.2` | `MIT OR Apache-2.0` | https://github.com/gdesmott/system-deps |
-| `tao` | `0.37.1` | `Apache-2.0` | https://github.com/tauri-apps/tao |
+| `tao` | `0.37.3` | `Apache-2.0` | https://github.com/tauri-apps/tao |
 | `tao-macros` | `0.1.4` | `MIT OR Apache-2.0` | https://github.com/tauri-apps/tao |
 | `target-lexicon` | `0.12.16` | `Apache-2.0 WITH LLVM-exception` | https://github.com/bytecodealliance/target-lexicon |
 | `tauri` | `2.12.4` | `Apache-2.0 OR MIT` | https://github.com/tauri-apps/tauri |

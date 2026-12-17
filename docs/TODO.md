@@ -1,6 +1,6 @@
 # 后续优化 TODO
 
-状态：功能与自动化切片已完成；以下明确保留的未勾选项需要管理员安装 MSVC/Windows SDK、真实账号协议环境或后续独立重构，不冒充已完成。
+状态：核心传输与桌面功能已经落地；未完成项继续保留为未勾选，不能因已有测试入口就被写成已完成。
 
 原则：优先提升可靠性、资源占用和回归保障；单文件多连接下载放在稳定之后。
 每个项目应作为一个垂直切片完成实现、测试和文档更新。
@@ -84,7 +84,7 @@
 
 - [x] 增加固定大小本地文件的吞吐基线，并记录复现方式。
 - [x] 采集 1/2/4 并发下的 CPU 时间和私有内存增量。
-- [x] 对比 1、2、4 个并发文件下的任务锁竞争、连接数和内存增量。
+- [ ] 对比 1、2、4 个并发文件下的任务锁竞争、连接数和内存增量。
 - [x] 为后续多 Range 分片下载建立基线，避免仅凭主观速度判断优化效果。
 
 验收：
@@ -124,7 +124,7 @@
 - [x] 主窗口隐藏并经过短暂宽限期后销毁 WebView，只保留负责账号、下载、上传和任务持久化的 Rust 进程。
 - [x] 点击托盘图标时重新创建主 WebView，并从 Rust 状态恢复当前目录、设置和传输任务。
 - [x] 释放界面前停止媒体播放、取消界面轮询并保存必要的纯界面状态。
-- [x] 托盘不可用、WebView 重建失败或系统注销时安全退回正常窗口，不丢失后台任务。
+- [ ] 托盘不可用、WebView 重建失败或系统注销时安全退回正常窗口，不丢失后台任务。
 - [x] 使用本地任务验证隐藏期间下载仍能继续、暂停、取消和重启恢复。
 
 验收：
@@ -151,7 +151,7 @@
 
 ### UI-04 延迟挂载低频界面
 
-- [x] 将诊断、反馈、AI 配置和低频设置卡片改为首次进入时创建 DOM，离开后按预算释放。
+- [ ] 将诊断、反馈、AI 配置和低频设置卡片改为首次进入时创建 DOM，离开后按预算释放。
 - [x] 保持设置搜索能找到尚未挂载的条目，不为搜索而重新常驻全部内容。
 - [x] 将大型脚本和样式继续按功能懒加载，不把 HLS 等预览资源加载到普通文件浏览路径。
 
@@ -172,7 +172,9 @@
 - 浏览器回归覆盖默认询问、Esc 取消、记住托盘、不记住退出和设置重置。
 - 原生 WebView 冒烟覆盖关闭动作设置持久化；Windows 实机验证操作系统关闭事件。
 
-以上五项均已完成。正式发布前仍需在真实 Windows 桌面会话中手动验证托盘单击、双击、右键菜单、最小化宽限期、重新打开后的目录恢复和安装更新流程。
+其中低频面板目前只完成按需挂载与移出 DOM，尚未完成按预算释放节点；WebView 重建失败回退也仍需补齐。正式发布前仍需在真实 Windows 桌面会话中手动验证托盘单击、双击、右键菜单、最小化宽限期、重新打开后的目录恢复和安装更新流程。
+
+后续更新：已增加创建普通窗口的兜底路径与异步/串行恢复入口，但仍缺少强制制造 WebView 创建失败的原生回归测试，因此该项保持未勾选。
 
 ## 下一轮待办 · Windows Desktop Reliability
 
@@ -287,10 +289,11 @@
 ## 验收记录
 
 - `node scripts/check.js`：许可证、JavaScript 语法与配置检查通过。
-- `node --test test/tauri*.test.js`：108/108 通过，包含缓存预算、后台状态恢复、混选大小、分片设置、设置/传输/对话框模块以及 760px 紧凑布局。
-- `node scripts/rust.js test`：Rust workspace 全量测试通过；传输模块为 69 项通过、3 项本地基准默认忽略。
+- `node --test test/tauri*.test.js`：108/108 通过，包含缓存预算、后台状态恢复、混选大小、分片设置、设置/传输/对话框模块、焦点恢复以及 360/760px 布局。
+- `node scripts/rust.js test`：Rust workspace 全量测试通过；传输模块为 77 项通过、3 项本地基准默认忽略。
+- `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1`：格式检查、Clippy 与全工作区测试通过。
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`：通过。
-- `node scripts/native-smoke.js`：通过，验证托盘初始化、设置持久化、懒加载视图和原有桌面流程。
+- `node scripts/native-smoke.js`：通过，报告 43/43，验证托盘初始化、设置持久化、懒加载视图和原有桌面流程。
 - `scripts/build-windows-msvc.ps1`：使用 Rust 1.100.1 `x86_64-pc-windows-msvc`、LLVM 23.1.7 与 `cargo-xwin 0.25.0` 完成 Tauri Release 构建，未出现 MinGW 资源合并提示；工具链记录写入 `.work/windows-msvc-toolchain.json`。
 - `cargo test -p quark-transfer two_part_upload_uses_local_quark_protocol_and_preserves_all_bytes`：本地模拟 Quark/OSS 协议观察到 2 个并发分片 PUT，重组字节与合成源文件一致。
 - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench-download.ps1 -MiB 16 -Repeat 1`：记录 1/2/4 并发吞吐、CPU 与私有内存。

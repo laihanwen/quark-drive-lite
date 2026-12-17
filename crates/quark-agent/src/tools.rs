@@ -336,12 +336,15 @@ fn create_staging_dir(workdir: &std::path::Path) -> Result<StagingDirGuard, Agen
         &uuid::Uuid::new_v4().to_string()[..8]
     );
     let dir = base.join(stamp);
-    let builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let mut builder = {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
         builder.mode(0o700);
-    }
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
     builder
         .create(&dir)
         .map_err(|e| AgentToolError::new(AgentError::Internal, format!("无法创建临时目录：{e}")))?;

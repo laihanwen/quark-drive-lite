@@ -215,13 +215,26 @@ async fn qk_call_inner(
         return Ok(json!({ "text": text }));
     }
     if method == "app.openView" {
-        if let Some(main_win) = app.get_webview_window("main") {
-            let _ = main_win.unminimize();
-            let _ = main_win.show();
-            let _ = main_win.set_focus();
-        }
+        super::window_lifecycle::show_or_create_main(app).await?;
         let _ = app.emit_to("main", "qk:open-view", params);
         return Ok(json!({ "ok": true }));
+    }
+    if method == "app.backgroundReleaseReady" {
+        let generation = params["generation"]
+            .as_u64()
+            .filter(|generation| *generation > 0)
+            .ok_or_else(|| Error::new("INVALID_ARG", "后台释放代次无效"))?;
+        let ok = params["ok"] == true;
+        if let Ok(mut ack) = state.background_release_ack.lock() {
+            if ack
+                .as_ref()
+                .is_some_and(|(expected, _)| *expected == generation)
+            {
+                *ack = Some((generation, Some(ok)));
+                state.background_release_notify.notify_waiters();
+            }
+        }
+        return Ok(Value::Null);
     }
     if method == "float.close" {
         let target = params["target"].as_str().unwrap_or("");
@@ -244,6 +257,9 @@ async fn qk_call_inner(
         "float.unarchiveSession" | "float.unarchiveProgress" | "float.unarchiveState"
     ) {
         let _account_guard = state.account_control.lock().await;
+        if state.main_released.load(Ordering::SeqCst) {
+            return Ok(Value::Null);
+        }
         if state.login.load(Ordering::SeqCst)
             || state.logging_out.load(Ordering::SeqCst)
             || state.core.account_key().is_none()

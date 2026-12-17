@@ -165,7 +165,7 @@ jobs:
           1. 双击「夸克网盘极简版.exe」即可运行，无需安装。
           2. 需要 Windows 10/11 系统自带的 Microsoft Edge WebView2 运行时。
           3. 如需开启在线更新与轻量前端热更新，可在设置中手动开启「连接作者服务器」。
-          4. 本官方完整版遵循官方使用许可，公开主体代码采用 AGPL-3.0-only，详见项目仓库 LICENSING.md。
+          4. 本构建由当前分支源码生成，项目代码采用 AGPL-3.0-only，并包含 GPL-3.0-only 的修改版 libquarkpan；详见项目仓库 LICENSING.md。
           "@ | Set-Content -Path (Join-Path $stageInner "使用说明.txt") -Encoding UTF8
 
           $zipDest = Join-Path $outDir "QuarkDriveLite-$version-Windows-x64-Portable.zip"
@@ -685,17 +685,17 @@ jobs:
             '### 🧭 升级提示与实用指引',
             '',
             isBeta
-              ? '- **升级提示**　请先完全退出旧版本。默认使用普通下载，需要快传时请在「功能管理」中开启「快传优先」。新建个人网盘下载会在「发给自己」留下记录。'
+              ? '- **升级提示**　请先完全退出旧版本。下载由内置 Rust 后端执行，上传基于仓库内的 libquarkpan；不再需要 Motrix、Aria2 或快传通道。'
               : '- **应用内无感升级**：`v1.3.7+` 已启用更新服务的桌面用户可直接在应用内通过 **Ed25519 验签**一键升级重启（覆盖旧版前如提示文件占用，请先从托盘 / `⌘Q` 完全退出旧进程）。',
             '- **Linux 无桌面 Web**　解压对应架构的 `-Web.tar.gz`，运行 `./quark-web`，按启动提示在浏览器打开。',
-            '- **交流与反馈（自愿加入）**：QQ 群 **`1054152586`**（夸克网盘项目交流群），也可直接在应用内「反馈」页或 GitHub Issues 留言。',
+            '- **交流与反馈**：可直接在应用内「反馈」页或 GitHub Issues 留言。',
             '- **macOS 首次启动**　安装包未经 Apple 公证。请核对下载来源和校验值，再按照系统提示操作。',
             '',
             '<details>',
             '<summary>🔐 完整性校验、开源授权与隐私说明（点击展开）</summary>',
             '',
             `- **SHA-256 校验**：全部发行包随附 \`SHA256SUMS.txt\`（可执行 \`sha256sum -c SHA256SUMS.txt\` 核对）。`,
-            `- **授权边界**：官方预编译完整发行版包含 AGPL-3.0-only 公开主体、专有高速传输引擎与可选官方在线组件，遵循 [\`docs/OFFICIAL_RELEASE_EULA.md\`](https://github.com/xiaodianshiuwu/quark-drive-lite/blob/main/docs/OFFICIAL_RELEASE_EULA.md)（非纯开源软件）；源码开源范围与核心引擎申请见 [\`LICENSING.md\`](https://github.com/xiaodianshiuwu/quark-drive-lite/blob/main/LICENSING.md)。`,
+            `- **授权边界**：项目自有代码采用 AGPL-3.0-only；修改版 \`vendor/libquarkpan\` 保留 GPL-3.0-only 许可证与对应源码。完整说明见 [\`LICENSING.md\`](https://github.com/laihanwen/quark-drive-lite/blob/main/LICENSING.md)。`,
             telemetryLine,
             '',
             '</details>',

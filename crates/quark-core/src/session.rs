@@ -558,19 +558,7 @@ pub(crate) fn settings(doc: &Value) -> Value {
         "sortBy":"file_type:asc,updated_at:desc"
     });
     crate::features::legacy_defaults(&mut defaults);
-    let mut stored = doc["settings"].clone();
-    // Older builds persisted the light default whenever any unrelated setting changed.
-    // Treat that unmarked legacy value as system, while preserving explicit dark choices.
-    let legacy_default_light = stored.as_object().is_some_and(|settings| {
-        settings.get("theme").and_then(Value::as_str) == Some("light")
-            && !settings.contains_key("themeExplicit")
-    });
-    if legacy_default_light {
-        if let Some(settings) = stored.as_object_mut() {
-            settings.remove("theme");
-        }
-    }
-    merge_settings(defaults, stored)
+    merge_settings(defaults, doc["settings"].clone())
 }
 pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
     let Some(p) = patch.as_object() else {
@@ -900,7 +888,7 @@ mod tests {
         let system = merge_settings(settings(&json!({})), json!({"theme":"system"}));
         assert_eq!(system["theme"], "system");
         let legacy_light = settings(&json!({"settings":{"theme":"light","downloadParallel":8}}));
-        assert_eq!(legacy_light["theme"], "system");
+        assert_eq!(legacy_light["theme"], "light");
         let legacy_dark = settings(&json!({"settings":{"theme":"dark"}}));
         assert_eq!(legacy_dark["theme"], "dark");
         let explicit_light = settings(&json!({"settings":{"theme":"light","themeExplicit":true}}));

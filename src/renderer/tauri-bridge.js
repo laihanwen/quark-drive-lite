@@ -50,6 +50,7 @@
       profileInfo: method('app.profileInfo'),
       scheduleProfileMove: method('app.scheduleProfileMove'),
       openView: method('app.openView'),
+      backgroundReleaseReady: method('app.backgroundReleaseReady'),
       unarchiveSession: method('float.unarchiveSession'),
       unarchiveProgress: method('float.unarchiveProgress'),
       onOpenView: function (cb) { return listen('qk:open-view', cb); },

@@ -737,7 +737,7 @@ pub(crate) struct Inner {
     tasks: Mutex<Vec<Task>>,
     active: Mutex<HashMap<String, Active>>,
     verification: Mutex<HashMap<String, VerificationProgress>>,
-    controls: AsyncMutex<()>,
+    pub(crate) controls: AsyncMutex<()>,
     disk: Mutex<()>,
     path: PathBuf,
     checkpoint_dir: PathBuf,
@@ -1474,6 +1474,13 @@ impl TransferManager {
                                     t.self_delivery = None;
                                     t.phase = None;
                                     outcome_opt = Some(("done", None));
+                                } else if t.status == "done" {
+                                    t.checkpoint =
+                                        compact_completed_checkpoint(&t.kind, &t.checkpoint);
+                                    t.share_context = None;
+                                    t.self_delivery = None;
+                                    t.phase = None;
+                                    outcome_opt = Some(("done", None));
                                 }
                             }
                             Err(e) => {
@@ -1741,6 +1748,7 @@ impl TransferManager {
                                 sample: None,
                                 view_revision: 0,
                                 persistence_warning: false,
+                                cancel_cleanup_pending: false,
                             }
                         };
 
@@ -1884,33 +1892,7 @@ impl TransferManager {
                         }
                     }
                 } else {
-                    let share_base =
-                        if let Some(share) = params.get("share").and_then(Value::as_object) {
-                            let pwd_id = share
-                                .get("pwdId")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .ok_or_else(|| err("INVALID_ARG", "缺少分享 pwdId"))?
-                                .to_owned();
-                            let stoken = share
-                                .get("stoken")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .ok_or_else(|| err("INVALID_ARG", "缺少分享访问凭证 stoken"))?
-                                .to_owned();
-                            let passcode = share
-                                .get("passcode")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned);
-                            Some((pwd_id, stoken, passcode))
-                        } else {
-                            None
-                        };
-                    if share_base.is_some() {
+                    if params.get("share").is_some_and(Value::is_object) {
                         return Err(err(
                             "SHARE_DIRECT_UNSUPPORTED",
                             "分享直下已移除，请先转存到网盘后再下载",
@@ -2000,6 +1982,7 @@ impl TransferManager {
                             sample: None,
                             view_revision: 0,
                             persistence_warning: false,
+                            cancel_cleanup_pending: false,
                         });
                     }
                 }
@@ -2099,10 +2082,7 @@ impl TransferManager {
                 let (count, skipped) = self.requeue_batch("error").await?;
                 Ok(json!({ "retried": count, "skippedAccountMismatch": skipped }))
             }
-            "transfer.clear" => {
-                self.remove_records(&params, false).await?;
-                Ok(Value::Null)
-            }
+            "transfer.clear" => Ok(self.remove_records(&params, false).await?.report()),
             "transfer.remove" => Ok(self.remove_records(&params, true).await?.report()),
             _ => Err(err("INVALID_ARG", "未知的传输命令")),
         }
@@ -2131,8 +2111,8 @@ impl TransferManager {
                 })
                 .collect::<Result<_>>()?
         };
-        let _control = self.inner.controls.lock().await;
         let stopping_ids: Vec<_> = {
+            let _control = self.inner.controls.lock().await;
             let active = self.inner.active.lock().unwrap();
             let tasks = self.inner.tasks.lock().unwrap();
             tasks
@@ -2145,15 +2125,42 @@ impl TransferManager {
                 .collect()
         };
         futures_util::future::join_all(stopping_ids.iter().map(|id| self.wait_stop(id))).await;
+        let _control = self.inner.controls.lock().await;
+
+        // Clean task-owned partials before removing the durable record for a
+        // paused/failed download. If cleanup fails, the record stays visible
+        // and a later removal can retry instead of orphaning the partial file.
+        let cleanup_candidates: Vec<Task> = {
+            let active = self.inner.active.lock().unwrap();
+            let tasks = self.inner.tasks.lock().unwrap();
+            tasks
+                .iter()
+                .filter(|task| {
+                    !active.contains_key(&task.id)
+                        && eligible_task(task, &requested, all_finished, include_paused)
+                        && task.kind == "download"
+                        && task.status != "done"
+                })
+                .cloned()
+                .collect()
+        };
+        let mut cleanup_blocked = HashSet::new();
+        for task in cleanup_candidates {
+            if cleanup_download_backend(&task).await.is_err() {
+                cleanup_blocked.insert(task.id);
+            }
+        }
 
         let manager = self.clone();
         let requested_count = requested.len();
+        let cleanup_blocked_for_remove = cleanup_blocked.clone();
         let (removed, unreferenced_uploads) = tokio::task::spawn_blocking(move || {
             let _disk = manager.inner.disk.lock().unwrap();
             let active = manager.inner.active.lock().unwrap();
             let mut tasks = manager.inner.tasks.lock().unwrap();
             let remove = |task: &Task| {
                 !active.contains_key(&task.id)
+                    && !cleanup_blocked_for_remove.contains(&task.id)
                     && eligible_task(task, &requested, all_finished, include_paused)
             };
             let mut removed = Vec::new();
@@ -2193,20 +2200,13 @@ impl TransferManager {
         .await
         .map_err(|_| err("LOCAL_IO", "无法保存任务列表"))??;
 
-        let mut cleanup_failed = 0;
         for task in &removed {
             self.remove_checkpoint_sidecar(&task.id);
-            if task.kind == "download"
-                && task.status != "done"
-                && cleanup_download_backend(task).await.is_err()
-            {
-                cleanup_failed += 1;
-            }
         }
         Ok(RemovedTransfers {
             removed: removed.len(),
             skipped: requested_count.saturating_sub(removed.len()),
-            cleanup_failed,
+            cleanup_failed: cleanup_blocked.len(),
             unreferenced_uploads,
         })
     }
@@ -2464,6 +2464,18 @@ async fn downloads_use_native_backend_and_share_direct_is_rejected() {
                 "localDir": dir.path(),
                 "names": ["shared.bin"],
                 "sizes": [12]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "SHARE_DIRECT_UNSUPPORTED");
+    let error = manager
+        .call(
+            "transfer.download",
+            json!({
+                "fids": ["shared"],
+                "share": {},
+                "localDir": dir.path()
             }),
         )
         .await

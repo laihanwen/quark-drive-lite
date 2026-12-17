@@ -137,6 +137,9 @@ fn create_main_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWin
         .try_state::<State>()
         .map(|state| state.core.settings())
         .unwrap_or(Value::Null);
+    if let Some(theme) = settings.get("theme").and_then(Value::as_str) {
+        apply_native_theme(app, theme);
+    }
     if settings["floatingTransferBall"].as_bool() == Some(true) {
         sync_floating_window(app, "float-ball", true);
     }
@@ -149,12 +152,88 @@ fn create_main_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWin
     Ok(window)
 }
 
-pub(super) fn show_or_create_main(app: &tauri::AppHandle) {
+fn create_fallback_main_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+    let window =
+        tauri::WebviewWindowBuilder::new(app, "main", ui_url_for_page("index.html", false))
+            .title("夸克网盘 · 极简版")
+            .inner_size(1200.0, 780.0)
+            .min_inner_size(760.0, 520.0)
+            .build()?;
+    attach_main_window_handlers(&window, app);
+    #[cfg(target_os = "windows")]
+    windows_session::install(&window, app);
+    if let Some(theme) = app.try_state::<State>().and_then(|state| {
+        state
+            .core
+            .settings()
+            .get("theme")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }) {
+        apply_native_theme(app, &theme);
+    }
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+    Ok(window)
+}
+
+pub(super) fn request_show_or_create_main(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<State>() else {
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = show_or_create_main(&handle).await;
+        });
+        return;
+    };
+    if state
+        .window_restore_scheduled
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        state.window_restore_requested.store(true, Ordering::SeqCst);
+        return;
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let _ = show_or_create_main(&handle).await;
+            let Some(state) = handle.try_state::<State>() else {
+                break;
+            };
+            if state.window_restore_requested.swap(false, Ordering::SeqCst) {
+                continue;
+            }
+            state
+                .window_restore_scheduled
+                .store(false, Ordering::SeqCst);
+            if state.window_restore_requested.swap(false, Ordering::SeqCst)
+                && state
+                    .window_restore_scheduled
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                continue;
+            }
+            break;
+        }
+    });
+}
+
+pub(super) async fn show_or_create_main(app: &tauri::AppHandle) -> Result<()> {
     let started = std::time::Instant::now();
+    let _window_guard = if let Some(state) = app.try_state::<State>() {
+        Some(state.window_ops.clone().lock_owned().await)
+    } else {
+        None
+    };
     let mut restore_relevant = false;
+    let mut previous_generation = 0u64;
+    let mut was_released = false;
     if let Some(state) = app.try_state::<State>() {
-        state.main_release_generation.fetch_add(1, Ordering::SeqCst);
+        previous_generation = state.main_release_generation.fetch_add(1, Ordering::SeqCst);
         restore_relevant = state.main_released.swap(false, Ordering::SeqCst);
+        was_released = restore_relevant;
     }
     if let Some(window) = app.get_webview_window("main") {
         restore_relevant |=
@@ -172,6 +251,12 @@ pub(super) fn show_or_create_main(app: &tauri::AppHandle) {
         if quark_core::features::Feature::ArchiveFloat.enabled(&settings) {
             sync_floating_window(app, "float-unarchive", true);
         }
+        if previous_generation > 0 && !was_released {
+            let script = format!(
+                "window.__qdlCancelBackgroundRelease && window.__qdlCancelBackgroundRelease({previous_generation})"
+            );
+            let _ = window.eval(script);
+        }
         if restore_relevant {
             if let Some(state) = app.try_state::<State>() {
                 state
@@ -179,19 +264,24 @@ pub(super) fn show_or_create_main(app: &tauri::AppHandle) {
                     .finish_restore(started.elapsed().as_millis() as u64, true);
             }
         }
-    } else if let Err(error) = create_main_window(app) {
+    } else {
+        let created = create_main_window(app)
+            .or_else(|_| create_fallback_main_window(app))
+            .map(|_| ());
         if let Some(state) = app.try_state::<State>() {
-            state.main_released.store(false, Ordering::SeqCst);
             state
                 .lifecycle_metrics
-                .finish_restore(started.elapsed().as_millis() as u64, false);
+                .finish_restore(started.elapsed().as_millis() as u64, created.is_ok());
+            if created.is_err() && was_released {
+                state.main_released.store(true, Ordering::SeqCst);
+            }
         }
-        let _ = error;
-    } else if let Some(state) = app.try_state::<State>() {
-        state
-            .lifecycle_metrics
-            .finish_restore(started.elapsed().as_millis() as u64, true);
+        created.map_err(shell_error)?;
+        if let Some(state) = app.try_state::<State>() {
+            state.main_released.store(false, Ordering::SeqCst);
+        }
     }
+    Ok(())
 }
 
 fn schedule_main_release(app: &tauri::AppHandle, delay: Duration, require_minimized: bool) {
@@ -204,28 +294,93 @@ fn schedule_main_release(app: &tauri::AppHandle, delay: Duration, require_minimi
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(delay).await;
+        let Some(state) = handle.try_state::<State>() else {
+            return;
+        };
+        let _window_guard = state.window_ops.clone().lock_owned().await;
         if state_handle.main_release_generation.load(Ordering::SeqCst) != generation
             || !background_release_enabled(&handle)
         {
+            state_handle.lifecycle_metrics.finish_release(false);
             return;
         }
         let Some(window) = handle.get_webview_window("main") else {
+            state_handle.lifecycle_metrics.finish_release(false);
             return;
         };
         if require_minimized && !window.is_minimized().unwrap_or(false) {
+            state_handle.lifecycle_metrics.finish_release(false);
             return;
         }
-        let _ = window.eval("window.__qdlPrepareBackground && window.__qdlPrepareBackground()");
-        tokio::time::sleep(Duration::from_millis(260)).await;
+        if let Ok(mut ack) = state_handle.background_release_ack.lock() {
+            *ack = Some((generation, None));
+        }
+        let notified = state_handle.background_release_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let script =
+            format!("window.__qdlPrepareBackground && window.__qdlPrepareBackground({generation})");
+        if window.eval(script).is_err() {
+            state_handle.lifecycle_metrics.finish_release(false);
+            return;
+        }
+        if tokio::time::timeout(Duration::from_millis(900), notified)
+            .await
+            .is_err()
+        {
+            let script = format!(
+                "window.__qdlCancelBackgroundRelease && window.__qdlCancelBackgroundRelease({generation})"
+            );
+            let _ = window.eval(script);
+            state_handle.lifecycle_metrics.finish_release(false);
+            return;
+        }
+        let acknowledged = state_handle
+            .background_release_ack
+            .lock()
+            .ok()
+            .and_then(|ack| *ack)
+            .is_some_and(|(expected, ok)| expected == generation && ok == Some(true));
+        if !acknowledged {
+            let script = format!(
+                "window.__qdlCancelBackgroundRelease && window.__qdlCancelBackgroundRelease({generation})"
+            );
+            let _ = window.eval(script);
+            state_handle.lifecycle_metrics.finish_release(false);
+            return;
+        }
         if state_handle.main_release_generation.load(Ordering::SeqCst) != generation
             || !background_release_enabled(&handle)
         {
+            if let Some(window) = handle.get_webview_window("main") {
+                let script = format!(
+                    "window.__qdlCancelBackgroundRelease && window.__qdlCancelBackgroundRelease({generation})"
+                );
+                let _ = window.eval(script);
+            }
+            state_handle.lifecycle_metrics.finish_release(false);
             return;
+        }
+        let _unarchive_guard = state_handle.account_control.lock().await;
+        state_handle.main_released.store(true, Ordering::SeqCst);
+        if let Ok(mut cached) = state_handle.last_unarchive.lock() {
+            if cached
+                .as_ref()
+                .is_some_and(|(_, progress)| progress["state"].as_str() == Some("running"))
+            {
+                *cached = None;
+            }
         }
         destroy_floating_windows(&handle);
         let _ = window.hide();
         let released = window.destroy().is_ok();
         state_handle.main_released.store(released, Ordering::SeqCst);
+        if !released {
+            let script = format!(
+                "window.__qdlCancelBackgroundRelease && window.__qdlCancelBackgroundRelease({generation})"
+            );
+            let _ = window.eval(script);
+        }
         state_handle.lifecycle_metrics.finish_release(released);
     });
 }
@@ -241,7 +396,7 @@ pub(super) fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .tooltip("夸克网盘极简版")
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "tray-show" => show_or_create_main(app),
+            "tray-show" => request_show_or_create_main(app),
             "tray-quit" => {
                 if let Some(state) = app.try_state::<State>() {
                     state.shutting_down.store(true, Ordering::SeqCst);
@@ -264,7 +419,7 @@ pub(super) fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                     ..
                 }
             ) {
-                show_or_create_main(tray.app_handle());
+                request_show_or_create_main(tray.app_handle());
             }
         });
     if let Some(icon) = app.default_window_icon().cloned() {
@@ -307,7 +462,7 @@ pub(super) fn spawn_background_release_self_test(app: &tauri::AppHandle) {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
         }
-        show_or_create_main(&handle);
+        let _ = show_or_create_main(&handle).await;
         tokio::time::sleep(Duration::from_secs(2)).await;
         let restored = handle.get_webview_window("main").is_some();
         let processes_after_restore = profile_dir

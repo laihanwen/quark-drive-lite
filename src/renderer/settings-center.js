@@ -82,6 +82,7 @@ window.QDLSettingsCenter = {
     if (!nodes) return;
     deferredSettingsPanels.delete(panel);
     nodes.forEach(function (node) { panel.appendChild(node); });
+    if (typeof ctx.renderProfileLocation === 'function') ctx.renderProfileLocation();
   }
 
   function mountAllSettingsPanels() {
@@ -90,6 +91,7 @@ window.QDLSettingsCenter = {
       deferredSettingsPanels.delete(panel);
       nodes.forEach(function (node) { panel.appendChild(node); });
     });
+    if (typeof ctx.renderProfileLocation === 'function') ctx.renderProfileLocation();
   }
 
   function deferUnusedSettingsPanels(activeSection) {
@@ -173,7 +175,9 @@ window.QDLSettingsCenter = {
           && (!needle || (heading && heading.textContent.toLowerCase().indexOf(needle) >= 0));
         var cardRows = 0;
         rows.forEach(function (row) {
-          var rowMatch = categoryMatch || cardMatch || (row._settingsSearchText || '').indexOf(needle) >= 0;
+          var rowText = String(row.textContent || '').replace(/\s+/g, ' ').toLowerCase();
+          row._settingsSearchText = rowText;
+          var rowMatch = categoryMatch || cardMatch || rowText.indexOf(needle) >= 0;
           var available = !hiddenWithinPanel(row, panel);
           row.classList.toggle('settings-row-filtered', !!needle && !rowMatch);
           if (rowMatch && available) cardRows += 1;
@@ -233,10 +237,19 @@ window.QDLSettingsCenter = {
     var hasAgent = el.agentCard && !el.agentCard.hidden;
     var hasHub = el.hubCard && !el.hubCard.hidden;
     el.settingsServicesEmpty.hidden = hasAgent || hasHub;
+    if (el.settingsSearch && el.settingsSearch.value) {
+      filterSettingsNavigation(el.settingsSearch.value);
+    }
   }
 
   function updateClosePolicySummary() {
     if (!el.closeSummary || !el.closeWarning || !el.closeWarningText) return;
+    if (typeof ctx.isWebRuntime === 'function' && ctx.isWebRuntime()) {
+      el.closeSummary.textContent = 'Web 端关闭窗口由浏览器控制，不提供系统托盘或后台常驻。';
+      el.closeWarning.hidden = true;
+      el.closeWarningText.textContent = '';
+      return;
+    }
     var action = state.settings.closeAction || 'ask';
     var summary = action === 'tray'
       ? '当前策略：点击 X 直接保留在系统托盘，不再询问。'
@@ -262,14 +275,25 @@ window.QDLSettingsCenter = {
   }
 
   function renderSettings() {
+    var webRuntime = typeof ctx.isWebRuntime === 'function' && ctx.isWebRuntime();
     el.dlDir.value = state.settings.downloadDir || '';
     el.dlDir.placeholder = state.settings.downloadDir ? '' : '尚未设置（首次下载时会提示选择）';
     applyAskDownloadDir(state.settings.askDownloadDir);
     el.upConc.value = state.settings.uploadConcurrency;
     el.downConc.value = state.settings.downloadConcurrency;
     if (el.downSegments) el.downSegments.value = state.settings.downloadSegments;
-    if (el.releaseWebView) el.releaseWebView.checked = !!state.settings.releaseWebViewInBackground;
-    if (el.closeAction) el.closeAction.value = state.settings.closeAction || 'ask';
+    if (el.releaseWebView) {
+      el.releaseWebView.checked = !!state.settings.releaseWebViewInBackground;
+      el.releaseWebView.disabled = webRuntime;
+      var releaseRow = el.releaseWebView.closest ? el.releaseWebView.closest('.setrow') : null;
+      if (releaseRow) releaseRow.hidden = webRuntime;
+    }
+    if (el.closeAction) {
+      el.closeAction.value = state.settings.closeAction || 'ask';
+      el.closeAction.disabled = webRuntime;
+      var closeRow = el.closeAction.closest ? el.closeAction.closest('.setrow') : null;
+      if (closeRow) closeRow.hidden = webRuntime;
+    }
     updateClosePolicySummary();
     if (el.upPart) el.upPart.value = state.settings.uploadPartConcurrency;
     if (el.metadataTimeout) el.metadataTimeout.value = state.settings.backgroundMetadataTimeoutSeconds;

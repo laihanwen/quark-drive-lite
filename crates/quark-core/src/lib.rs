@@ -75,13 +75,46 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// A short-lived download request snapshot for the in-process downloader.
 ///
-/// `headers` contains sensitive request data (including an account Cookie) and
-/// is deliberately neither serializable nor printable.
+/// Account cookies are retained separately and selected for each redirect hop
+/// by host, scheme, and path. The snapshot is deliberately neither
+/// serializable nor printable.
 pub struct DownloadHandoff {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub size: Option<u64>,
     pub md5: Option<String>,
+    cookie_snapshot: Value,
+}
+
+impl DownloadHandoff {
+    /// Build a handoff without account cookies for local downloader tests or
+    /// callers that only need a public resource.
+    pub fn new(
+        url: impl Into<String>,
+        headers: Vec<(String, String)>,
+        size: Option<u64>,
+        md5: Option<String>,
+    ) -> Self {
+        Self {
+            url: url.into(),
+            headers,
+            size,
+            md5,
+            cookie_snapshot: serde_json::json!({ "cookies": [] }),
+        }
+    }
+
+    /// Return only cookies that are valid for this exact request hop. Cookies
+    /// are never sent over plain HTTP or outside the trusted Quark domains.
+    #[must_use]
+    pub fn cookie_header_for_url(&self, url: &Url) -> String {
+        session::cookie_header_for_url(&self.cookie_snapshot, url)
+    }
+}
+
+struct RequestCookieSnapshot {
+    header: String,
+    jar: Value,
 }
 
 fn fresh_binding() -> String {
@@ -743,7 +776,7 @@ impl Core {
         fid: &str,
         url: Url,
     ) -> Result<DownloadHandoff> {
-        let (envelope, cookie) = self
+        let (envelope, snapshot) = self
             .request_once_with_cookie(
                 generation,
                 Method::POST,
@@ -752,7 +785,7 @@ impl Core {
                 Duration::from_secs(30),
             )
             .await?;
-        parse_download_handoff(&envelope, &cookie)
+        parse_download_handoff(&envelope, &snapshot.jar)
     }
 
     #[cfg(feature = "test-hooks")]
@@ -1036,14 +1069,18 @@ impl Core {
         url: Url,
         body: Option<&Value>,
         timeout: Duration,
-    ) -> Result<(Value, String)> {
-        let cookie = {
+    ) -> Result<(Value, RequestCookieSnapshot)> {
+        let snapshot = {
             let state = self.lock_state();
             if state.session_generation != generation {
                 return Err(Error::new("ABORTED", "账号已切换，请重新执行操作"));
             }
-            session::cookie_header_for_path(&state.document, url.path())
+            RequestCookieSnapshot {
+                header: session::cookie_header_for_path(&state.document, url.path()),
+                jar: json!({ "cookies": state.document["cookies"].clone() }),
+            }
         };
+        let cookie = snapshot.header.clone();
         if cookie.is_empty() {
             return Err(Error::new("NEED_LOGIN", "请先登录夸克网盘"));
         }
@@ -1131,7 +1168,7 @@ impl Core {
         if scoped_download && !set_cookies.is_empty() {
             merge_cookies()?;
         }
-        Ok((env, cookie))
+        Ok((env, snapshot))
     }
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
         match method {
@@ -2171,7 +2208,7 @@ fn api_url(path: &str, query: &[(&str, String)]) -> Result<Url> {
     Ok(url)
 }
 
-fn parse_download_handoff(envelope: &Value, cookie: &str) -> Result<DownloadHandoff> {
+fn parse_download_handoff(envelope: &Value, cookie_snapshot: &Value) -> Result<DownloadHandoff> {
     let item = envelope["data"]
         .as_array()
         .and_then(|items| items.first())
@@ -2198,17 +2235,16 @@ fn parse_download_handoff(envelope: &Value, cookie: &str) -> Result<DownloadHand
         .map(str::trim)
         .filter(|value| value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .map(str::to_ascii_lowercase);
-    let mut headers = Vec::with_capacity(3);
-    if !cookie.is_empty() {
-        headers.push(("Cookie".to_owned(), cookie.to_owned()));
-    }
-    headers.push(("Referer".to_owned(), "https://pan.quark.cn/".to_owned()));
-    headers.push(("User-Agent".to_owned(), USER_AGENT.to_owned()));
+    let headers = vec![
+        ("Referer".to_owned(), "https://pan.quark.cn/".to_owned()),
+        ("User-Agent".to_owned(), USER_AGENT.to_owned()),
+    ];
     Ok(DownloadHandoff {
         url: raw.to_owned(),
         headers,
         size,
         md5,
+        cookie_snapshot: cookie_snapshot.clone(),
     })
 }
 
@@ -3098,22 +3134,46 @@ fn download_handoff_keeps_only_a_validated_url_and_matching_request_headers() {
         "status": 200,
         "code": 0,
         "data": [{
-            "download_url": "https://cdn.example.test/file?sign=synthetic",
+            "download_url": "https://dl-pc.drive.quark.cn/file?sign=synthetic",
             "size": "4096",
             "md5": "0123456789ABCDEF0123456789ABCDEF"
         }]
     });
-    let handoff = parse_download_handoff(&envelope, "__pus=synthetic").unwrap();
-    assert_eq!(handoff.url, "https://cdn.example.test/file?sign=synthetic");
+    let snapshot = json!({"cookies":[
+        {"name":"__pus", "value":"synthetic", "domain":"quark.cn", "path":"/"},
+        {"name":"scoped", "value":"path-only", "domain":"dl-pc.drive.quark.cn", "path":"/private/", "hostOnly":true},
+        {"name":"api_only", "value":"private", "domain":"drive-pc.quark.cn", "path":"/", "hostOnly":true}
+    ]});
+    let handoff = parse_download_handoff(&envelope, &snapshot).unwrap();
+    assert_eq!(
+        handoff.url,
+        "https://dl-pc.drive.quark.cn/file?sign=synthetic"
+    );
     assert_eq!(handoff.size, Some(4096));
     assert_eq!(
         handoff.md5.as_deref(),
         Some("0123456789abcdef0123456789abcdef")
     );
-    assert!(handoff
+    assert!(!handoff
         .headers
         .iter()
-        .any(|(name, value)| { name == "Cookie" && value == "__pus=synthetic" }));
+        .any(|(name, _)| name.eq_ignore_ascii_case("Cookie")));
+    let public_path = Url::parse("https://dl-pc.drive.quark.cn/file").unwrap();
+    assert_eq!(
+        handoff.cookie_header_for_url(&public_path),
+        "__pus=synthetic"
+    );
+    let private_path = Url::parse("https://dl-pc.drive.quark.cn/private/file").unwrap();
+    let private_cookie = handoff.cookie_header_for_url(&private_path);
+    assert!(private_cookie.contains("__pus=synthetic"));
+    assert!(private_cookie.contains("scoped=path-only"));
+    assert!(!private_cookie.contains("api_only"));
+    assert!(handoff
+        .cookie_header_for_url(&Url::parse("http://dl-pc.drive.quark.cn/private/").unwrap())
+        .is_empty());
+    assert!(handoff
+        .cookie_header_for_url(&Url::parse("https://example.com/").unwrap())
+        .is_empty());
     assert!(handoff
         .headers
         .iter()
@@ -3127,7 +3187,9 @@ fn download_handoff_keeps_only_a_validated_url_and_matching_request_headers() {
         }]
     });
     assert_eq!(
-        parse_download_handoff(&invalid_digest, "").unwrap().md5,
+        parse_download_handoff(&invalid_digest, &json!({"cookies":[]}))
+            .unwrap()
+            .md5,
         None
     );
 
@@ -3135,9 +3197,16 @@ fn download_handoff_keeps_only_a_validated_url_and_matching_request_headers() {
         "data": [{"download_url": "file:///tmp/synthetic", "size": 1}]
     });
     assert_eq!(
-        parse_download_handoff(&forbidden, "").err().unwrap().code,
+        parse_download_handoff(&forbidden, &json!({"cookies":[]}))
+            .err()
+            .unwrap()
+            .code,
         "SERVER"
     );
+
+    let insecure = json!({"data":[{"download_url":"http://dl-pc.drive.quark.cn/file"}]});
+    let insecure = parse_download_handoff(&insecure, &snapshot).unwrap();
+    assert!(!insecure.headers.iter().any(|(name, _)| name == "Cookie"));
 }
 
 #[tokio::test]
@@ -3184,7 +3253,7 @@ async fn request_cookie_snapshot_is_not_replaced_by_response_rotation() {
         .await
         .unwrap();
     worker.join().unwrap();
-    assert!(cookie.contains("__puus=before-rotation"));
-    assert!(!cookie.contains("after-rotation"));
+    assert!(cookie.header.contains("__puus=before-rotation"));
+    assert!(!cookie.header.contains("after-rotation"));
     assert!(core.cookie_header().contains("__puus=after-rotation"));
 }

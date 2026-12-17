@@ -6,6 +6,7 @@ mod download;
 mod host_scheduler;
 mod manager;
 mod protocol;
+mod rate_limiter;
 mod upload;
 
 pub use manager::TransferManager;

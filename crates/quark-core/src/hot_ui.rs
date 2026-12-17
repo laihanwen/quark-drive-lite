@@ -48,6 +48,11 @@ pub const ALLOWED_UI_FILES: &[&str] = &[
     "float-unarchive.js",
 ];
 
+fn ui_handles_close_requests(app_js: &[u8]) -> bool {
+    let source = String::from_utf8_lossy(app_js);
+    source.contains("onCloseRequested") && source.contains("handleCloseRequested")
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HotUiState {
@@ -225,6 +230,7 @@ pub fn verify_installed_bundle(
         return false;
     }
     let dir = root_dir(profile_dir).join(version);
+    let mut app_js = None;
     for (name, expected_sha) in expected_files {
         if !ALLOWED_UI_FILES.contains(&name.as_str()) {
             return false;
@@ -243,8 +249,11 @@ pub fn verify_installed_bundle(
         if !actual.eq_ignore_ascii_case(expected_sha) {
             return false;
         }
+        if name == "app.js" {
+            app_js = Some(bytes);
+        }
     }
-    true
+    app_js.is_some_and(|bytes| ui_handles_close_requests(&bytes))
 }
 
 /// Confirm the active hot-UI booted cleanly and clear `pendingBootVersion`.
@@ -395,6 +404,15 @@ pub fn install_verified_bundle(
         }
         verified_files.insert(name.clone(), (bytes, sha));
     }
+    if !verified_files
+        .get("app.js")
+        .is_some_and(|(bytes, _)| ui_handles_close_requests(bytes))
+    {
+        return Err(Error::new(
+            "INVALID_UI_CONTRACT",
+            "前端热更新未注册关闭请求处理，已拒绝安装",
+        ));
+    }
 
     let root = root_dir(profile_dir);
     std::fs::create_dir_all(&root).map_err(|_| Error::new("LOCAL_IO", "无法创建热更新根目录"))?;
@@ -499,7 +517,7 @@ mod tests {
             "maxBinaryVersion": "1.3.99",
             "files": {
                 "index.html": "<!doctype html><html><body>hot</body></html>",
-                "app.js": "console.log('hot');"
+                "app.js": "API.app.onCloseRequested(handleCloseRequested);"
             }
         }))
         .unwrap();
@@ -580,5 +598,25 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(bad_sha.code, "CHECKSUM_MISMATCH");
+    }
+
+    #[test]
+    fn rejects_hot_ui_bundle_that_cannot_handle_close_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = serde_json::to_vec(&json!({
+            "version": "1.3.0-ui.3",
+            "minBinaryVersion": "1.3.0",
+            "maxBinaryVersion": "1.3.99",
+            "files": {
+                "index.html": "ok",
+                "app.js": "console.log('missing close listener');"
+            }
+        }))
+        .unwrap();
+        let sha = hex::encode(Sha256::digest(&bundle));
+        let error =
+            install_verified_bundle(dir.path(), "1.3.0", "1.3.0-ui.3", &sha, None, None, &bundle)
+                .unwrap_err();
+        assert_eq!(error.code, "INVALID_UI_CONTRACT");
     }
 }

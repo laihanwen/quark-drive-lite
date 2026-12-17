@@ -19,8 +19,8 @@ Old profiles are migrated once on open: the retired `downloadParallel` and
 
 `crates/quark-transfer/src/download.rs` implements one task as follows:
 
-1. Ask `quark-core` for a fresh signed URL and its matching request-header
-   snapshot.
+1. Ask `quark-core` for a fresh signed URL, its non-secret request headers and
+   an in-memory Cookie snapshot.
 2. Keep the partial data in a task-owned file beside the destination, named
    `.qdl-<stable-task-hash>.qdlpart`.
 3. Persist the selected final name and response validators in the
@@ -39,9 +39,10 @@ retries.
 
 The final name is sanitized with the shared Windows-safe filename rules.
 Collisions use `name (1).ext`, `name (2).ext` and so on. Publication never
-overwrites an existing file: Windows uses a same-directory rename, while
-Unix-like systems create the destination with a hard link before removing the
-partial.
+overwrites an existing file: every platform creates the destination with a
+same-directory hard link before removing the partial. The download directory
+is probed at startup and rejected if it cannot support that atomic no-clobber
+operation.
 
 The handoff and download client are shared by the transfer manager. File data
 is accumulated in a bounded 512 KiB buffer (smaller for low rate limits) and
@@ -58,16 +59,21 @@ if capacity changes while downloading.
 Server MD5 is carried in the same handshake response. A fresh uninterrupted
 download calculates it while writing. A resumed or retried transfer scans the
 partial once before publication. A mismatch deletes the task-owned partial and
-starts again instead of publishing corrupt data. If the service omits MD5, the
-size, range and validator checks remain the fallback.
+starts again instead of publishing corrupt data. Full-file MD5 is performed
+only when the service actually returns an MD5; otherwise size, range and
+validator checks remain the fallback.
 
 Segmented tasks first issue a one-byte Range probe. A `206` range response
-selects the segment layout; `200 OK` falls back to the single-connection path
-before any data file is created. Segments are at least 4 MiB, persisted as
+selects the segment layout; `200 OK` or `416` falls back to the
+single-connection path before any data file is created when there is no saved
+segment progress. Segments are at least 4 MiB, persisted as
 start/end/written/done entries in the sidecar, and written at their own file
-offsets into a preallocated task-owned `.qdlpart`. Segment progress is
-checkpointed at least every two seconds. After every segment completes, the
-whole file is MD5-verified before publication.
+offsets into a preallocated task-owned `.qdlpart`. Every refreshed handoff,
+probe and segment response is bound to the same size, MD5 when present and
+strong ETag/Last-Modified validator. A detected source change discards all
+segments and restarts from a clean slate. Segment progress is checkpointed at
+least every two seconds. After every segment completes, the whole file is
+MD5-verified when the service supplied MD5.
 
 The manager owns a global 16-connection budget across active downloads. Range
 requests that stop being supported, return invalid boundaries or exceed a
@@ -115,12 +121,14 @@ concurrency budget; a retry interrupted by a real network change uses a short
 
 ## Security boundaries
 
-Signed URLs and Cookie headers are held only in memory. They are not written to
-the task queue, checkpoint, telemetry or logs. Redirect handling is manual and
-bounded to five hops; Cookie headers are removed when a redirect crosses an
-origin. Handoff headers are allow-listed to Cookie, Referer and User-Agent, and
-responses are requested with `Accept-Encoding: identity` so byte counts match
-the wire body.
+Signed URLs and the Cookie snapshot are held only in memory. They are not
+written to the task queue, checkpoint, telemetry or logs. Redirect handling is
+manual and bounded to five hops. For every hop, Cookies are selected again by
+HTTPS scheme, host and path; plain HTTP requests and untrusted destinations
+never receive Cookies. Handoff headers are allow-listed to Referer and
+User-Agent because Cookie headers are constructed per request, and responses
+are requested with `Accept-Encoding: identity` so byte counts match the wire
+body.
 
 The backend never uses a checkpoint path as an arbitrary delete target. Cleanup
 reconstructs the deterministic part filename for the task id and requires a

@@ -205,7 +205,9 @@ where
         ));
     }
     let mut buffer = bytes::BytesMut::new();
-    let mut sent: u64 = ((state.next_part_number.saturating_sub(1)) as u64) * session.part_size;
+    let mut sent: u64 = ((state.next_part_number.saturating_sub(1)) as u64)
+        .saturating_mul(session.part_size)
+        .min(session.size);
     let mut part_number: u32 = if state.next_part_number == 0 {
         1
     } else {

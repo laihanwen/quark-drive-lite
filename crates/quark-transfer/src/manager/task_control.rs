@@ -78,25 +78,34 @@ impl TransferManager {
     }
     pub(super) async fn stop_task(&self, id: &str, cancel: bool) -> Result<()> {
         let control = self.inner.controls.lock().await;
-        let (kind, worker) = {
+        let (kind, should_stop_worker) = {
             let mut tasks = self.inner.tasks.lock().unwrap();
             let Some(t) = tasks.iter_mut().find(|t| t.id == id) else {
                 return Ok(());
             };
             let target = if cancel { "canceled" } else { "paused" };
-            if t.status == "done" || t.status == target {
+            if t.status == "done"
+                || (!cancel && matches!(t.status.as_str(), "canceled" | "paused"))
+                || (cancel && t.status == "canceled" && !t.cancel_cleanup_pending)
+            {
                 return Ok(());
             }
             t.status = target.into();
             if cancel {
                 t.share_context = None;
+                t.cancel_cleanup_pending = true;
             }
             t.speed = 0;
             t.eta = -1;
             t.phase = None;
             t.updated_at = now();
             t.view_revision = self.next_revision();
-            (t.kind.clone(), self.cancel_worker(id))
+            (t.kind.clone(), true)
+        };
+        let worker = if should_stop_worker {
+            self.cancel_worker(id)
+        } else {
+            None
         };
 
         if !cancel {
@@ -110,14 +119,27 @@ impl TransferManager {
             return persisted;
         }
 
-        // Keep controls serialized until the old worker is gone and the final
-        // canceled checkpoint is durable. This prevents a retry from starting
-        // between status publication and checkpoint cleanup.
+        // Persist the canceled state before deleting task-owned data. If cleanup
+        // or the second durable update fails, the pending marker lets a later
+        // cancel call resume without treating missing progress as resumable.
+        let persisted = self.flush_control_change().await;
+        if let Err(error) = persisted {
+            drop(control);
+            return Err(error);
+        }
+        // The worker may need the same control lock to commit publication.
+        // Dropping it before waiting lets publication either observe `canceled`
+        // and abort, or finish first so the cancel call sees `done`.
+        drop(control);
         if let Some(done) = worker {
             self.wait_for_worker(id, done).await;
         }
+        let control = self.inner.controls.lock().await;
         let task = self.task(id)?;
         if task.status != "canceled" {
+            return Ok(());
+        }
+        if !task.cancel_cleanup_pending {
             return Ok(());
         }
         if kind == "download" {
@@ -126,7 +148,10 @@ impl TransferManager {
         let manager = self.clone();
         let task_id = id.to_owned();
         tokio::task::spawn_blocking(move || {
-            manager.update_durable(&task_id, reset_download_checkpoint)
+            manager.update_durable(&task_id, |task| {
+                reset_download_checkpoint(task);
+                task.cancel_cleanup_pending = false;
+            })
         })
         .await
         .map_err(|_| err("LOCAL_IO", "保存已取消任务状态失败"))??;
@@ -158,6 +183,12 @@ impl TransferManager {
                 return Err(err(
                     "SHARE_EXPIRED",
                     "分享下载任务已取消或凭证已清理，请重新导入分享链接",
+                ));
+            }
+            if t.status == "canceled" && t.cancel_cleanup_pending {
+                return Err(err(
+                    "CANCEL_PENDING",
+                    "上次取消的临时文件尚未清理，请先再次取消任务",
                 ));
             }
             if !can_resume(&t) {

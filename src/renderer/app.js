@@ -586,9 +586,10 @@
     return true;
   }
 
-  function saveBackgroundUiState() {
+  function saveBackgroundUiState(releaseGeneration) {
     try {
       localStorage.setItem(BACKGROUND_UI_KEY, JSON.stringify({
+        releaseGeneration: Math.max(0, Number(releaseGeneration) || 0),
         accountId: state.account && state.account.userId ? String(state.account.userId) : '',
         view: ['files', 'transfers', 'settings'].includes(state.view) ? state.view : 'files',
         fid: String(state.fid || ROOT_FID),
@@ -646,7 +647,9 @@
     }
   }
 
-  function prepareBackgroundRelease() {
+  function prepareBackgroundRelease(releaseGeneration) {
+    var generation = Math.max(0, Number(releaseGeneration) || 0);
+    var prepared = false;
     try {
       disposeOptional('preview');
       stopAutoRefreshLoop(true);
@@ -657,8 +660,31 @@
       }
       trimInactiveCaches();
     } catch (_) {}
-    saveDirectorySnapshot();
-    return saveBackgroundUiState();
+    try {
+      saveDirectorySnapshot();
+      prepared = saveBackgroundUiState(generation);
+    } catch (_) {
+      prepared = false;
+    }
+    if (generation > 0 && typeof API.app.backgroundReleaseReady === 'function') {
+      API.app.backgroundReleaseReady({ generation: generation, ok: prepared }).catch(function () {});
+    }
+    return prepared;
+  }
+
+  function cancelBackgroundRelease(releaseGeneration) {
+    var generation = Number(releaseGeneration);
+    try {
+      var raw = localStorage.getItem(BACKGROUND_UI_KEY);
+      if (!raw) return true;
+      var saved = JSON.parse(raw);
+      if (!saved || !saved.releaseGeneration || Number(saved.releaseGeneration) === generation) {
+        localStorage.removeItem(BACKGROUND_UI_KEY);
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   function isArchiveItem(item) {
@@ -1032,12 +1058,23 @@
     popover.style.top = top + 'px';
   }
 
-  function closeNotificationCenter() {
+  function focusPopoverControl(popover) {
+    if (!popover) return;
+    var target = popover.querySelector('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled])');
+    if (!target) {
+      popover.tabIndex = -1;
+      target = popover;
+    }
+    if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
+  }
+
+  function closeNotificationCenter(restoreFocus) {
     if (!el.notifPopover || el.notifPopover.hidden) return;
     el.notifPopover.hidden = true;
     if (el.btnNotifications) {
       el.btnNotifications.setAttribute('aria-expanded', 'false');
       el.btnNotifications.classList.remove('active');
+      if (restoreFocus) el.btnNotifications.focus({ preventScroll: true });
     }
   }
 
@@ -1051,6 +1088,7 @@
     if (opening) {
       renderNotifications();
       positionPopover(el.notifPopover, el.btnNotifications);
+      focusPopoverControl(el.notifPopover);
     }
   }
 
@@ -1361,7 +1399,8 @@
   }
 
   function clearInactiveCouponIfNeeded() {
-    if (findBanner('coupon') && !hasActiveLargeDownload(activeCouponTaskIds)) {
+    if ((noticeMap.has('coupon') || findBanner('coupon'))
+        && !hasActiveLargeDownload(activeCouponTaskIds)) {
       activeCouponTaskIds = null;
       clearBanner('coupon');
     }
@@ -1620,11 +1659,14 @@
           : '当前未登录。'));
   }
 
-  function closeAccountPopover() {
+  function closeAccountPopover(restoreFocus) {
     if (!el.accountPopover || el.accountPopover.hidden) return;
     el.accountPopover.hidden = true;
     var summary = $('account-summary');
-    if (summary) summary.setAttribute('aria-expanded', 'false');
+    if (summary) {
+      summary.setAttribute('aria-expanded', 'false');
+      if (restoreFocus) summary.focus({ preventScroll: true });
+    }
   }
 
   function renderAccountPopover() {
@@ -1689,7 +1731,10 @@
     if (opening) renderAccountPopover();
     el.accountPopover.hidden = !opening;
     trigger.setAttribute('aria-expanded', opening ? 'true' : 'false');
-    if (opening) positionPopover(el.accountPopover, trigger);
+    if (opening) {
+      positionPopover(el.accountPopover, trigger);
+      focusPopoverControl(el.accountPopover);
+    }
   }
 
   function renderAccount() {
@@ -1770,7 +1815,7 @@
     summary.id = 'account-summary';
     summary.setAttribute('aria-haspopup', 'dialog');
     summary.setAttribute('aria-controls', 'account-popover');
-    summary.setAttribute('aria-expanded', 'false');
+    summary.setAttribute('aria-expanded', accountPopoverOpen ? 'true' : 'false');
     summary.setAttribute('aria-label', (a.nickname || '已登录') + '，打开账号信息');
     summary.appendChild(av);
     summary.appendChild(meta);
@@ -3177,7 +3222,7 @@
         if (cached && Number.isFinite(cached.size) && cached.size >= 0) {
           summary.knownCount += 1;
           summary.totalBytes += Number(cached.size);
-          if (cached.finished === false) summary.pendingCount += 1;
+          if (cached.finished === false && cached.failed !== true) summary.pendingCount += 1;
           if (cached.failed === true) summary.approximate = true;
         } else {
           summary.unknownCount += 1;
@@ -6089,6 +6134,7 @@
     applyTheme: applyTheme, applyAiBeta: applyAiBeta, renderFeatureSettings: renderFeatureSettings,
     renderHubSettings: renderHubSettings, renderFeedbackView: renderFeedbackView,
     renderAppVersion: renderAppVersion, renderSettingsAccountHint: renderSettingsAccountHint,
+    renderProfileLocation: renderProfileLocation, isWebRuntime: isWebRuntime,
     acceptSettings: acceptSettings, reportError: reportError, toast: toast
   });
   var settingsNavButtons = settingsCenter.settingsNavButtons;
@@ -7867,8 +7913,8 @@
       if (hasActiveOverlay()) return;
 
       if (e.key === 'Escape' && !typing) {
-        if (el.notifPopover && !el.notifPopover.hidden) { closeNotificationCenter(); return; }
-        if (el.accountPopover && !el.accountPopover.hidden) { closeAccountPopover(); return; }
+        if (el.notifPopover && !el.notifPopover.hidden) { closeNotificationCenter(true); return; }
+        if (el.accountPopover && !el.accountPopover.hidden) { closeAccountPopover(true); return; }
         if (!el.ctx.hidden) { closeCtx(); return; }
         if (el.crumbMenu && !el.crumbMenu.hidden) { closeCrumbMenu(); return; }
         if (state.view === 'files') {
@@ -8554,6 +8600,7 @@
 
   // 便于在浏览器控制台做自检（例如 QKUI.state）
   window.__qdlPrepareBackground = prepareBackgroundRelease;
+  window.__qdlCancelBackgroundRelease = cancelBackgroundRelease;
   window.QKUI = {
     state: state,
     toast: toast,

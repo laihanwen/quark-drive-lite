@@ -95,6 +95,8 @@ pub(crate) struct Task {
     pub(crate) view_revision: u64,
     #[serde(skip)]
     pub(crate) persistence_warning: bool,
+    #[serde(default)]
+    pub(crate) cancel_cleanup_pending: bool,
 }
 
 fn unknown_eta() -> i64 {

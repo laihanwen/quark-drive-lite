@@ -7,6 +7,8 @@
 use crate::manager::{
     current_file_stamp, err, is_upload_checkpoint_fresh, Result, RunTelemetry, TransferManager,
 };
+use crate::rate_limiter::RateLimiter;
+use futures_util::stream::{self, StreamExt};
 use libquarkpan::{QuarkPan, QuarkPanError, UploadPrepareResult, UploadResume, UploadResumeState};
 use md5::Md5;
 use serde_json::{json, Value};
@@ -33,6 +35,7 @@ fn upload_error_code(error: &QuarkPanError) -> &'static str {
         QuarkPanError::Cancelled => "ABORTED",
         QuarkPanError::MissingField(_) | QuarkPanError::InvalidArgument(_) => "INVALID_ARG",
         QuarkPanError::Api { status, .. } if matches!(*status, 401 | 31001) => "NEED_LOGIN",
+        QuarkPanError::Api { status: 32003, .. } => "NO_SPACE",
         QuarkPanError::Http(_) => "NETWORK",
         QuarkPanError::Io(_) => "LOCAL_IO",
         QuarkPanError::Serde(_) | QuarkPanError::UrlParse(_) => "UPSTREAM",
@@ -113,6 +116,33 @@ fn checkpoint_with_source_stamp(
         }
     }
     Value::Object(checkpoint)
+}
+
+fn valid_resume_state(size: u64, part_size: u64, state: &UploadResumeState) -> bool {
+    if part_size == 0 {
+        return false;
+    }
+    let expected_parts = if size == 0 {
+        0
+    } else {
+        size.div_ceil(part_size)
+    };
+    let next = state.next_part_number;
+    let etags_match = if next == 0 {
+        state.part_etags.is_empty()
+    } else {
+        state.part_etags.len().saturating_add(1) == next as usize
+    };
+    etags_match
+        && u64::from(next) <= expected_parts.saturating_add(1)
+        && state.part_etags.len() as u64 <= expected_parts
+}
+
+fn resume_byte_offset(part_size: u64, size: u64, next_part_number: u32) -> Option<u64> {
+    u64::from(next_part_number.max(1))
+        .saturating_sub(1)
+        .checked_mul(part_size)
+        .map(|offset| offset.min(size))
 }
 
 pub(crate) fn make_upload_client(no_proxy: bool) -> Result<reqwest::Client> {
@@ -237,16 +267,9 @@ async fn run_upload_with_base(
     } else {
         UploadResumeState::default()
     };
-    let state_offset_matches = resume.as_ref().is_some_and(|resume| {
-        let next = resume_state.next_part_number;
-        let etags_match = if next == 0 {
-            resume_state.part_etags.is_empty()
-        } else {
-            resume_state.part_etags.len().saturating_add(1) == next as usize
-        };
-        let offset = u64::from(next.max(1).saturating_sub(1)).checked_mul(resume.part_size);
-        etags_match && offset.is_some_and(|offset| offset <= resume.size)
-    });
+    let state_offset_matches = resume
+        .as_ref()
+        .is_some_and(|resume| valid_resume_state(resume.size, resume.part_size, &resume_state));
     if resume.is_some() && !state_offset_matches {
         resume = None;
         resume_state = UploadResumeState::default();
@@ -323,11 +346,7 @@ async fn run_upload_with_base(
     if part_size == 0 || size != stamp_before.0 {
         return Err(err("LOCAL_IO", "上传恢复参数无效"));
     }
-    let next_part = state.next_part_number.max(1) as u64;
-    let offset = next_part
-        .saturating_sub(1)
-        .checked_mul(part_size)
-        .filter(|offset| *offset <= size)
+    let offset = resume_byte_offset(part_size, size, state.next_part_number)
         .ok_or_else(|| err("LOCAL_IO", "上传恢复位置无效"))?;
     manager.checkpoint(id, checkpoint.clone())?;
     manager.progress_with_telemetry(id, offset, size, Some(tel))?;
@@ -339,6 +358,30 @@ async fn run_upload_with_base(
         .await
         .map_err(|error| err("LOCAL_IO", format!("无法定位上传断点：{error}")))?;
     let stream = ReaderStream::with_capacity(file, 1024 * 1024);
+    let stream_token = token.clone();
+    let limiter = RateLimiter::new(task.rate_limit_bps);
+    let stream = stream::unfold(
+        (stream, limiter, stream_token),
+        |(mut stream, mut limiter, token)| async move {
+            let chunk = stream.next().await?;
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    return Some((
+                        Err::<_, QuarkPanError>(QuarkPanError::from(error)),
+                        (stream, limiter, token),
+                    ));
+                }
+            };
+            if limiter.wait(chunk.len() as u64, &token).await.is_err() {
+                return Some((
+                    Err::<_, QuarkPanError>(QuarkPanError::Cancelled),
+                    (stream, limiter, token),
+                ));
+            }
+            Some((Ok(chunk), (stream, limiter, token)))
+        },
+    );
     let progress_manager = manager.clone();
     let checkpoint_manager = manager.clone();
     let checkpoint_id = id.to_owned();
@@ -448,6 +491,33 @@ mod tests {
         assert_eq!(checkpoint["attribution"], "keep");
         assert!(checkpoint.get(RESUME_KEY).is_none());
         assert!(checkpoint.get(RESUME_STATE_KEY).is_none());
+    }
+
+    #[test]
+    fn quota_api_error_maps_to_no_space() {
+        let error = QuarkPanError::Api {
+            status: 32003,
+            message: "capacity".into(),
+        };
+        assert_eq!(upload_error_code(&error), "NO_SPACE");
+    }
+
+    #[test]
+    fn final_short_part_checkpoint_remains_resumable() {
+        let state = UploadResumeState {
+            next_part_number: 3,
+            part_etags: vec!["etag-1".into(), "etag-2".into()],
+        };
+        assert!(valid_resume_state(3, 2, &state));
+        assert_eq!(resume_byte_offset(2, 3, 3), Some(3));
+        assert!(!valid_resume_state(
+            3,
+            2,
+            &UploadResumeState {
+                next_part_number: 8,
+                part_etags: vec!["etag-1".into(), "etag-2".into()],
+            }
+        ));
     }
 
     #[tokio::test]

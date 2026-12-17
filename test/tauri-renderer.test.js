@@ -127,17 +127,25 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     });
   });
   const closeDebugBrowser = async port => {
+    let control;
     try {
-      const version = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
-      const control = new WebSocket(version.webSocketDebuggerUrl);
+      const version = await (await fetch(`http://127.0.0.1:${port}/json/version`, {
+        signal: AbortSignal.timeout(1000),
+      })).json();
+      control = new WebSocket(version.webSocketDebuggerUrl);
       await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('DevTools connection timed out')), 1000);
         control.addEventListener('open', resolve, { once: true });
-        control.addEventListener('error', reject, { once: true });
+        control.addEventListener('error', () => {
+          clearTimeout(timer);
+          reject(new Error('DevTools connection failed'));
+        }, { once: true });
+        control.addEventListener('open', () => clearTimeout(timer), { once: true });
       });
       control.send(JSON.stringify({ id: 1, method: 'Browser.close' }));
       await sleep(120);
-      control.close();
     } catch { /* Browser.close is best-effort cleanup for launcher-based Windows browsers. */ }
+    try { if (control) control.close(); } catch (_) {}
   };
   const failures = [];
   let browser;
@@ -1084,6 +1092,22 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(result.filter, 'doc');
     assert.equal(result.viewMode, 'grid');
 
+    const cancelled = await evaluate(`(() => {
+      const prepared = window.__qdlPrepareBackground(17);
+      const before = !!localStorage.getItem('qdl-background-ui-v1');
+      window.__qdlCancelBackgroundRelease(16);
+      const afterOtherGeneration = !!localStorage.getItem('qdl-background-ui-v1');
+      window.__qdlCancelBackgroundRelease(17);
+      const afterCurrentGeneration = !!localStorage.getItem('qdl-background-ui-v1');
+      return { prepared, before, afterOtherGeneration, afterCurrentGeneration };
+    })()`);
+    assert.deepEqual(cancelled, {
+      prepared: true,
+      before: true,
+      afterOtherGeneration: true,
+      afterCurrentGeneration: false
+    });
+
     await evaluate(`(() => {
       localStorage.setItem('qdl-directory-snapshots-v1', '{broken');
       QKUI.state.filter = 'all';
@@ -1190,6 +1214,26 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       assert.equal(await evaluate('document.documentElement.scrollWidth <= 760'), true);
       assert.equal(await evaluate('document.getElementById("settings-content-pane").scrollWidth <= document.getElementById("settings-content-pane").clientWidth'), true);
       await capture('settings-compact');
+
+      await cdp('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 1, mobile: false });
+      const phoneNav = await evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {
+        const search = document.querySelector('.settings-search').getBoundingClientRect();
+        const list = document.getElementById('settings-nav-list').getBoundingClientRect();
+        const features = document.getElementById('btn-manage-features').getBoundingClientRect();
+        resolve({
+          searchBottom: search.bottom,
+          listTop: list.top,
+          listWidth: list.width,
+          listBottom: list.bottom,
+          featuresTop: features.top,
+          scrollWidth: document.documentElement.scrollWidth
+        });
+      })))`);
+      assert.ok(phoneNav.searchBottom <= phoneNav.listTop + 1, 'phone settings search takes its own row');
+      assert.ok(phoneNav.listWidth >= 120, 'phone settings categories keep usable width');
+      assert.ok(phoneNav.listBottom <= phoneNav.featuresTop + 1, 'phone feature entry takes its own row');
+      assert.ok(phoneNav.scrollWidth <= 360, 'phone settings navigation does not overflow');
+      await capture('settings-phone');
     } finally {
       await cdp('Emulation.clearDeviceMetricsOverride');
       await click('[data-view="files"]');
@@ -1212,6 +1256,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await until('!!document.getElementById("account-summary")', 'account summary available');
     await click('#account-summary');
     await until('!document.getElementById("account-popover").hidden', 'account popover opened');
+    assert.equal(await evaluate('document.activeElement.closest("#account-popover") !== null'), true, 'account popover focuses its first control');
     assert.match(await evaluate('document.getElementById("account-popover").textContent'), /Fixture/);
     assert.match(await evaluate('document.getElementById("account-popover").textContent'), /外观与账号/);
     assert.equal(await evaluate('(() => { const r=document.getElementById("account-popover").getBoundingClientRect(); return r.width>250 && r.height>100 && r.top>=0 && r.right<=innerWidth; })()'), true, 'account popover is visible inside the viewport');
@@ -1222,6 +1267,11 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     }
     await new Promise(r => setTimeout(r, 220));
     assert.equal(await evaluate('document.getElementById("account-popover").hidden'), false, 'account popover stays open across background renders');
+    assert.equal(await evaluate('document.getElementById("account-summary").getAttribute("aria-expanded")'), 'true');
+    await evaluate('document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}))');
+    assert.equal(await evaluate('document.getElementById("account-popover").hidden && document.activeElement.id==="account-summary"'), true, 'Escape closes the account popover and restores focus');
+    await click('#account-summary');
+    await until('!document.getElementById("account-popover").hidden', 'account popover reopened');
     await evaluate('Array.from(document.querySelectorAll("#account-popover button")).find(b=>b.textContent==="外观与账号").click()');
     assert.equal(await evaluate('QKUI.state.view==="settings" && document.getElementById("settings-tab-appearance").classList.contains("active") && document.getElementById("account-popover").hidden'), true);
     await cdp('Emulation.clearDeviceMetricsOverride');

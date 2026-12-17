@@ -10,62 +10,99 @@ $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $cargo = (Get-Command cargo -ErrorAction Stop).Source
 $records = @()
+$benchVariables = @('QDL_BENCH_MIB', 'QDL_BENCH_REPEAT', 'QDL_BENCH_CONCURRENCY')
+$savedEnvironment = @{}
+foreach ($name in $benchVariables) {
+  $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+}
 
-foreach ($concurrency in @(1, 2, 4)) {
-  $output = [IO.Path]::GetTempFileName()
-  $errorOutput = [IO.Path]::GetTempFileName()
-  $env:QDL_BENCH_MIB = [string]$MiB
-  $env:QDL_BENCH_REPEAT = [string]$Repeat
-  $env:QDL_BENCH_CONCURRENCY = [string]$concurrency
-  $startedAt = [DateTime]::UtcNow
-  $started = [Diagnostics.Stopwatch]::StartNew()
-  $cargoProcess = Start-Process -FilePath $cargo -ArgumentList @(
-    'test', '--locked', '-p', 'quark-transfer',
-    'benchmark_local_download_concurrency', '--', '--ignored', '--nocapture'
-  ) -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput $output -RedirectStandardError $errorOutput -PassThru
-
-  $benchmarkProcess = $null
-  $peakWorkingSet = 0L
-  $peakPrivateBytes = 0L
-  $cpuMilliseconds = 0.0
-  while (-not $cargoProcess.HasExited) {
-    Start-Sleep -Milliseconds 20
-    if (-not $benchmarkProcess) {
-      $benchmarkProcess = Get-Process | Where-Object {
-        $_.ProcessName -like 'quark_transfer-*' -and
-        $_.StartTime.ToUniversalTime() -ge $startedAt.AddSeconds(-1)
-      } | Select-Object -First 1
+try {
+  $buildOutput = [IO.Path]::GetTempFileName()
+  $buildError = [IO.Path]::GetTempFileName()
+  try {
+    $cargoProcess = Start-Process -FilePath $cargo -ArgumentList @(
+      'test', '--locked', '-p', 'quark-transfer', '--no-run', '--message-format=json'
+    ) -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput $buildOutput -RedirectStandardError $buildError -PassThru -Wait
+    if ($cargoProcess.ExitCode -ne 0) {
+      $buildText = Get-Content -Raw -ErrorAction SilentlyContinue $buildOutput
+      $buildErrorText = Get-Content -Raw -ErrorAction SilentlyContinue $buildError
+      throw "Unable to build the download benchmark:`n$buildText`n$buildErrorText"
     }
-    if ($benchmarkProcess) {
+    $buildLines = Get-Content -ErrorAction SilentlyContinue $buildOutput
+  } finally {
+    Remove-Item -LiteralPath $buildOutput, $buildError -Force -ErrorAction SilentlyContinue
+  }
+  $testExecutable = $null
+  foreach ($line in $buildLines) {
+    $text = [string]$line
+    if (-not $text.StartsWith('{')) { continue }
+    $message = $text | ConvertFrom-Json
+    if ($message.reason -eq 'compiler-artifact' -and
+        $message.profile.test -and
+        $message.target.name -eq 'quark_transfer' -and
+        $message.executable) {
+      $testExecutable = [string]$message.executable
+      break
+    }
+  }
+  if (-not $testExecutable -or -not (Test-Path -LiteralPath $testExecutable)) {
+    throw 'Unable to locate the compiled quark-transfer benchmark test executable.'
+  }
+
+  foreach ($concurrency in @(1, 2, 4)) {
+    $output = [IO.Path]::GetTempFileName()
+    $errorOutput = [IO.Path]::GetTempFileName()
+    $env:QDL_BENCH_MIB = [string]$MiB
+    $env:QDL_BENCH_REPEAT = [string]$Repeat
+    $env:QDL_BENCH_CONCURRENCY = [string]$concurrency
+    $started = [Diagnostics.Stopwatch]::StartNew()
+    $benchmarkProcess = Start-Process -FilePath $testExecutable -ArgumentList @(
+      'benchmark_local_download_concurrency', '--ignored', '--nocapture'
+    ) -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput $output -RedirectStandardError $errorOutput -PassThru
+
+    $peakWorkingSet = 0L
+    $peakPrivateBytes = 0L
+    $cpuMilliseconds = 0.0
+    $metricSamples = 0
+    while (-not $benchmarkProcess.HasExited) {
+      Start-Sleep -Milliseconds 20
       try {
         $benchmarkProcess.Refresh()
         $peakWorkingSet = [Math]::Max($peakWorkingSet, [int64]$benchmarkProcess.WorkingSet64)
         $peakPrivateBytes = [Math]::Max($peakPrivateBytes, [int64]$benchmarkProcess.PrivateMemorySize64)
         $cpuMilliseconds = [Math]::Max($cpuMilliseconds, $benchmarkProcess.TotalProcessorTime.TotalMilliseconds)
+        $metricSamples += 1
       } catch {}
     }
+    $started.Stop()
+    $benchmarkProcess.WaitForExit()
+    $stdout = Get-Content -Raw -ErrorAction SilentlyContinue $output
+    $stderr = Get-Content -Raw -ErrorAction SilentlyContinue $errorOutput
+    Remove-Item -LiteralPath $output, $errorOutput -Force -ErrorAction SilentlyContinue
+    if ($benchmarkProcess.ExitCode -or $stdout -notmatch 'test result: ok\.') {
+      throw "Download benchmark failed for concurrency $concurrency.`n$stdout`n$stderr"
+    }
+    $records += [pscustomobject]@{
+      concurrency = $concurrency
+      fileMiB = $MiB
+      repeat = $Repeat
+      wallMs = [int64]$started.ElapsedMilliseconds
+      cpuMs = if ($metricSamples -gt 0) { [Math]::Round($cpuMilliseconds, 1) } else { 'unavailable' }
+      peakWorkingSetMiB = if ($metricSamples -gt 0) { [Math]::Round($peakWorkingSet / 1MB, 1) } else { 'unavailable' }
+      peakPrivateMiB = if ($metricSamples -gt 0) { [Math]::Round($peakPrivateBytes / 1MB, 1) } else { 'unavailable' }
+      results = @($stderr -split "`r?`n" | Where-Object { $_ -match '^download-bench ' })
+    }
   }
-  $started.Stop()
-  $cargoProcess.WaitForExit()
-  $stdout = Get-Content -Raw -ErrorAction SilentlyContinue $output
-  $stderr = Get-Content -Raw -ErrorAction SilentlyContinue $errorOutput
-  Remove-Item -LiteralPath $output, $errorOutput -Force -ErrorAction SilentlyContinue
-  if ($cargoProcess.ExitCode -or $stdout -notmatch 'test result: ok\.') {
-    throw "Download benchmark failed for concurrency $concurrency.`n$stdout`n$stderr"
-  }
-  $records += [pscustomobject]@{
-    concurrency = $concurrency
-    fileMiB = $MiB
-    repeat = $Repeat
-    wallMs = [int64]$started.ElapsedMilliseconds
-    cpuMs = [Math]::Round($cpuMilliseconds, 1)
-    peakWorkingSetMiB = [Math]::Round($peakWorkingSet / 1MB, 1)
-    peakPrivateMiB = [Math]::Round($peakPrivateBytes / 1MB, 1)
-    results = @($stderr -split "`r?`n" | Where-Object { $_ -match '^download-bench ' })
+} finally {
+  foreach ($name in $benchVariables) {
+    if ($null -eq $savedEnvironment[$name]) {
+      Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+    } else {
+      Set-Item "Env:$name" -Value $savedEnvironment[$name]
+    }
   }
 }
 
-Remove-Item Env:QDL_BENCH_MIB, Env:QDL_BENCH_REPEAT, Env:QDL_BENCH_CONCURRENCY -ErrorAction SilentlyContinue
 $work = Join-Path $root '.work'
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 $report = Join-Path $work 'download-benchmark.json'

@@ -31,8 +31,8 @@ use window_lifecycle::spawn_background_release_self_test;
 #[cfg(test)]
 use window_lifecycle::CloseDisposition;
 use window_lifecycle::{
-    attach_main_window_handlers, background_release_enabled, hide_main_to_tray, setup_tray,
-    show_or_create_main,
+    attach_main_window_handlers, background_release_enabled, hide_main_to_tray,
+    request_show_or_create_main, setup_tray,
 };
 
 mod desktop_locale;
@@ -45,6 +45,8 @@ use desktop_locale::text as native_text;
 
 #[cfg(target_os = "linux")]
 mod linux_desktop;
+
+type BackgroundReleaseAck = Arc<Mutex<Option<(u64, Option<bool>)>>>;
 
 #[derive(Clone)]
 struct State {
@@ -62,6 +64,11 @@ struct State {
     shutting_down: Arc<AtomicBool>,
     main_released: Arc<AtomicBool>,
     main_release_generation: Arc<AtomicU64>,
+    window_restore_scheduled: Arc<AtomicBool>,
+    window_restore_requested: Arc<AtomicBool>,
+    window_ops: Arc<tokio::sync::Mutex<()>>,
+    background_release_ack: BackgroundReleaseAck,
+    background_release_notify: Arc<tokio::sync::Notify>,
     tray_available: Arc<AtomicBool>,
     system_shutdown: Arc<AtomicBool>,
     shutdown: ShutdownCoordinator,
@@ -466,10 +473,15 @@ fn main() {
         }
         context
     };
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_or_create_main(app);
-        }))
+    let mut app_builder = tauri::Builder::default();
+    // Smoke runs against an isolated profile and must not hand off to a
+    // developer's already-running installed instance.
+    if std::env::var_os("QK_SMOKE_REPORT").is_none() {
+        app_builder = app_builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            request_show_or_create_main(app);
+        }));
+    }
+    let app = app_builder
         .plugin(tauri_plugin_notification::init())
         .register_asynchronous_uri_scheme_protocol("qdl-media", |ctx, request, responder| {
             let core = ctx
@@ -732,6 +744,11 @@ fn main() {
                 shutting_down: Arc::new(AtomicBool::new(false)),
                 main_released: Arc::new(AtomicBool::new(false)),
                 main_release_generation: Arc::new(AtomicU64::new(0)),
+                window_restore_scheduled: Arc::new(AtomicBool::new(false)),
+                window_restore_requested: Arc::new(AtomicBool::new(false)),
+                window_ops: Arc::new(tokio::sync::Mutex::new(())),
+                background_release_ack: Arc::new(Mutex::new(None)),
+                background_release_notify: Arc::new(tokio::sync::Notify::new()),
                 tray_available: Arc::new(AtomicBool::new(false)),
                 system_shutdown: Arc::new(AtomicBool::new(false)),
                 shutdown: ShutdownCoordinator::default(),

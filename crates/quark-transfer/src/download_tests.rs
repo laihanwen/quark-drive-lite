@@ -162,12 +162,7 @@ fn prepare_task(
 }
 
 fn handoff(url: String) -> DownloadHandoff {
-    DownloadHandoff {
-        url,
-        headers: Vec::new(),
-        size: None,
-        md5: None,
-    }
+    DownloadHandoff::new(url, Vec::new(), None, None)
 }
 
 fn md5_hex(bytes: &[u8]) -> String {
@@ -352,7 +347,9 @@ async fn windows_read_only_directory_reports_a_local_permission_error() {
         String::from_utf8_lossy(&output.stderr)
     );
     let _guard = ReadOnlyAclGuard(save_dir.clone());
-    let server = MockServer::start(1, |_, _| Reply::ok(b"blocked".to_vec())).await;
+    // The publish-support preflight must reject this directory before a
+    // download request is made, so this mock must not wait for a connection.
+    let server = MockServer::start(0, |_, _| Reply::ok(Vec::new())).await;
     let (manager, id) = crate::manager::fixture(temp.path());
     prepare_task(&manager, &id, &save_dir, "readonly.bin", json!({}));
     let error = download(&manager, &id, CancellationToken::new(), server.url.clone())
@@ -423,6 +420,8 @@ async fn a_full_response_replaces_a_stale_partial_instead_of_appending_it() {
         std::fs::read(task.local_path.unwrap()).unwrap(),
         b"fresh bytes"
     );
+    assert_eq!(task.checkpoint[CHECKPOINT_KEY]["etag"], "\"new\"");
+    assert_eq!(task.checkpoint[CHECKPOINT_KEY]["resumeFrom"], 0);
     server.finish().await;
 }
 
@@ -595,14 +594,7 @@ async fn paused_partial_continues_after_manager_reopen() {
     let tel = RunTelemetry::new(1, 1, false);
     run_download_with_handoff(&reopened, &id, &CancellationToken::new(), &tel, move || {
         let url = url.clone();
-        async move {
-            Ok(DownloadHandoff {
-                url,
-                headers: Vec::new(),
-                size: Some(total),
-                md5: None,
-            })
-        }
+        async move { Ok(DownloadHandoff::new(url, Vec::new(), Some(total), None)) }
     })
     .await
     .unwrap();
@@ -706,12 +698,12 @@ async fn checksum_mismatch_discards_bad_bytes_and_downloads_again() {
         let url = url.clone();
         let expected = expected.clone();
         async move {
-            Ok(DownloadHandoff {
+            Ok(DownloadHandoff::new(
                 url,
-                headers: Vec::new(),
-                size: Some(size),
-                md5: Some(expected),
-            })
+                Vec::new(),
+                Some(size),
+                Some(expected),
+            ))
         }
     })
     .await
@@ -754,14 +746,7 @@ async fn resumed_partial_is_fully_checked_before_publication() {
     run_download_with_handoff(&manager, &id, &CancellationToken::new(), &tel, move || {
         let url = url.clone();
         let md5 = md5.clone();
-        async move {
-            Ok(DownloadHandoff {
-                url,
-                headers: Vec::new(),
-                size: Some(12),
-                md5: Some(md5),
-            })
-        }
+        async move { Ok(DownloadHandoff::new(url, Vec::new(), Some(12), Some(md5))) }
     })
     .await
     .unwrap();
@@ -799,14 +784,7 @@ async fn segmented_download_uses_ranges_and_verifies_the_assembled_file() {
     run_download_with_handoff(&manager, &id, &CancellationToken::new(), &tel, move || {
         let url = url.clone();
         let md5 = md5.clone();
-        async move {
-            Ok(DownloadHandoff {
-                url,
-                headers: Vec::new(),
-                size: Some(size),
-                md5: Some(md5),
-            })
-        }
+        async move { Ok(DownloadHandoff::new(url, Vec::new(), Some(size), Some(md5))) }
     })
     .await
     .unwrap();
@@ -845,14 +823,7 @@ async fn segmented_download_falls_back_when_range_is_not_supported() {
     let tel = RunTelemetry::new(1, 4, false);
     run_download_with_handoff(&manager, &id, &CancellationToken::new(), &tel, move || {
         let url = url.clone();
-        async move {
-            Ok(DownloadHandoff {
-                url,
-                headers: Vec::new(),
-                size: Some(size),
-                md5: None,
-            })
-        }
+        async move { Ok(DownloadHandoff::new(url, Vec::new(), Some(size), None)) }
     })
     .await
     .unwrap();
@@ -901,6 +872,8 @@ async fn segmented_download_resumes_from_persisted_segment_lengths() {
     );
     let mut checkpoint = resume_checkpoint(&id, "resume-segments.bin", Some(body.len() as u64));
     checkpoint[CHECKPOINT_KEY]["segments"] = encoded_segments;
+    let md5 = md5_hex(body.as_slice());
+    checkpoint[CHECKPOINT_KEY]["md5"] = json!(md5.clone());
     prepare_task(&manager, &id, &save_dir, "resume-segments.bin", checkpoint);
     let part = save_dir.join(part_file_for(&id));
     let mut existing = std::fs::OpenOptions::new()
@@ -918,17 +891,12 @@ async fn segmented_download_resumes_from_persisted_segment_lengths() {
     drop(existing);
     let url = server.url.clone();
     let size = body.len() as u64;
+    let md5 = md5.clone();
     let tel = RunTelemetry::new(1, 4, false);
     run_download_with_handoff(&manager, &id, &CancellationToken::new(), &tel, move || {
         let url = url.clone();
-        async move {
-            Ok(DownloadHandoff {
-                url,
-                headers: Vec::new(),
-                size: Some(size),
-                md5: None,
-            })
-        }
+        let md5 = md5.clone();
+        async move { Ok(DownloadHandoff::new(url, Vec::new(), Some(size), Some(md5))) }
     })
     .await
     .unwrap();
@@ -943,6 +911,118 @@ async fn segmented_download_resumes_from_persisted_segment_lengths() {
             .filter_map(|request| request_range(request))
             .any(|(start, _)| start == resumed_bytes));
     }
+    server.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn segmented_resume_discards_progress_when_the_partial_file_is_missing() {
+    let temp = tempfile::tempdir().unwrap();
+    let save_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&save_dir).unwrap();
+    let body = Arc::new(
+        (0..16 * 1024 * 1024)
+            .map(|index| ((index * 5) % 251) as u8)
+            .collect::<Vec<_>>(),
+    );
+    let content = body.clone();
+    let server = MockServer::start(5, move |_, request| ranged_reply(&content, request)).await;
+    let (manager, id) = crate::manager::fixture(temp.path());
+    manager
+        .inner
+        .core
+        .call("settings.set", json!({"downloadSegments": 4}))
+        .await
+        .unwrap();
+    let mut segments = make_segments(body.len() as u64, 4);
+    segments[0].written = segments[0].end - segments[0].start + 1;
+    segments[0].done = true;
+    let mut checkpoint = resume_checkpoint(&id, "missing-partial.bin", Some(body.len() as u64));
+    checkpoint[CHECKPOINT_KEY]["segments"] = Value::Array(
+        segments
+            .iter()
+            .map(|segment| {
+                json!({
+                    "start": segment.start,
+                    "end": segment.end,
+                    "written": segment.written,
+                    "done": segment.done
+                })
+            })
+            .collect(),
+    );
+    checkpoint[CHECKPOINT_KEY]["md5"] = json!(md5_hex(body.as_slice()));
+    prepare_task(&manager, &id, &save_dir, "missing-partial.bin", checkpoint);
+
+    let url = server.url.clone();
+    let size = body.len() as u64;
+    let md5 = md5_hex(body.as_slice());
+    let tel = RunTelemetry::new(1, 4, false);
+    run_download_with_handoff(&manager, &id, &CancellationToken::new(), &tel, move || {
+        let url = url.clone();
+        let md5 = md5.clone();
+        async move { Ok(DownloadHandoff::new(url, Vec::new(), Some(size), Some(md5))) }
+    })
+    .await
+    .unwrap();
+
+    let task = manager.task(&id).unwrap();
+    assert_eq!(std::fs::read(task.local_path.unwrap()).unwrap(), *body);
+    let ranges: Vec<_> = server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|request| request_range(request))
+        .collect();
+    assert_eq!(ranges.len(), 5);
+    assert!(ranges.iter().any(|(start, end)| *start == 0 && *end > 0));
+    server.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn segmented_source_change_resets_progress_and_falls_back_to_one_complete_stream() {
+    let temp = tempfile::tempdir().unwrap();
+    let save_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&save_dir).unwrap();
+    let old_body = Arc::new(vec![b'O'; 16 * 1024 * 1024]);
+    let new_body = Arc::new(vec![b'N'; 16 * 1024 * 1024]);
+    let old_content = old_body.clone();
+    let new_content = new_body.clone();
+    let server = MockServer::start(6, move |index, request| {
+        if index <= 4 {
+            let reply = ranged_reply(&old_content, request);
+            if index == 0 {
+                reply.header("ETag", "\"version-1\"")
+            } else {
+                reply.header("ETag", "\"version-2\"")
+            }
+        } else {
+            Reply::ok(new_content.as_ref().clone()).header("ETag", "\"version-2\"")
+        }
+    })
+    .await;
+    let (manager, id) = crate::manager::fixture(temp.path());
+    manager
+        .inner
+        .core
+        .call("settings.set", json!({"downloadSegments": 4}))
+        .await
+        .unwrap();
+    prepare_task(&manager, &id, &save_dir, "source-changed.bin", json!({}));
+
+    let url = server.url.clone();
+    let size = old_body.len() as u64;
+    let tel = RunTelemetry::new(1, 4, false);
+    run_download_with_handoff(&manager, &id, &CancellationToken::new(), &tel, move || {
+        let url = url.clone();
+        async move { Ok(DownloadHandoff::new(url, Vec::new(), Some(size), None)) }
+    })
+    .await
+    .unwrap();
+
+    let task = manager.task(&id).unwrap();
+    assert_eq!(std::fs::read(task.local_path.unwrap()).unwrap(), *new_body);
+    assert_eq!(server.requests.lock().unwrap().len(), 6);
     server.finish().await;
 }
 
@@ -980,14 +1060,7 @@ async fn segmented_checksum_failure_reassembles_from_a_clean_slate() {
     run_download_with_handoff(&manager, &id, &CancellationToken::new(), &tel, move || {
         let url = url.clone();
         let md5 = md5.clone();
-        async move {
-            Ok(DownloadHandoff {
-                url,
-                headers: Vec::new(),
-                size: Some(size),
-                md5: Some(md5),
-            })
-        }
+        async move { Ok(DownloadHandoff::new(url, Vec::new(), Some(size), Some(md5))) }
     })
     .await
     .unwrap();
@@ -999,7 +1072,7 @@ async fn segmented_checksum_failure_reassembles_from_a_clean_slate() {
 }
 
 #[tokio::test]
-async fn cross_origin_redirect_does_not_forward_the_cookie_snapshot() {
+async fn insecure_download_never_forwards_an_injected_cookie() {
     let target = MockServer::start(1, |_, request| {
         assert!(!request.to_ascii_lowercase().contains("\r\ncookie:"));
         Reply::ok(b"redirected".to_vec())
@@ -1007,7 +1080,7 @@ async fn cross_origin_redirect_does_not_forward_the_cookie_snapshot() {
     .await;
     let redirect_url = target.url.clone();
     let source = MockServer::start(1, move |_, request| {
-        assert!(request.to_ascii_lowercase().contains("\r\ncookie:"));
+        assert!(!request.to_ascii_lowercase().contains("\r\ncookie:"));
         Reply::status(302).header("Location", &redirect_url)
     })
     .await;
@@ -1021,12 +1094,12 @@ async fn cross_origin_redirect_does_not_forward_the_cookie_snapshot() {
     run_download_with_handoff(&manager, &id, &CancellationToken::new(), &tel, move || {
         let url = url.clone();
         async move {
-            Ok(DownloadHandoff {
+            Ok(DownloadHandoff::new(
                 url,
-                headers: vec![("Cookie".into(), "fixture=secret".into())],
-                size: None,
-                md5: None,
-            })
+                vec![("Cookie".into(), "fixture=secret".into())],
+                None,
+                None,
+            ))
         }
     })
     .await

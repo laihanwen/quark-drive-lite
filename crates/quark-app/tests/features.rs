@@ -34,6 +34,18 @@ async fn fresh_profile_has_no_optional_runtime_and_switches_presets() {
         "FEATURE_DISABLED"
     );
     assert_eq!(
+        quark_app::transfer_call(
+            &core,
+            &transfers,
+            "transfer.download",
+            json!({"fids": [], "share": {}}),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "SHARE_DIRECT_UNSUPPORTED"
+    );
+    assert_eq!(
         core.call("archive.preview", json!({"fid":"example"}))
             .await
             .unwrap_err()
