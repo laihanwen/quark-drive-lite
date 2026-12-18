@@ -1684,6 +1684,13 @@ body {
 
 /* Phone-width fallback for embedded web previews; desktop windows stop at 760px. */
 @media (max-width: 740px) {
+  .main,
+  .topbar,
+  .directory-nav,
+  .topbar-tools {
+    min-width: 0;
+    max-width: 100%;
+  }
   .sidebar {
     width: 60px;
     padding: 8px 7px;

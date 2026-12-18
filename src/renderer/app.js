@@ -6906,6 +6906,7 @@
   }
 
   function setView(view) {
+    var viewChanged = state.view !== view;
     if (state.view === 'recycle' && view !== 'recycle') clearExpiry();
     if (state.view === 'files' && view !== 'files') dirPrefetchQueue.length = 0;
     if (view === 'feedback' && !state.settings.serverOptIn) view = 'files';
@@ -6931,6 +6932,11 @@
     if (document.activeElement && document.activeElement.closest) {
       var activeView = document.activeElement.closest('.view');
       if (activeView && activeView.hidden) document.activeElement.blur();
+    }
+    if (viewChanged) {
+      window.scrollTo(0, 0);
+      if (document.documentElement) document.documentElement.scrollLeft = 0;
+      if (document.body) document.body.scrollLeft = 0;
     }
     closeCrumbMenu();
     setTopbarForView();

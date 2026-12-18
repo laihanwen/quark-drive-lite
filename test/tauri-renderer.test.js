@@ -834,9 +834,10 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
         await until('innerWidth === '+width+' && QKUI.state.view === "files"', 'applied viewport '+width);
         const layout = await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {' +
           'const path = document.getElementById("crumbs").getBoundingClientRect();' +
-          'resolve({width:innerWidth,scroll:document.body.scrollWidth,path:path.width,right:path.right,left:path.left});' +
+          'resolve({width:innerWidth,scroll:document.body.scrollWidth,scrollX:window.scrollX,path:path.width,right:path.right,left:path.left});' +
         '})))');
         assert.ok(layout.scroll <= width, 'toolbar fits '+JSON.stringify(layout));
+        assert.equal(layout.scrollX, 0, 'view change leaves the document unscrolled horizontally');
         assert.ok(layout.path >= 60 && layout.left >= 0 && layout.right <= width, 'visible path '+JSON.stringify(layout));
       }
     } finally {
