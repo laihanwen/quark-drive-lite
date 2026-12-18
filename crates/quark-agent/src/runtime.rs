@@ -10,9 +10,7 @@
 
 use crate::chat::{AgentChat, EventCallback};
 use crate::chat_config::ChatConfigManager;
-use crate::config::{
-    read_bridge_credentials, AgentConfigManager, ScopeSnapshot,
-};
+use crate::config::{read_bridge_credentials, AgentConfigManager, ScopeSnapshot};
 use crate::gateway::{AccessSnapshot, AgentGateway, ConfigSource};
 use crate::journal::Journal;
 use crate::plans::PlanStore;
@@ -91,16 +89,24 @@ pub struct ConfigSourceAdapter {
     pub generation: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
-
 impl ConfigSource for ConfigSourceAdapter {
     fn access(&self) -> AccessSnapshot {
-        let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut mgr = self
+            .config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let cfg = mgr.get();
-        AccessSnapshot { enabled: cfg.enabled && !cfg.token.is_empty(), token: cfg.token }
+        AccessSnapshot {
+            enabled: cfg.enabled && !cfg.token.is_empty(),
+            token: cfg.token,
+        }
     }
 
     fn scope(&self) -> ScopeSnapshot {
-        let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut mgr = self
+            .config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         mgr.get().scope()
     }
 
@@ -122,10 +128,8 @@ pub struct AgentRuntime {
     pub chat_config: Arc<ChatConfigManager>,
     /// 工具层宿主的会话 generation 提供者（真实 Core 的 generation）。
     pub generation: Arc<dyn Fn() -> u64 + Send + Sync>,
-    lifecycle:tokio::sync::Mutex<()>,
-
+    lifecycle: tokio::sync::Mutex<()>,
 }
-
 
 impl AgentRuntime {
     pub fn new(
@@ -133,20 +137,16 @@ impl AgentRuntime {
         deps: Arc<dyn HostDeps>,
         generation: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> Result<Arc<Self>, AgentToolError> {
-        let mut mgr = AgentConfigManager::open(&profile_dir)
-            .map_err(|e| AgentToolError::new(AgentError::Internal, format!("无法初始化 Agent 配置：{e}")))?;
+        let mut mgr = AgentConfigManager::open(&profile_dir).map_err(|e| {
+            AgentToolError::new(AgentError::Internal, format!("无法初始化 Agent 配置：{e}"))
+        })?;
         let _ = mgr.get();
         let config = Arc::new(Mutex::new(mgr));
-        let journal = Arc::new(
-            Journal::open(&profile_dir.join("agent"))
-                .map_err(|e| AgentToolError::new(AgentError::Internal, format!("无法初始化操作记录：{e}")))?,
-        );
+        let journal = Arc::new(Journal::open(&profile_dir.join("agent")).map_err(|e| {
+            AgentToolError::new(AgentError::Internal, format!("无法初始化操作记录：{e}"))
+        })?);
         let plans = Arc::new(PlanStore::new());
-        let tools = Arc::new(QuarkTools::new(
-            deps,
-            journal.clone(),
-            plans.clone(),
-        ));
+        let tools = Arc::new(QuarkTools::new(deps, journal.clone(), plans.clone()));
         let source = Arc::new(ConfigSourceAdapter {
             config: config.clone(),
             generation: generation.clone(),
@@ -156,10 +156,9 @@ impl AgentRuntime {
             tools.clone() as Arc<dyn ToolRegistry>,
             journal.clone(),
         ));
-        let chat_config = Arc::new(
-            ChatConfigManager::open(&profile_dir)
-                .map_err(|e| AgentToolError::new(AgentError::Internal, format!("无法初始化对话配置：{e}")))?,
-        );
+        let chat_config = Arc::new(ChatConfigManager::open(&profile_dir).map_err(|e| {
+            AgentToolError::new(AgentError::Internal, format!("无法初始化对话配置：{e}"))
+        })?);
         let chat = Arc::new(AgentChat::new(
             source,
             tools.clone() as Arc<dyn ToolRegistry>,
@@ -176,7 +175,7 @@ impl AgentRuntime {
             chat,
             chat_config,
             generation,
-            lifecycle:tokio::sync::Mutex::new(()),
+            lifecycle: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -188,13 +187,18 @@ impl AgentRuntime {
     }
 
     pub async fn resume_gateway(&self) -> Result<(), AgentToolError> {
-        let _lifecycle=self.lifecycle.lock().await;
+        let _lifecycle = self.lifecycle.lock().await;
         let active = {
-            let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut mgr = self
+                .config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let cfg = mgr.get();
             cfg.enabled && !cfg.token.is_empty()
         };
-        if !active { return Ok(()); }
+        if !active {
+            return Ok(());
+        }
         self.start_gateway().await
     }
 
@@ -202,7 +206,10 @@ impl AgentRuntime {
     pub async fn suspend_gateway(&self) {
         let _lifecycle = self.lifecycle.lock().await;
         self.gateway.stop().await;
-        let mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mgr = self
+            .config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         mgr.remove_bridge_file();
     }
 
@@ -220,7 +227,10 @@ impl AgentRuntime {
 
     async fn start_gateway(&self) -> Result<(), AgentToolError> {
         let endpoint = {
-            let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut mgr = self
+                .config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let (cfg, endpoint) = mgr.activate(
                 |token| resolve_bridge_endpoint(&self.profile_dir, token),
                 crate::journal::now_ms(),
@@ -234,14 +244,20 @@ impl AgentRuntime {
 
     /// 启用：写凭据文件并启动监听。
     pub async fn enable(&self, patch: &Value) -> Result<Value, AgentToolError> {
-        let _lifecycle=self.lifecycle.lock().await;
+        let _lifecycle = self.lifecycle.lock().await;
         if patch.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
-            let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut mgr = self
+                .config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             mgr.update(patch, crate::journal::now_ms())?;
         }
         let started = self.start_gateway().await;
         if let Err(e) = started {
-            let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut mgr = self
+                .config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             // 回滚必须完整：deactivate 只删 bridge.json，新写入的 token 仍在 store 里；
             // rotate_token 回收凭据并回到 Disabled，避免"enabled 但网关未运行"的残留态。
             let _ = mgr.rotate_token(crate::journal::now_ms());
@@ -256,29 +272,40 @@ impl AgentRuntime {
             );
             return Err(e);
         }
-        self.journal.append("config", "", "user", "enabled", &Value::Null, &json!({}));
+        self.journal
+            .append("config", "", "user", "enabled", &Value::Null, &json!({}));
         Ok(self.status())
     }
 
     pub async fn disable(&self) -> Result<Value, AgentToolError> {
-        let _lifecycle=self.lifecycle.lock().await;
+        let _lifecycle = self.lifecycle.lock().await;
         self.gateway.stop().await;
         {
-            let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut mgr = self
+                .config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             mgr.deactivate(crate::journal::now_ms())?;
         }
-        self.journal.append("config", "", "user", "disabled", &Value::Null, &json!({}));
+        self.journal
+            .append("config", "", "user", "disabled", &Value::Null, &json!({}));
         Ok(self.status())
     }
 
     /// 修改授权范围/写入模式（运行中无需重启）。
     pub fn update_scope(&self, patch: &Value) -> Result<Value, AgentToolError> {
         let before = {
-            let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut mgr = self
+                .config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             mgr.get()
         };
         let after = {
-            let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut mgr = self
+                .config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             mgr.update(patch, crate::journal::now_ms())?
         };
         let mut changed_fields: Vec<&'static str> = Vec::new();
@@ -317,7 +344,7 @@ impl AgentRuntime {
 
     /// 重新生成凭据（旧凭据立即失效；运行中的网关重启以应用新端点）。
     pub async fn rotate(&self) -> Result<Value, AgentToolError> {
-        let _lifecycle=self.lifecycle.lock().await;
+        let _lifecycle = self.lifecycle.lock().await;
         let was_running = self
             .gateway
             .status()
@@ -328,7 +355,10 @@ impl AgentRuntime {
             self.gateway.stop().await;
         }
         {
-            let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut mgr = self
+                .config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             mgr.rotate_token(crate::journal::now_ms())?;
         }
         if was_running {
@@ -345,14 +375,24 @@ impl AgentRuntime {
                 return Err(e);
             }
         }
-        self.journal.append("config", "", "user", "token_rotated", &Value::Null, &json!({}));
+        self.journal.append(
+            "config",
+            "",
+            "user",
+            "token_rotated",
+            &Value::Null,
+            &json!({}),
+        );
         Ok(self.status())
     }
 
     /// GUI 展示的完整状态（不含 token）。
     pub fn status(&self) -> Value {
         let cfg = {
-            let mut mgr = self.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut mgr = self
+                .config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             mgr.get()
         };
         let gw = self.gateway.status();
@@ -392,8 +432,10 @@ impl AgentRuntime {
     /// 可复制的 MCP 客户端配置片段。
     /// 桌面客户端不依赖 Node；外部 MCP 客户端使用 Node 运行随应用内置、
     /// 安装到当前资料目录的适配脚本。
-    pub fn mcp_config(&self) -> Result<Value,AgentToolError> {
-        let script=standalone_mcp_script_path(&self.profile_dir).map_err(|e|AgentToolError::new(AgentError::Internal,format!("无法安装MCP适配脚本：{e}")))?;
+    pub fn mcp_config(&self) -> Result<Value, AgentToolError> {
+        let script = standalone_mcp_script_path(&self.profile_dir).map_err(|e| {
+            AgentToolError::new(AgentError::Internal, format!("无法安装MCP适配脚本：{e}"))
+        })?;
         let exe = std::env::current_exe()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
@@ -459,8 +501,14 @@ impl AgentRuntime {
             "chat.test" => self.chat.test_connection_with(Some(&params)).await,
             "chat.models" => self.chat.list_models_with(Some(&params)).await,
             "chat.history" => {
-                let limit = params.get("limit").and_then(|v| v.as_u64()).map(|v| v as usize);
-                let before = params.get("before").and_then(|v| v.as_u64()).map(|v| v as usize);
+                let limit = params
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize);
+                let before = params
+                    .get("before")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize);
                 if before.is_some() || params.get("withMeta") == Some(&json!(true)) {
                     Ok(self.chat.history_page(limit, before))
                 } else {
@@ -477,29 +525,60 @@ impl AgentRuntime {
                 let outcome = self.chat.send(text, event).await?;
                 Ok(outcome.to_json())
             }
-            _ => Err(AgentToolError::new(AgentError::InvalidArg, format!("未知 Agent 方法：{method}"))),
+            _ => Err(AgentToolError::new(
+                AgentError::InvalidArg,
+                format!("未知 Agent 方法：{method}"),
+            )),
         }
     }
 }
 
 /// Embed source at build time and install a content-addressed adapter alongside the profile.
 /// Packaged clients therefore work from any current directory without the source checkout.
-fn standalone_mcp_script_path(profile:&Path)->std::io::Result<PathBuf> {
-    use sha2::{Digest,Sha256};use std::io::Write;
-    let scripts=[("agent-mcp.js",include_str!("../../../tools/agent-mcp.js")),("agent-bridge-client.js",include_str!("../../../tools/agent-bridge-client.js"))];
-    let content=scripts.iter().map(|(_,s)|*s).collect::<String>();
-    let dir=profile.join("agent/adapters").join(format!("{:x}",Sha256::digest(content.as_bytes())));
+fn standalone_mcp_script_path(profile: &Path) -> std::io::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    let scripts = [
+        ("agent-mcp.js", include_str!("../../../tools/agent-mcp.js")),
+        (
+            "agent-bridge-client.js",
+            include_str!("../../../tools/agent-bridge-client.js"),
+        ),
+    ];
+    let content = scripts.iter().map(|(_, s)| *s).collect::<String>();
+    let dir = profile
+        .join("agent/adapters")
+        .join(format!("{:x}", Sha256::digest(content.as_bytes())));
     std::fs::create_dir_all(&dir)?;
-    #[cfg(unix)] {use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(&dir,std::fs::Permissions::from_mode(0o700))?;}
-    for (name,source) in scripts {
-        let path=dir.join(name);
-        if let Ok(meta)=std::fs::symlink_metadata(&path) {
-            if !meta.is_file() || meta.file_type().is_symlink() || std::fs::read(&path)?!=source.as_bytes() {return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"已安装适配脚本被替换"));}
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    for (name, source) in scripts {
+        let path = dir.join(name);
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if !meta.is_file()
+                || meta.file_type().is_symlink()
+                || std::fs::read(&path)? != source.as_bytes()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "已安装适配脚本被替换",
+                ));
+            }
             continue;
         }
-        let mut options=std::fs::OpenOptions::new();options.write(true).create_new(true);
-        #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
-        let mut file=options.open(path)?;file.write_all(source.as_bytes())?;file.sync_all()?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        file.write_all(source.as_bytes())?;
+        file.sync_all()?;
     }
     Ok(dir.join("agent-mcp.js"))
 }
@@ -509,11 +588,17 @@ mod adapter_tests {
     use super::*;
     #[test]
     fn packaged_mcp_adapter_is_self_contained_and_detects_replacement() {
-        let temp=tempfile::tempdir().unwrap();
-        let script=standalone_mcp_script_path(temp.path()).unwrap();
-        assert!(script.is_absolute());assert!(script.parent().unwrap().join("agent-bridge-client.js").is_file());
-        assert_eq!(standalone_mcp_script_path(temp.path()).unwrap(),script);
-        std::fs::write(&script,"modified").unwrap();assert!(standalone_mcp_script_path(temp.path()).is_err());
+        let temp = tempfile::tempdir().unwrap();
+        let script = standalone_mcp_script_path(temp.path()).unwrap();
+        assert!(script.is_absolute());
+        assert!(script
+            .parent()
+            .unwrap()
+            .join("agent-bridge-client.js")
+            .is_file());
+        assert_eq!(standalone_mcp_script_path(temp.path()).unwrap(), script);
+        std::fs::write(&script, "modified").unwrap();
+        assert!(standalone_mcp_script_path(temp.path()).is_err());
     }
 
     #[test]

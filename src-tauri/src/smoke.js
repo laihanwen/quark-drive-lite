@@ -34,6 +34,9 @@
     check(visible ? 'visible interface' : 'visible interface ' + JSON.stringify(layout()), visible);
     const settings = await window.qk.settings.get();
     check('Rust settings command', typeof settings.downloadDir === 'string');
+    check('theme defaults to system appearance', settings.theme === 'system' &&
+      document.documentElement.dataset.themePreference === 'system' &&
+      ['light', 'dark'].includes(document.documentElement.dataset.theme));
     check('AI Beta defaults off', settings.aiBetaEnabled === false);
     check('fresh profile is minimal and optional assets are unloaded', settings.featurePreset === 'minimal' &&
       settings.shareLinksEnabled === false && settings.cloudArchiveEnabled === false &&
@@ -94,6 +97,14 @@
     }
     const appInfo = await window.qk.app.info();
     check('Rust app info command', typeof appInfo?.version === 'string' && appInfo.version.length > 0);
+    const uiReady = await window.qk.hub.uiReady();
+    check('update readiness handshake', uiReady?.ok === true);
+    if (window.qk.platform === 'windows') check('Windows tray initialized', appInfo?.trayAvailable === true);
+    const diagnostics = await window.qk.app.diagnostics();
+    check('WebView process diagnostics contain aggregates only', diagnostics?.webviewMemory &&
+      typeof diagnostics.webviewMemory.supported === 'boolean' &&
+      typeof diagnostics.webviewMemory.count === 'number' && diagnostics.lifecycle &&
+      !JSON.stringify(diagnostics).includes('profile'));
     if (window.qk.platform === 'linux') {
       linuxRuntime = appInfo.linuxRuntime;
       check('Linux runtime reports an active display backend', ['X11', 'Wayland'].includes(linuxRuntime?.display));
@@ -104,9 +115,9 @@
     let consentError;
     try { await window.qk.settings.set({telemetryOptIn:true}); } catch (error) { consentError = error.code; }
     check('generic settings cannot bypass the author server consent', !!consentError && (await window.qk.settings.get()).telemetryOptIn === false);
-    const changed = await window.qk.settings.set({theme: 'dark', downloadParallel: 48, askDownloadDir: true});
-    check('Rust settings persist relaxed limits', changed.theme === 'dark' && changed.downloadParallel === 48 && changed.askDownloadDir === true && (await window.qk.settings.get()).downloadParallel === 48);
-    await window.qk.settings.set({theme: settings.theme, downloadParallel: settings.downloadParallel, askDownloadDir: settings.askDownloadDir});
+    const changed = await window.qk.settings.set({theme: 'dark', downloadConcurrency: 7, downloadSegments: 4, askDownloadDir: true, closeAction: 'tray'});
+    check('Rust settings persist transfer concurrency', changed.theme === 'dark' && changed.downloadConcurrency === 7 && changed.downloadSegments === 4 && changed.closeAction === 'tray' && changed.askDownloadDir === true && (await window.qk.settings.get()).downloadSegments === 4);
+    await window.qk.settings.set({theme: settings.theme, downloadConcurrency: settings.downloadConcurrency, downloadSegments: settings.downloadSegments, askDownloadDir: settings.askDownloadDir, closeAction: settings.closeAction});
     const auth = await window.qk.auth.status();
     check('Rust auth status', typeof auth.loggedIn === 'boolean');
     const tasks = await window.qk.transfer.list();
@@ -114,8 +125,14 @@
     let code; try { await window.qk.fs.list({pdirFid:'0'}); } catch (e) { code = e.code; }
     check('NEED_LOGIN error bridge', auth.loggedIn || code === 'NEED_LOGIN');
     document.querySelector('[data-view="settings"]').click();
-    check('dedicated feature panel', document.querySelectorAll('#view-features input[role=switch]').length === 25 && !document.querySelector('#view-settings #feature-management'));
+    check('dedicated feature panel', document.querySelectorAll('#view-features input[role=switch]').length === 24 && !document.querySelector('#view-settings #feature-management'));
     check('settings view', !document.querySelector('#view-settings').hidden);
+    check('settings center uses section navigation', document.querySelectorAll('#settings-nav-list [data-settings-section]').length === 5 &&
+      document.querySelectorAll('#view-settings [data-settings-panel]').length === 5 &&
+      document.querySelectorAll('#view-settings [data-settings-panel]:not([hidden])').length === 1 &&
+      !document.querySelector('#view-settings .settings-jumps') && !document.getElementById('btn-copy-qq'));
+    document.querySelector('#settings-tab-transfer').click();
+    check('background release and segmented settings are available', !!document.getElementById('set-release-webview') && !!document.getElementById('set-down-segments') && ['ask', 'tray', 'quit'].includes(document.getElementById('set-close-action')?.value));
     document.querySelector('[data-view="transfers"]').click();
     check('transfers view', !document.querySelector('#view-transfers').hidden);
     let aiDisabled;

@@ -7,9 +7,7 @@
 //! - 桥接凭据另存明文文件 `<profile>/agent/bridge.json`（0600）：外部 MCP 适配器是
 //!   独立进程，必须以文件形态读到端点与 token；禁用接入时立即删除。
 
-use crate::policy::{
-    generate_token, AgentError, AgentToolError,
-};
+use crate::policy::{generate_token, AgentError, AgentToolError};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -88,14 +86,26 @@ impl AgentConfig {
         if WRITE_MODES.contains(&wm) {
             c.write_mode = wm.to_string();
         }
-        c.allow_delete = v.get("allowDelete").and_then(|x| x.as_bool()).unwrap_or(false);
+        c.allow_delete = v
+            .get("allowDelete")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
         if let Some(arr) = v.get("remoteRoots").and_then(|x| x.as_array()) {
             for item in arr {
-                let fid = item.get("fid").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                let fid = item
+                    .get("fid")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
                 if fid.is_empty() {
                     continue;
                 }
-                let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let name = item
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 if !c.remote_roots.iter().any(|(f, _)| *f == fid) {
                     c.remote_roots.push((fid, name));
                 }
@@ -103,7 +113,11 @@ impl AgentConfig {
         }
         for key in ["localReadRoots", "localWriteRoots"] {
             if let Some(arr) = v.get(key).and_then(|x| x.as_array()) {
-                let target = if key == "localReadRoots" { &mut c.local_read_roots } else { &mut c.local_write_roots };
+                let target = if key == "localReadRoots" {
+                    &mut c.local_read_roots
+                } else {
+                    &mut c.local_write_roots
+                };
                 for item in arr {
                     if let Some(s) = item.as_str() {
                         let p = PathBuf::from(s.trim());
@@ -158,7 +172,11 @@ impl AgentConfig {
 // QCK2 兼容加密存储（access.bin / access.key）
 // ---------------------------------------------------------------------------
 
-pub(crate) fn encrypt_to_file(key: &[u8; 32], path: &Path, plaintext: &Value) -> std::io::Result<()> {
+pub(crate) fn encrypt_to_file(
+    key: &[u8; 32],
+    path: &Path,
+    plaintext: &Value,
+) -> std::io::Result<()> {
     use aes_gcm::aead::{Aead, KeyInit, Payload};
     use aes_gcm::{Aes256Gcm, Nonce};
     let cipher = Aes256Gcm::new(key.into());
@@ -168,7 +186,10 @@ pub(crate) fn encrypt_to_file(key: &[u8; 32], path: &Path, plaintext: &Value) ->
     let ct = cipher
         .encrypt(
             Nonce::from_slice(&nonce_bytes),
-            Payload { msg: plaintext.to_string().as_bytes(), aad },
+            Payload {
+                msg: plaintext.to_string().as_bytes(),
+                aad,
+            },
         )
         .map_err(|_| std::io::Error::other("encrypt failed"))?;
     let mut buf = Vec::with_capacity(4 + 4 + 12 + 16 + ct.len());
@@ -179,56 +200,111 @@ pub(crate) fn encrypt_to_file(key: &[u8; 32], path: &Path, plaintext: &Value) ->
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp=path.with_extension(format!("{}.tmp",uuid::Uuid::new_v4()));
-    let result=(||{
-        let mut options=std::fs::OpenOptions::new();options.write(true).create_new(true);
-        #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
-        let mut file=options.open(&tmp)?;file.write_all(&buf)?;file.sync_all()?;
-        std::fs::rename(&tmp,path)?;
-        #[cfg(unix)] if let Some(parent)=path.parent(){std::fs::File::open(parent)?.sync_all()?;}
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(&buf)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
         Ok(())
     })();
-    let _=std::fs::remove_file(tmp);result
+    let _ = std::fs::remove_file(tmp);
+    result
 }
 
 pub(crate) fn decrypt_from_file(key: &[u8; 32], path: &Path) -> std::io::Result<Value> {
     use aes_gcm::aead::{Aead, KeyInit, Payload};
     use aes_gcm::{Aes256Gcm, Nonce};
-    let meta=std::fs::symlink_metadata(path)?;
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.len()>1024*1024{return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"invalid encrypted config file"));}
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 1024 * 1024 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid encrypted config file",
+        ));
+    }
     let buf = std::fs::read(path)?;
-    if buf.len() < 4 + 4 + 12 + 16 || &buf[0..4] != b"QCK2" || buf[4..8]!=1u32.to_be_bytes() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad magic"));
+    if buf.len() < 4 + 4 + 12 + 16 || &buf[0..4] != b"QCK2" || buf[4..8] != 1u32.to_be_bytes() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "bad magic",
+        ));
     }
     let nonce = Nonce::from_slice(&buf[8..20]);
     let cipher = Aes256Gcm::new(key.into());
     let pt = cipher
-        .decrypt(nonce, Payload { msg: &buf[20..], aad: b"QCK2" })
+        .decrypt(
+            nonce,
+            Payload {
+                msg: &buf[20..],
+                aad: b"QCK2",
+            },
+        )
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "decrypt failed"))?;
-    serde_json::from_slice(&pt).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad json"))
+    serde_json::from_slice(&pt)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad json"))
 }
 
-pub(crate) fn read_key(path:&Path)->std::io::Result<[u8;32]> {
-        let meta=std::fs::symlink_metadata(path)?;
-        if !meta.is_file() || meta.file_type().is_symlink() || meta.len()!=32{return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"invalid existing config key; original retained"));}
-        std::fs::read(path)?.try_into().map_err(|_|std::io::Error::new(std::io::ErrorKind::InvalidData,"invalid key length"))
+pub(crate) fn read_key(path: &Path) -> std::io::Result<[u8; 32]> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() != 32 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid existing config key; original retained",
+        ));
     }
+    std::fs::read(path)?
+        .try_into()
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid key length"))
+}
 
-pub(crate) fn load_or_create_key(path:&Path)->std::io::Result<[u8;32]> {
-    match read_key(path){Ok(k)=>return Ok(k),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e)}
-    let mut key=[0u8;32];rand::RngCore::fill_bytes(&mut rand::rngs::OsRng,&mut key);
-    if let Some(parent)=path.parent(){std::fs::create_dir_all(parent)?;}
-    let tmp=path.with_extension(format!("{}.tmp",uuid::Uuid::new_v4()));
-    let result=(||{
-        let mut options=std::fs::OpenOptions::new();options.write(true).create_new(true);
-        #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
-        let mut file=options.open(&tmp)?;file.write_all(&key)?;file.sync_all()?;
-        match std::fs::hard_link(&tmp,path){Ok(())=>{},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e)}
-        #[cfg(unix)] if let Some(parent)=path.parent(){std::fs::File::open(parent)?.sync_all()?;}
+pub(crate) fn load_or_create_key(path: &Path) -> std::io::Result<[u8; 32]> {
+    match read_key(path) {
+        Ok(k) => return Ok(k),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut key = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut key);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(&key)?;
+        file.sync_all()?;
+        match std::fs::hard_link(&tmp, path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
         // Another concurrent creator may have won: always return the persisted key.
         read_key(path)
     })();
-    let _=std::fs::remove_file(tmp);result
+    let _ = std::fs::remove_file(tmp);
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -272,7 +348,9 @@ impl AgentConfigManager {
         let cfg = (|| -> std::io::Result<AgentConfig> {
             let key = read_key(&self.key_path)?;
             let v = decrypt_from_file(&key, &self.access_path)?;
-            Ok(AgentConfig::from_json(v.get("data").unwrap_or(&Value::Null)))
+            Ok(AgentConfig::from_json(
+                v.get("data").unwrap_or(&Value::Null),
+            ))
         })()
         .unwrap_or_default();
         self.cache = Some(cfg.clone());
@@ -280,12 +358,27 @@ impl AgentConfigManager {
     }
 
     fn save(&mut self, cfg: &AgentConfig) -> Result<(), AgentToolError> {
-        let key = if self.access_path.exists(){
-            let key=read_key(&self.key_path).map_err(|_|AgentToolError::new(AgentError::Internal,"Agent密钥不可读或损坏，原文件已保留"))?;
-            decrypt_from_file(&key,&self.access_path).map_err(|_|AgentToolError::new(AgentError::Internal,"Agent配置损坏，拒绝覆盖原文件"))?;key
-        }else{load_or_create_key(&self.key_path).map_err(|e|AgentToolError::new(AgentError::Internal,format!("无法写入Agent配置：{e}")))?};
-        encrypt_to_file(&key, &self.access_path, &json!({ "v": 2, "data": cfg.to_json() }))
-            .map_err(|e| AgentToolError::new(AgentError::Internal, format!("无法写入 Agent 配置：{e}")))?;
+        let key = if self.access_path.exists() {
+            let key = read_key(&self.key_path).map_err(|_| {
+                AgentToolError::new(AgentError::Internal, "Agent密钥不可读或损坏，原文件已保留")
+            })?;
+            decrypt_from_file(&key, &self.access_path).map_err(|_| {
+                AgentToolError::new(AgentError::Internal, "Agent配置损坏，拒绝覆盖原文件")
+            })?;
+            key
+        } else {
+            load_or_create_key(&self.key_path).map_err(|e| {
+                AgentToolError::new(AgentError::Internal, format!("无法写入Agent配置：{e}"))
+            })?
+        };
+        encrypt_to_file(
+            &key,
+            &self.access_path,
+            &json!({ "v": 2, "data": cfg.to_json() }),
+        )
+        .map_err(|e| {
+            AgentToolError::new(AgentError::Internal, format!("无法写入 Agent 配置：{e}"))
+        })?;
         self.cache = Some(cfg.clone());
         Ok(())
     }
@@ -304,7 +397,10 @@ impl AgentConfigManager {
         }
         if let Some(wm) = patch.get("writeMode").and_then(|v| v.as_str()) {
             if !WRITE_MODES.contains(&wm) {
-                return Err(AgentToolError::new(AgentError::InvalidArg, "写入模式只能是 read-only 或 scoped-write"));
+                return Err(AgentToolError::new(
+                    AgentError::InvalidArg,
+                    "写入模式只能是 read-only 或 scoped-write",
+                ));
             }
             cur.write_mode = wm.to_string();
             if wm == "read-only" {
@@ -314,7 +410,11 @@ impl AgentConfigManager {
         }
         if let Some(v) = patch.get("allowDelete") {
             if let Some(b) = v.as_bool() {
-                cur.allow_delete = if cur.write_mode == "scoped-write" { b } else { false };
+                cur.allow_delete = if cur.write_mode == "scoped-write" {
+                    b
+                } else {
+                    false
+                };
             }
         }
         if let Some(v) = patch.get("remoteRoots") {
@@ -340,12 +440,21 @@ impl AgentConfigManager {
                 let mut next_roots: Vec<PathBuf> = Vec::new();
                 for item in arr {
                     let s = item.as_str().ok_or_else(|| {
-                        AgentToolError::new(AgentError::InvalidArg, format!("{key} 中的路径必须是字符串"))
+                        AgentToolError::new(
+                            AgentError::InvalidArg,
+                            format!("{key} 中的路径必须是字符串"),
+                        )
                     })?;
                     let trimmed = s.trim();
                     let p = PathBuf::from(trimmed);
-                    let has_parent_dir = p.components().any(|c| matches!(c, std::path::Component::ParentDir));
-                    if trimmed.is_empty() || trimmed.contains('\0') || !p.is_absolute() || has_parent_dir {
+                    let has_parent_dir = p
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir));
+                    if trimmed.is_empty()
+                        || trimmed.contains('\0')
+                        || !p.is_absolute()
+                        || has_parent_dir
+                    {
                         return Err(AgentToolError::new(
                             AgentError::InvalidArg,
                             format!("本地授权目录必须是绝对路径且不能包含 ..：{trimmed}"),
@@ -384,7 +493,11 @@ impl AgentConfigManager {
     }
 
     /// 启用并落地 bridge.json（0600 原子写），返回端点。
-    pub fn activate(&mut self, endpoint_factory: impl FnOnce(&str) -> String, now_ms: i64) -> Result<(AgentConfig, String), AgentToolError> {
+    pub fn activate(
+        &mut self,
+        endpoint_factory: impl FnOnce(&str) -> String,
+        now_ms: i64,
+    ) -> Result<(AgentConfig, String), AgentToolError> {
         let mut cur = self.load();
         if cur.token.is_empty() {
             cur.token = generate_token();
@@ -507,14 +620,23 @@ pub fn normalize_remote_root_entries(value: &Value) -> Vec<(String, String)> {
     for item in arr {
         let fid = match &item {
             Value::String(s) => s.trim().to_string(),
-            Value::Object(o) => o.get("fid").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+            Value::Object(o) => o
+                .get("fid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string(),
             _ => continue,
         };
         if fid.is_empty() {
             continue;
         }
         let name = match &item {
-            Value::Object(o) => o.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            Value::Object(o) => o
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
             _ => String::new(),
         };
         if !out.iter().any(|(f, _)| *f == fid) {
@@ -538,12 +660,27 @@ pub fn read_bridge_credentials(profile_dir: &Path) -> Result<(String, String), A
             AgentToolError::new(AgentError::Internal, format!("无法读取凭据文件：{e}"))
         }
     })?;
-    let parsed: Value = serde_json::from_str(&raw)
-        .map_err(|_| AgentToolError::new(AgentError::Internal, "Agent 桥接凭据文件已损坏，请在客户端重新生成"))?;
-    let endpoint = parsed.get("endpoint").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let token = parsed.get("token").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let parsed: Value = serde_json::from_str(&raw).map_err(|_| {
+        AgentToolError::new(
+            AgentError::Internal,
+            "Agent 桥接凭据文件已损坏，请在客户端重新生成",
+        )
+    })?;
+    let endpoint = parsed
+        .get("endpoint")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let token = parsed
+        .get("token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     if endpoint.is_empty() || token.is_empty() {
-        return Err(AgentToolError::new(AgentError::Internal, "Agent 桥接凭据不完整，请在客户端重新生成"));
+        return Err(AgentToolError::new(
+            AgentError::Internal,
+            "Agent 桥接凭据不完整，请在客户端重新生成",
+        ));
     }
     Ok((endpoint, token))
 }
@@ -584,7 +721,9 @@ mod tests {
         let again = mgr2.get();
         assert_eq!(again, cfg);
         // 非法 writeMode 拒绝
-        let err = mgr2.update(&serde_json::json!({"writeMode": "yolo"}), 1100).unwrap_err();
+        let err = mgr2
+            .update(&serde_json::json!({"writeMode": "yolo"}), 1100)
+            .unwrap_err();
         assert_eq!(err.code, AgentError::InvalidArg);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -606,7 +745,9 @@ mod tests {
         assert_ne!(rotated.token, cfg.token);
         let err = read_bridge_credentials(&dir).unwrap_err();
         assert_eq!(err.code, AgentError::Disabled);
-        let (_, _ep2) = mgr.activate(|t| format!("/tmp/qk-agent-test2-{t}.sock"), 2150).unwrap();
+        let (_, _ep2) = mgr
+            .activate(|t| format!("/tmp/qk-agent-test2-{t}.sock"), 2150)
+            .unwrap();
         let (_, tok4) = read_bridge_credentials(&dir).unwrap();
         assert_ne!(tok4, cfg.token);
         // deactivate：凭据文件删除
@@ -635,19 +776,34 @@ mod tests {
     }
     #[test]
     fn key_creation_is_atomic_and_corruption_does_not_replace_existing_material() {
-        let temp=tempfile::tempdir().unwrap();let path=std::sync::Arc::new(temp.path().join("key"));
-        let handles:Vec<_>=(0..16).map(|_|{let path=path.clone();std::thread::spawn(move||load_or_create_key(&path).unwrap())}).collect();
-        let keys:Vec<_>=handles.into_iter().map(|h|h.join().unwrap()).collect();assert!(keys.iter().all(|k|k==&keys[0]));
-        std::fs::write(&*path,b"damaged").unwrap();assert!(load_or_create_key(&path).is_err());assert_eq!(std::fs::read(&*path).unwrap(),b"damaged");
+        let temp = tempfile::tempdir().unwrap();
+        let path = std::sync::Arc::new(temp.path().join("key"));
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || load_or_create_key(&path).unwrap())
+            })
+            .collect();
+        let keys: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(keys.iter().all(|k| k == &keys[0]));
+        std::fs::write(&*path, b"damaged").unwrap();
+        assert!(load_or_create_key(&path).is_err());
+        assert_eq!(std::fs::read(&*path).unwrap(), b"damaged");
     }
 
     #[test]
     fn corrupt_existing_access_config_is_never_overwritten_by_a_partial_patch() {
-        let temp=tempfile::tempdir().unwrap();let mut manager=AgentConfigManager::open(temp.path()).unwrap();
-        manager.update(&json!({"writeMode":"read-only"}),1).unwrap();
-        std::fs::write(manager.dir().join("access.bin"),b"damaged").unwrap();
-        assert!(manager.update(&json!({"enabled":true}),2).is_err());
-        assert_eq!(std::fs::read(manager.dir().join("access.bin")).unwrap(),b"damaged");
+        let temp = tempfile::tempdir().unwrap();
+        let mut manager = AgentConfigManager::open(temp.path()).unwrap();
+        manager
+            .update(&json!({"writeMode":"read-only"}), 1)
+            .unwrap();
+        std::fs::write(manager.dir().join("access.bin"), b"damaged").unwrap();
+        assert!(manager.update(&json!({"enabled":true}), 2).is_err());
+        assert_eq!(
+            std::fs::read(manager.dir().join("access.bin")).unwrap(),
+            b"damaged"
+        );
     }
 
     #[test]
@@ -659,15 +815,19 @@ mod tests {
         assert!(!c0.allow_delete);
         // 切可写并开启 allowDelete
         let c1 = mgr
-            .update(&json!({"writeMode": "scoped-write", "allowDelete": true}), 2)
+            .update(
+                &json!({"writeMode": "scoped-write", "allowDelete": true}),
+                2,
+            )
             .unwrap();
         assert!(c1.allow_delete);
         // 切回只读：同步重置 allow_delete = false（最小惊喜原则）
         let c2 = mgr.update(&json!({"writeMode": "read-only"}), 3).unwrap();
         assert!(!c2.allow_delete);
         // 再次切回可写不会悄悄复活删除权限
-        let c3 = mgr.update(&json!({"writeMode": "scoped-write"}), 4).unwrap();
+        let c3 = mgr
+            .update(&json!({"writeMode": "scoped-write"}), 4)
+            .unwrap();
         assert!(!c3.allow_delete);
     }
-
 }

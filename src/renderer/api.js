@@ -235,6 +235,8 @@
 
     app: {
       quit: expose('app', 'quit'),
+      closeChoice: expose('app', 'closeChoice'),
+      diagnostics: expose('app', 'diagnostics', { silent: true, fallback: null }),
       info: expose('app', 'info', { silent: true, fallback: null }),
       profileInfo: expose('app', 'profileInfo'),
       scheduleProfileMove: expose('app', 'scheduleProfileMove'),
@@ -243,6 +245,9 @@
       unarchiveProgress: expose('app', 'unarchiveProgress', { silent: true, fallback: null }),
       onOpenView: function (cb) {
         return subscribe([['app', 'onOpenView'], ['on', 'qk:open-view']], cb);
+      },
+      onCloseRequested: function (cb) {
+        return subscribe([['app', 'onCloseRequested'], ['on', 'qk:close-requested']], cb);
       },
       onSettingsSync: function (cb) {
         return subscribe([['app', 'onSettingsSync'], ['on', 'qk:settings-sync']], cb);
@@ -695,10 +700,11 @@
       askDownloadDir: false,
       uploadConcurrency: 2,
       downloadConcurrency: 2,
-      downloadParallel: 16,
-      downloadStrategy: 'auto',
+      downloadSegments: 1,
+      releaseWebViewInBackground: false,
+      closeAction: 'ask',
       uploadPartConcurrency: 3,
-      theme: 'light',
+      theme: 'system',
       aiBetaEnabled: false,
       serverOptIn: false,
       serverPrompted: true,

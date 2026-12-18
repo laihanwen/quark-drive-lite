@@ -4,256 +4,176 @@
 
 # 夸克网盘极简版 · Quark Drive Lite
 
-**极致轻量、高速直连、干净克制的夸克网盘跨平台客户端**  
-基于 **Tauri 2 + Rust** 原生内核 · Windows / macOS / Linux 桌面 + Linux 无桌面 Web 端
+**基于 Tauri 2 与 Rust 的轻量夸克网盘客户端，独立维护分支**<br>
+聚焦原生传输、Windows 桌面可靠性、资源占用与可重复验证
 
-[![Stable](https://img.shields.io/badge/正式版-v1.4.1-2F66F6?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest)
-[![Beta](https://img.shields.io/badge/公测版-v1.5.0--beta.7%20功能管理与在线预览-f59e0b?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.7)
-[![Platform](https://img.shields.io/badge/支持平台-Win%20x64%20%7C%20macOS%20arm64%2Fx64%20%7C%20Linux%20%26%20Web-0ea5e9?style=flat-square)](https://github.com/xiaodianshiuwu/quark-drive-lite/releases)
-[![Stack](https://img.shields.io/badge/架构-Tauri%202%20%2B%20Rust-f97316?style=flat-square)](#%EF%B8%8F-核心架构与隐私承诺)
-[![Privacy](https://img.shields.io/badge/正式版默认-严格零外传-10b981?style=flat-square)](#%EF%B8%8F-核心架构与隐私承诺)
-[![QQ Group](https://img.shields.io/badge/QQ交流群-1054152586-12B7F5?style=flat-square)](#-交流群与反馈)
+[![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square&logo=tauri&logoColor=white)](https://v2.tauri.app/)
+[![Rust](https://img.shields.io/badge/Core-Rust-orange?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
+[![Platforms](https://img.shields.io/badge/Targets-Windows%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square)](docs/PLATFORM_SUPPORT.md)
 [![License](https://img.shields.io/badge/License-AGPL--3.0--only-2563eb?style=flat-square)](LICENSE)
 
-[**下载正式版 (v1.4.1)**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) · [**抢先体验公测版 (v1.5.0-beta.7)**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.7) · [**版本通道怎么选**](#-版本通道怎么选) · [**界面预览**](#-界面预览) · [**30 秒上手**](#-30-秒快速上手) · [**更新日志**](CHANGELOG.md)
+[项目定位](#项目定位) · [核心能力](#核心能力) · [界面预览](#界面预览) · [构建](#从源码构建) · [架构](#架构概览) · [文档](#文档导航) · [参与贡献](CONTRIBUTING.md)
 
 </div>
 
 ---
 
-> ### 📄 授权与源码说明 / Licensing & Source Access
+> [!IMPORTANT]
+> 本项目是 [`xiaodianshiuwu/quark-drive-lite`](https://github.com/xiaodianshiuwu/quark-drive-lite) 的独立开发分支，不是夸克网盘官方客户端，也不代表上游项目或其预编译发行版的官方立场。
 >
-> **项目核心自研引擎采用独立专有授权，不在公开仓库中直接提供源码。如有实际学习、研究或开发需求，欢迎联系项目作者申请源码访问。除核心自研引擎及原有私有组件外，其余项目自有代码均采用 AGPL-3.0-only 公开。**
->
-> **The project's in-house core engines are proprietary and are not directly included in the public source repository. Developers with genuine learning, research, or development needs are welcome to contact the author to request source access. All other project-owned code, except existing proprietary components, is publicly licensed under AGPL-3.0-only.**
->
-> 完整组件边界、官方预编译完整发行版授权及第三方依赖清单请参阅：[**`LICENSING.md`**](LICENSING.md) · [**`LICENSE`**](LICENSE) · [**`THIRD_PARTY_LICENSES.md`**](THIRD_PARTY_LICENSES.md)
+> 当前分支移除了 Motrix、Aria2 和原有专有传输引擎依赖：个人网盘下载由公开 Rust 代码直接执行，上传基于仓库内构建的 `libquarkpan`。本分支尚未发布签名安装包；需要现成稳定版时，请前往上游发布页并确认其许可范围。
 
----
+## 项目定位
 
-### Beta.7 快速上手
+Quark Drive Lite 以系统 WebView 代替 Electron，并把文件浏览、传输调度、会话存储和桌面集成集中在一个较小的 Rust/Tauri 工程中。本分支重点解决三个问题：
 
-新资料默认使用**极简预设和普通下载**。在侧栏「功能管理」可选极简、标准、高级或自定义，也可以搜索文件扩展名，按需启用播放、预览等功能。预设不会代为开启快传或登录保活。
+- **可公开构建**：公开源码即可构建下载、上传、文件管理和桌面功能，不依赖闭源传输引擎或外部下载器。
+- **传输可靠**：下载支持 Range 续传、完整 MD5、响应校验和同名文件保护；上传支持哈希预检、分片检查点与 Cookie 轮换。
+- **桌面可维护**：补齐 Windows 托盘、单实例、系统关机安全退出、后台 WebView 释放、MSVC 构建和专项回归测试。
 
-带传输引擎的本地构建无需安装官方桌面端。登录网盘后，开启「快传优先」即可共用现有登录。新建的个人网盘下载会先发给自己，留下快传记录。服务拒绝时会尝试普通下载。分享直下始终使用普通通道。换号后请重新选择通道。
+项目不提供登录绕过、设备校验绕过、付费权益绕过或额度的非授权获取。使用时应仅操作本人拥有或已获授权的账号与数据。
 
-公测包固定启用脱敏运行、错误和传输诊断。源码构建与组合构建的区别见 [组件与许可](LICENSING.md)，完整功能详见[产品说明](docs/PRODUCT.md)。
+## 核心能力
 
-## 🚦 版本通道怎么选
-
-| 通道 | 当前版本 | 适用人群 | 下载渠道与核心差异 |
-|---|---|---|---|
-| **🚀 正式版（Stable）** | **`v1.4.1`** | 追求长期稳定、纯本地可控隐私的日常用户 | 默认**完全关闭作者服务器连接**（零后台遥测）；内置外链导入、免转存直连、整文件夹无上限直传与 `<2 MiB` 小文件 8× 并发快车道。[**前往 Latest**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest) |
-| **⚡ 公测版（Public Beta）** | **`v1.5.0-beta.7`** | 需要模块开关、在线播放和快传的用户 | [下载 Beta.7](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.7) · 新资料默认极简，快传需主动开启。公测包固定启用脱敏诊断。 |
-
----
-
-## 🌟 核心功能
-
-告别臃肿客户端、广告弹窗与后台驻留进程。基于 **Tauri 2 + Rust** 原生内核打造的极简高效云盘工作台：
-
-| 核心模块 | 能力与实际体验 |
+| 模块 | 当前能力 |
 |---|---|
-| **功能管理与在线预览** | 选择极简、标准、高级或自定义。双击文件可开启对应预览。视频在线播放可按账号权益选择画质，支持续播、连播、倍速及 SRT / VTT 字幕。 |
-| **快传优先** | 网盘与快传共用登录。默认普通下载，开启快传后会在「发给自己」留下记录。传输列表显示实际通道及回退原因。 |
-| **扫码与体验券** | 应用内显示二维码，扫码后在手机上确认。体验券由用户主动选择，提示中显示实际可用的加速信息。 |
-| **传输与任务恢复** | 支持断点续传和批量暂停、恢复、重试。切换账号会取消旧的待确认操作与上传选择。 |
-| **🌐 顶栏外链导入 · 剪贴板识别 · 免转存直下** | 顶部一键「**导入外链**」（`⌘⇧V` / `Ctrl+Shift+V`），剪贴板本地安全识别夸克口令（绝不上传原文）；支持面包屑钻取子目录、**保存到网盘**或**免转存直接下载整目录**（自动保留多级文件夹层级）。 |
-| **🚀 整文件夹直传 & 海量小文件优化** | 支持数万级文件整文件夹选取或拖入递归直传（同层并发建树、逐层流式开传、独立轻量断点）；内置 `<2 MiB` 小文件 8× 独立并发快车道、批量取链短效缓存、`0 字节` 本地直出及千级队列节流流畅渲染。 |
-| **👤 88VIP 精准识别 · 云工具 · 无桌面 Web** | 精准渲染昵称、HTTPS 内联头像与 `88VIP` / `SVIP` 会员标识；内置**压缩包云解压**、**网盘空间分类明细**、**历史版本恢复**与**独立回收站**；同步提供 Windows / macOS / Linux 桌面安装包及 Linux x64/ARM64 无桌面 `quark-web` 服务。 |
+| 文件管理 | 分页浏览、面包屑、前进后退、搜索、筛选排序、网格/列表视图、新建、重命名、移动、复制、回收站与属性检查 |
+| 原生下载 | 单文件 Range 续传、ETag/大小/Content-Range 校验、服务端 MD5 校验、磁盘余量检查、重试退避、限速、任务暂停/取消/恢复 |
+| 智能分片 | 默认单连接；支持 2–4 路分片和实测自动分档，受全局 16 连接、单主机 8 连接预算约束，慢分片自动冷却回退 |
+| 原生上传 | 基于 `libquarkpan` 的秒传、分片上传、本地文件指纹校验、durable checkpoint、动态 Cookie 与共享 HTTP 客户端；默认顺序上传 |
+| 分享导入 | 本地解析夸克分享链接与提取码，可浏览目录并保存到个人网盘；不提供绕过服务端限制的分享直下 |
+| 在线预览 | 按需启用音视频、图片、文本和文档预览；视频使用系统 WebView 与本地重写的受支持 HLS 列表 |
+| 云工具 | 云解压、空间占用分析、历史版本、回收站、全盘分类和常用文件夹等可选模块 |
+| 桌面体验 | 跟随系统主题、键盘操作、通知中心、关闭到托盘、记住关闭选择、可选后台销毁 WebView，以及恢复目录快照 |
+| Windows 加固 | 单实例激活、Explorer 托盘重建、系统注销/关机时分阶段暂停并落盘、WebView2 进程级诊断、NSIS/便携版打包脚本 |
 
----
+功能入口位于侧栏 **功能管理**。新资料默认使用“极简”预设，可切换标准、高级或自定义；关闭入口会停止新增相关请求，不删除用户文件。
 
-## 📸 界面预览
+## 传输实现边界
 
-### Beta.7 功能管理与双击预览提示
+- **下载**：`crates/quark-transfer/src/download.rs`，由 Rust 进程直接发起请求、写入任务自有 `.qdlpart` 文件并完成校验后无覆盖发布。
+- **上传**：`crates/quark-transfer/src/upload.rs` 与 `vendor/libquarkpan/`，要求 `GPL-3.0-only` 上游源码和许可文件随分发保留。
+- **调度与恢复**：`crates/quark-transfer/src/manager/` 分为 `queue`、`scan`、`task_control`、`persistence`，与网络协议实现分离。
+- **默认安全值**：单文件下载默认单连接，上传默认顺序；两路上传仅保留在显式实验入口，等待专用账号的真实协议验收。
+- **网络变化**：下载与上传都会在睡眠唤醒、接口或代理变化后重建客户端并重新取链/检查会话。
+- **凭据**：Cookie、签名下载地址和请求头不写入任务队列、检查点、遥测或日志。
 
-| 在功能管理中搜索快传 | 双击视频后按需启用播放 |
+## 界面预览
+
+> 以下截图使用合成演示数据，实际入口和样式以当前构建为准。
+
+| 浅色工作台 | 深色工作台 |
 |---|---|
-| ![快传优先开关](docs/assets/modules-fast.png) | ![双击预览提示](docs/assets/modules-preview.png) |
+| ![浅色文件工作台](docs/assets/workspace-light.png) | ![深色文件工作台](docs/assets/workspace-dark.png) |
 
-以上使用演示数据。下方为经典界面的早期截图，入口以当前版本为准。
-
-### 浅色 / 深色双工作台 · 文件夹真实大小 + 增强详情侧栏 + 实时传输胶囊
-
-<table>
-  <tr>
-    <td width="50%">
-      <img src="docs/assets/workspace-light.png" alt="浅色模式文件工作台与详情侧栏" />
-      <div align="center"><sub>浅色工作台 · 顶栏「导入外链」、88VIP 资料卡、文件夹自动统计 & 详情抽屉</sub></div>
-    </td>
-    <td width="50%">
-      <img src="docs/assets/workspace-dark.png" alt="深色模式文件工作台" />
-      <div align="center"><sub>深色工作台 · 高对比度图标、实时传输胶囊与浮动批量操作条</sub></div>
-    </td>
-  </tr>
-</table>
-
-### 快传公测通道 · 外链免转存直下 · 离线 SVG 扫码 · 通道设置（v1.5 Beta）
-
-<table>
-  <tr>
-    <td width="50%">
-      <img src="docs/assets/fast-transfer.png" alt="快传通道与传输队列" />
-      <div align="center"><sub>快传公测队列 · 逐任务展示「快传 / 已回退普通 / 普通」徽章，按需切换通道</sub></div>
-    </td>
-    <td width="50%">
-      <img src="docs/assets/share-import.png" alt="顶栏外链导入与免转存直连下载" />
-      <div align="center"><sub>顶栏外链导入 · 自动解析分享链接与提取码，支持保存到网盘或免转存直下</sub></div>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <img src="docs/assets/qr-login.png" alt="本地离线 SVG 扫码登录" />
-      <div align="center"><sub>离线原生 SVG 扫码登录 · 纯本地矢量二维码（ISO 18004），网盘和快传共用登录</sub></div>
-    </td>
-    <td width="50%">
-      <img src="docs/assets/settings-channel.png" alt="下载通道与并发设置" />
-      <div align="center"><sub>传输设置页 · 快传优先 / 普通通道自由切换，并发与刷新策略灵活可调</sub></div>
-    </td>
-  </tr>
-</table>
-
-### 极简云工具 · 云解压 · 空间占用明细 · 轻量回收站
-
-<table>
-  <tr>
-    <td width="50%">
-      <img src="docs/assets/cloud-archive.png" alt="压缩包云解压与目录浏览" />
-      <div align="center"><sub>压缩包云解压 · 支持在线多层目录浏览、密码解锁与可选独立悬浮窗</sub></div>
-    </td>
-    <td width="50%">
-      <img src="docs/assets/storage-breakdown.png" alt="云盘空间占用分类明细" />
-      <div align="center"><sub>空间占用明细 · 点击左下角空间卡片即时查看各分类容量与一键清理入口</sub></div>
-    </td>
-  </tr>
-</table>
-
----
-
-## 🚀 30 秒快速上手
-
-### 1. 选择并下载官方预编译完整版
-
-- 追求稳定首选：[**正式版 `v1.4.1`（Latest）**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/latest)
-- 体验模块化功能、在线预览和快传，请选择[**公测版 `v1.5.0-beta.7`（Pre-release）**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases/tag/v1.5.0-beta.7)
-
-| 平台 | 正式版 (`v1.4.1`) / 公测版 (`v1.5.0-beta.7`) 文件名模式 | 说明 |
-|---|---|---|
-| **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Setup.exe` | **安装版**（NSIS 轻量安装，支持中文向导、免管理员、干净卸载与一键升级） |
-| **Windows 10 / 11 (x64)** | `QuarkDriveLite-<ver>-Windows-x64-Portable.zip` | **便携版**（UTF-8 编码兼容，解压即运行） |
-| **macOS Apple Silicon (arm64)** | `QuarkDriveLite-<ver>-macOS-arm64.dmg` / `.zip` | M 系列 Mac，拖入「应用程序」即可使用，支持应用内一键原位升级 |
-| **macOS Intel (x64)** | `QuarkDriveLite-<ver>-macOS-x64.zip` | Intel 芯片 Mac，解压后拖入「应用程序」即可使用 |
-| **Linux x64（Debian / Ubuntu）** | `QuarkDriveLite-<ver>-Linux-x64.deb` | 运行 `sudo apt install ./QuarkDriveLite-<ver>-Linux-x64.deb` 安装 |
-| **Linux x64（通用便携版）** | `QuarkDriveLite-<ver>-Linux-x64.AppImage` | `chmod +x` 赋权后直接运行 |
-| **Linux x64（无桌面 Web 端）** | `QuarkDriveLite-<ver>-Linux-x64-Web.tar.gz` | 适用于服务器 / NAS：`tar -xzf ... && ./quark-web` 浏览器访问 |
-| **Linux ARM64（无桌面 Web 端）** | `QuarkDriveLite-<ver>-Linux-arm64-Web.tar.gz` | 适用于树莓派 / ARM 服务器：`tar -xzf ... && ./quark-web` |
-
-> 💡 **安装与校验说明**：
-> - **完整性校验**：全部发行包随附 `SHA256SUMS.txt`；应用内一键升级内置 **Ed25519 数字签名 + SHA-256** 双重校验。
-> - **应用内无感升级**：已开启更新服务的 `v1.3.7+` 客户端支持直接一键升级并自动清理旧包；从更早版本手动覆盖前请完全退出旧进程（macOS 按 `⌘Q`、Windows/Linux 从托盘菜单退出）。
-> - **macOS 首次启动提示**：未签名预编译包若提示「无法验证开发者」，拖入「应用程序」后在终端执行一次即可：
->   ```sh
->   xattr -dr com.apple.quarantine "/Applications/QuarkDriveLite.app"
->   ```
-> - Linux 桌面与无头运行依赖详见 [平台支持文档](docs/PLATFORM_SUPPORT.md)。
-
-### 2. 日常高效操作
-
-1. **扫码登录**：点击右上角「登录」（或设置页「扫码登录」），用手机扫码确认即可登录。快传沿用本次网盘登录。顶栏显示昵称、头像、88VIP/SVIP 等级与剩余空间入口。
-2. **外链保存或免转存直接下载**：
-   - 先在「功能管理」开启「分享外链导入」。可选开「剪贴板识别」，也可从文件页点「导入外链」。
-   - 选择所需文件或目录后，支持「**保存到网盘…**」或「**直接下载到本地**」。
-3. **快传 / 普通通道随心切换**：
-   - Beta.7 可在「功能管理」开启「快传优先」，在「传输」顶部选择「切换到普通通道」。
-4. **整文件夹直传与云工具**　支持选择或拖入文件夹上传。在「功能管理」可开启云解压、传输悬浮球或 AI 实验室。云解压受账号权益限制。
-
----
-
-## ⌨️ 常用快捷键
-
-| 快捷键 | 功能 |
+| 按需功能与预览 | 云解压 |
 |---|---|
-| `Ctrl + Shift + V`（macOS: `⌘ + ⇧ + V`） | 打开「导入外链」窗口 |
-| `Ctrl + F`（macOS: `⌘ + F`） | 聚焦全盘文件搜索 |
-| `Ctrl + Shift + N`（macOS: `⌘ + ⇧ + N`） | 在当前目录新建文件夹 |
-| `Ctrl + I`（macOS: `⌘ + I`） | 开关右侧文件详情侧栏 |
-| `Alt + ↑` / `Backspace` | 返回上一级目录（或退出搜索返回原目录） |
-| `Alt + ←` / `Alt + →` / 鼠标侧键 | 目录浏览历史后退 / 前进 |
-| `F2` / `Enter` | 重命名选中项 / 打开文件夹或下载文件 |
-| `Ctrl + A`（macOS: `⌘ + A`） | 全选当前目录（自动加载全部分页） |
-| `Delete`（macOS: `⌘ + Backspace`） | 删除选中项目至回收站 |
-| `F5` / `Ctrl + R`（`⌘ + R`） | 刷新当前目录、账号资料与空间状态 |
+| ![按需功能与预览](docs/assets/modules-preview.png) | ![云解压](docs/assets/cloud-archive.png) |
 
----
+更多截图位于 [`docs/assets/`](docs/assets/)。
 
-## 🛡️ 核心架构与隐私承诺
+## 从源码构建
 
-- **本地加密、直连夸克官方接口**：Cookie、会话与外链临时凭据采用 **QCK2 AES-256-GCM** 加密保存于本机独立资料目录（不暴露给前端页面），全部网盘操作均由 Rust 内核直连官方 HTTPS 接口；外链直下完成后立即擦除临时分享凭据。
-- **剪贴板严格本地只读**：剪贴板分享链接自动探测完全在本机内存完成（截断至 4 KiB），绝不上报剪贴板原文，可随时关闭。
-- **作者服务器与零 PII 遥测（正式版默认关闭）**：由单一「连接作者服务器」开关控制——官方正式版默认完全关闭；官方 Beta 公测版为精准优化传输引擎质量固定启用零 PII 匿名诊断，严格排除文件名、目录路径、文件内容、文件 ID、直链、Cookie、Token、提取码、账号标识与客户端 IP。
-- **公开源码零远端耦合**：从本公开仓库直接源码编译完全不含私有服务器地址或连服逻辑，默认纯本地运行。
-- **AI 实验室（Beta · 默认关闭）**：内置对话与 MCP / Agent 本地网关默认隐藏且不启动，开启后默认只读并严格受授权目录白名单约束。
+### 环境要求
 
----
+- Rust stable；Windows 推荐 `x86_64-pc-windows-msvc` 工具链
+- Node.js 24 或更高版本
+- 对应平台的 [Tauri 2 构建依赖](https://v2.tauri.app/start/prerequisites/)
+- Windows 可安装 Visual Studio Build Tools；无管理员环境可按 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) 使用用户级 LLVM 与 `cargo-xwin`
 
-## 💬 交流群与反馈
-
-- **夸克网盘项目交流群（QQ 群）**：**`1054152586`**（完全自愿加入，欢迎反馈使用体验、排查高速通道问题，或咨询专有核心引擎源码授权）
-- **应用内反馈**：`设置 → 反馈`（支持提交与接收作者双端回复）
-- **GitHub Issues**：[提交 Bug 或功能建议](https://github.com/xiaodianshiuwu/quark-drive-lite/issues)
-
----
-
-## 🛠️ 从公开源码构建与自动化验证
-
-环境要求：**Rust stable**、**Node.js ≥ 24** 及对应平台的 [Tauri 2 构建依赖](https://v2.tauri.app/start/prerequisites/)：
+### 启动开发版
 
 ```sh
-git clone https://github.com/xiaodianshiuwu/quark-drive-lite.git
+git clone https://github.com/laihanwen/quark-drive-lite.git
 cd quark-drive-lite
 npm ci --ignore-scripts
 npm start
 ```
 
-> ⚠️ **公开源码构建边界说明**：
-> - 从本公开仓库直接编译**无需作者服务器或闭源源码**，可完整运行登录、外链浏览与保存到网盘、目录管理、云工具、AI 实验室 / MCP、悬浮窗、队列持久化与全部公开自动化测试。
-> - 专有高速与快传核心引擎不在本公开仓库内，公开构建默认使用 `crates/quark-transfer/src/engine_public.rs` 公开引擎适配器（`engineKind: "public-stub"`），触发传输时会提示需要专有引擎或自行接入实现。普通用户请直接下载 [**GitHub Releases 官方预编译完整版**](https://github.com/xiaodianshiuwu/quark-drive-lite/releases)。
-
-常用开发与验证命令：
+### 构建与验证
 
 ```sh
-npm run check                  # JS 语法 / JSON 配置 + Rust workspace 静态检查
-npm run test:rust              # Rust 公开工作区单元测试
-npm test                       # 前端契约、外链/Beta UI 与无头 Chrome 全量 DOM 回归
-node test/web-headless.test.js # Linux / 无桌面 quark-web 服务与访问隔离实测
-npm run verify:native          # 原生 WebView 端到端冒烟验证
-npm run verify:all             # 一键执行公开仓库标准全链路验证
-npm run build                  # 构建当前平台公开源码版应用包
+npm run check                  # JavaScript/JSON 与 Rust workspace 静态检查
+npm run test:rust              # Rust workspace 测试
+npm test                       # 桥接、契约和无头浏览器回归
+npm run verify:native          # 系统 WebView 原生冒烟
+npm run verify:all             # 组合执行主要质量门禁
+npm run build                  # 构建当前平台安装包
 ```
 
----
+Windows MSVC 便携版本：
 
-## 📚 进阶文档
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows-msvc.ps1
 
-- [开闭源授权架构与边界说明（LICENSING.md）](LICENSING.md)
-- [官方预编译完整发行版使用许可（docs/OFFICIAL_RELEASE_EULA.md）](docs/OFFICIAL_RELEASE_EULA.md)
-- [第三方开源组件与许可清单（THIRD_PARTY_LICENSES.md）](THIRD_PARTY_LICENSES.md)
-- [参与贡献指南（CONTRIBUTING.md）](CONTRIBUTING.md) · [贡献者许可协议（CLA.md）](CLA.md)
-- [完整更新日志（CHANGELOG.md）](CHANGELOG.md)
-- [平台支持与 Linux / Web 运行指南（docs/PLATFORM_SUPPORT.md）](docs/PLATFORM_SUPPORT.md)
-- [夸克接口取证与实测笔记（docs/API_NOTES.md）](docs/API_NOTES.md)
-- [Tauri 2 + Rust 架构说明（docs/TAURI_ARCHITECTURE.md）](docs/TAURI_ARCHITECTURE.md)
-- [渲染层桥接契约（docs/IPC_CONTRACT.md）](docs/IPC_CONTRACT.md)
-- [Windows 实机验收清单（docs/WINDOWS_QA_CHECKLIST.md）](docs/WINDOWS_QA_CHECKLIST.md)
+# 已有 MSVC Release 二进制后生成 NSIS 安装包
+node scripts/tauri.js bundle --bundles nsis --target x86_64-pc-windows-msvc --no-sign --ci
+```
 
----
+发布构建的具体依赖、兼容参数、签名和升级验证步骤见 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) 与 [`docs/PLATFORM_SUPPORT.md`](docs/PLATFORM_SUPPORT.md)。
 
-## 📄 开源范围、核心引擎申请与许可说明
+## 架构概览
 
-- **公开仓库代码**：除专有核心自研引擎、原有私有组件及第三方独立授权依赖外，本公开仓库全部项目自有代码统一遵循 **[GNU AGPL-3.0-only](LICENSE)** 许可证。
-- **专有核心自研引擎**：高速与快传下载/上传核心实现、动态并发调度与自愈调优采用独立专有许可闭源保留；有实际学习、研究、审计或二次开发需求的开发者欢迎通过 [GitHub Issues](https://github.com/xiaodianshiuwu/quark-drive-lite/issues) 或 QQ 群 **`1054152586`** 联系作者申请源码访问（人工审核并单独授权，不自动涵盖原有私有服务器与安全防护组件）。
-- **官方预编译完整发行版**：由作者基于单一/双重授权合法组合公开主体、专有核心引擎与官方私有组件编译发布，遵循 [`docs/OFFICIAL_RELEASE_EULA.md`](docs/OFFICIAL_RELEASE_EULA.md)，**不作为纯开源软件分发**。
-- **历史版本说明**：`v1.3.6` 及之前历史版本已授予的 MIT 许可不可追溯撤销，旧版 Release 仅供查阅历史变更记录。
+```text
+src/renderer/                无框架本地界面、虚拟列表、设置中心、传输中心与对话框
+src-tauri/                   Tauri 窗口、托盘、受限 IPC、更新、系统会话与平台生命周期
+crates/quark-core/           夸克接口、Cookie/会话轮换、加密资料存储与云工具
+crates/quark-transfer/       队列、下载、上传、主机调度、检查点与恢复
+crates/quark-agent/          授权目录、MCP/Agent 网关、计划审计与可选对话
+crates/quark-app/            桌面与 Web 共用的应用服务边界
+crates/quark-web/            内嵌同一界面与核心的无桌面 Linux Web 服务
+vendor/libquarkpan/          带本地网络/Cookie 增强的 GPL-3.0-only 修改副本
+```
 
-如果觉得顺手轻量，欢迎点一个 **Star ⭐** 支持（也感谢 `@HuskeyDev` 等社区贡献者的提交）！
+公开构建包含离线 `hub.rs` 空桩，不携带私有服务器地址或运营凭据。数据库、任务 sidecar、Cookie、设备标识、签名 URL 和真实账号响应不应进入 Git、问题附件或日志。
+
+## 验证现状
+
+2026-12-17 本地验收记录：
+
+| 检查 | 结果 |
+|---|---|
+| `cargo fmt --all -- --check` | 通过 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过 |
+| Rust workspace 测试 | 255 项通过，3 项本地基准默认忽略 |
+| Node/Tauri 回归 | 108/108 通过，含真实无头浏览器 DOM 场景 |
+| 原生 WebView 冒烟 | 43/43 通过 |
+| Windows MSVC Release | 构建成功，NSIS 安装包生成成功 |
+| 许可证同步检查 | 576 个 Rust Crate、13 个 Node 包与锁文件一致 |
+
+验证使用隔离的临时资料目录、环回模拟服务和合成文件。真实账号登录、服务端限额和两路上传协议验证仍属于发布前人工验收，不应在普通贡献或自动测试中执行。完整清单见 [`docs/TODO.md`](docs/TODO.md) 和 [`docs/WINDOWS_QA_CHECKLIST.md`](docs/WINDOWS_QA_CHECKLIST.md)。
+
+## 当前限制
+
+- 上游发布页的正式版与预发布包不由本分支制作，不能假定其包含这里的原生后端、Windows 生命周期和界面修复。
+- 本分支尚未配置受信任的 Windows Authenticode 证书或公开签名 Release；本地自签名产物只适合测试。
+- 两路上传、真实账号长会话、服务端限速和多平台安装包仍需在发布前逐项验证。
+- Ubuntu、macOS 目标与 CI 配置存在，但本轮未替代各平台实机验收；Windows GNU 测试链接器仍可能打印 Tauri 资源清单提示，MSVC Release 不出现该问题。
+
+## 文档导航
+
+- [产品定义](docs/PRODUCT.md)：当前能力、状态和明确不做的事项
+- [平台支持](docs/PLATFORM_SUPPORT.md)：Windows、macOS、Linux 与无桌面 Web
+- [开发说明](docs/DEVELOPMENT.md)：环境、模块、测试、MSVC 和发布流程
+- [Tauri 与 Rust 架构](docs/TAURI_ARCHITECTURE.md)
+- [下载后端](docs/DOWNLOAD_BACKEND.md) · [上传后端](docs/UPLOAD_BACKEND.md)
+- [IPC 契约](docs/IPC_CONTRACT.md) · [Windows QA 清单](docs/WINDOWS_QA_CHECKLIST.md)
+- [优化与验收记录](docs/TODO.md) · [性能基准](docs/DOWNLOAD_BENCHMARKS.md)
+- [完整更新日志](CHANGELOG.md) · [历史更新日志](docs/CHANGELOG.md)
+- [授权边界](LICENSING.md) · [第三方许可证](THIRD_PARTY_LICENSES.md)
+- [贡献指南](CONTRIBUTING.md) · [贡献者许可协议](CLA.md)
+
+## 参与贡献
+
+Bug 修复、Windows/macOS/Linux 兼容、测试、文档和性能改进都欢迎提交。开始前请阅读 [`CONTRIBUTING.md`](CONTRIBUTING.md)，并确保提交中不含 Cookie、Token、签名链接、个人资料目录或真实账号响应。
+
+本仓库修改了 `vendor/libquarkpan/` 下的 GPL-3.0-only 代码。提交相关改动时需同步保留版权、源码和许可证，不将第三方代码改写为项目专有代码。
+
+## 许可与致谢
+
+- 本项目自有代码采用 [`AGPL-3.0-only`](LICENSE)。
+- `vendor/libquarkpan/` 源于 `GPL-3.0-only` 的上游项目，完整修改源码与许可证随仓库保留。
+- 其它依赖遵循各自许可证，清单由 [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) 记录。
+- 上游项目与历史授权说明见 [`LICENSING.md`](LICENSING.md)。
+
+本项目是独立的第三方客户端，与夸克官方无隶属、合作或背书关系。项目文档结构参考了 LocalSend、Spacedrive、RustDesk 与 Clash Verge Rev 等成熟开源桌面项目的常见组织方式，但文案、结构与技术实现均按本项目实际情况独立编写。

@@ -34,9 +34,7 @@ const ALIGN_POS: [&[usize]; 12] = [
     &[6, 32, 58],
 ];
 
-const VERSION_INFO_BITS: [u32; 6] = [
-    0x07C94, 0x085BC, 0x09A99, 0x0A4D3, 0x0BBF6, 0x0C762,
-];
+const VERSION_INFO_BITS: [u32; 6] = [0x07C94, 0x085BC, 0x09A99, 0x0A4D3, 0x0BBF6, 0x0C762];
 
 fn gf_mul(mut x: u8, mut y: u8) -> u8 {
     let mut z = 0u8;
@@ -274,7 +272,14 @@ fn build_matrix(version: usize, codewords: &[u8]) -> (usize, Vec<bool>) {
                         || dc == 0
                         || dc == 6
                         || ((2..=4).contains(&dr) && (2..=4).contains(&dc)));
-                set_fn(&mut base_mods, &mut is_fn, size, r as usize, c as usize, dark);
+                set_fn(
+                    &mut base_mods,
+                    &mut is_fn,
+                    size,
+                    r as usize,
+                    c as usize,
+                    dark,
+                );
             }
         }
     }

@@ -93,7 +93,10 @@ pub fn safe_dir_segment(input: &str) -> String {
     name
 }
 
-pub fn join_safe_rel_dir(base: &std::path::Path, segments: &[String]) -> Result<std::path::PathBuf> {
+pub fn join_safe_rel_dir(
+    base: &std::path::Path,
+    segments: &[String],
+) -> Result<std::path::PathBuf> {
     if !base.is_absolute() {
         return Err(err("INVALID_ARG", "下载根目录必须是绝对路径"));
     }
@@ -169,6 +172,9 @@ mod tests {
         );
         let deep: Vec<String> = (0..48).map(|i| format!("d{i}")).collect();
         let nested = join_safe_rel_dir(&base, &deep).unwrap();
-        assert_eq!(nested.strip_prefix(&base).unwrap().components().count(), deep.len());
+        assert_eq!(
+            nested.strip_prefix(&base).unwrap().components().count(),
+            deep.len()
+        );
     }
 }

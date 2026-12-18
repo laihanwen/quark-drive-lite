@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/quark-core", "crates/quark-app", "crates/quark-transfer", "crates/quark-agent", "crates/quark-web", "src-tauri"]
+exclude = ["vendor/libquarkpan"]
 resolver = "2"
 
 [profile.release]

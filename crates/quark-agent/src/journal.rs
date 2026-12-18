@@ -13,14 +13,31 @@ pub const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// 需要整枝裁剪的键（出现即丢弃该子树）。
 const SECRET_KEYS: [&str; 10] = [
-    "cookie", "cookies", "authorization", "token", "secret", "password", "api_key", "apikey",
-    "sign", "signature",
+    "cookie",
+    "cookies",
+    "authorization",
+    "token",
+    "secret",
+    "password",
+    "api_key",
+    "apikey",
+    "sign",
+    "signature",
 ];
 
 /// URL 查询中常见的签名参数：出现即整段剔除（值再短也视为敏感）。
 /// 补齐夸克下载直链实际使用的签名参数（st/__puus/__pus/ctoken，qck 同款）。
 const URL_SECRET_PARAMS: [&str; 10] = [
-    "sign", "signature", "token", "auth", "key", "credential", "st", "__puus", "__pus", "ctoken",
+    "sign",
+    "signature",
+    "token",
+    "auth",
+    "key",
+    "credential",
+    "st",
+    "__puus",
+    "__pus",
+    "ctoken",
 ];
 
 fn is_secret_key(k: &str) -> bool {
@@ -90,7 +107,10 @@ pub fn sanitize(v: &Value) -> Value {
     if text.chars().count() <= 600 {
         return r;
     }
-    Value::String(format!("{}…[截断]", text.chars().take(600).collect::<String>()))
+    Value::String(format!(
+        "{}…[截断]",
+        text.chars().take(600).collect::<String>()
+    ))
 }
 
 pub struct JournalEntry {
@@ -146,11 +166,17 @@ impl Journal {
                 }
             }
         }
-        Ok(Self { inner: Mutex::new(JournalInner { path, seq }) })
+        Ok(Self {
+            inner: Mutex::new(JournalInner { path, seq }),
+        })
     }
 
     pub fn file(&self) -> PathBuf {
-        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).path.clone()
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .path
+            .clone()
     }
 
     fn rotate_if_needed(path: &Path) {
@@ -164,8 +190,19 @@ impl Journal {
     }
 
     /// 追加一条记录；写入失败静默（审计不能阻断业务）但 seq 仍前进。
-    pub fn append(&self, kind: &str, tool: &str, actor: &str, result: &str, target: &Value, detail: &Value) -> JournalEntry {
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    pub fn append(
+        &self,
+        kind: &str,
+        tool: &str,
+        actor: &str,
+        result: &str,
+        target: &Value,
+        detail: &Value,
+    ) -> JournalEntry {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.seq += 1;
         let entry = JournalEntry {
             seq: inner.seq,
@@ -198,8 +235,16 @@ impl Journal {
     }
 
     /// 读取最近 limit 条（可按 `since_ms` 过滤，按 seq 升序返回）。
-    pub fn list_since(&self, limit: usize, tool_filter: Option<&str>, since_ms: Option<i64>) -> Vec<Value> {
-        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    pub fn list_since(
+        &self,
+        limit: usize,
+        tool_filter: Option<&str>,
+        since_ms: Option<i64>,
+    ) -> Vec<Value> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut out: Vec<Value> = Vec::new();
         for older in [inner.path.with_extension("jsonl.1"), inner.path.clone()] {
             if let Ok(f) = std::fs::File::open(&older) {
@@ -239,7 +284,8 @@ mod tests {
     use super::*;
 
     fn tmp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("qk-agent-journal-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("qk-agent-journal-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -269,8 +315,14 @@ mod tests {
         {
             let j = Journal::open(&dir).unwrap();
             for i in 0..5 {
-                j.append("tool", if i % 2 == 0 { "list_dir" } else { "file_info" }, "agent", "ok",
-                    &serde_json::json!({"i": i}), &Value::Null);
+                j.append(
+                    "tool",
+                    if i % 2 == 0 { "list_dir" } else { "file_info" },
+                    "agent",
+                    "ok",
+                    &serde_json::json!({"i": i}),
+                    &Value::Null,
+                );
             }
         }
         let j2 = Journal::open(&dir).unwrap();

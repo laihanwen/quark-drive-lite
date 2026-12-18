@@ -598,7 +598,12 @@ mod ledger_tests {
 #[test]
 fn audit_active_message_names_reach_bounded_ledger() {
     let mut ledger = CallLedger::default();
-    for method in ["chat.cancel", "agent.rotate", "agent.updateScope", "agent.tools"] {
+    for method in [
+        "chat.cancel",
+        "agent.rotate",
+        "agent.updateScope",
+        "agent.tools",
+    ] {
         ledger.observe(method, false, 10, false, false);
     }
     ledger.observe("chat.userText", false, 10, false, false);

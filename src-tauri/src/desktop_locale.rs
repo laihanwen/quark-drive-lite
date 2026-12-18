@@ -61,7 +61,6 @@ pub fn macos_text(table: &str, key: &str, fallback: &str) -> String {
     )
 }
 
-
 pub fn pick_dirs_title(params: &serde_json::Value) -> &'static str {
     let key = if params["purpose"].as_str() == Some("upload") {
         "pick_upload_dirs"

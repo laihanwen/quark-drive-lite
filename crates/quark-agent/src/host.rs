@@ -47,9 +47,13 @@ impl HostDeps for ToolHost {
         // 返回 ABORTED，而不是静默在新账号上继续（quark-core 的 ensure_session 语义）。
         // 初始 generation==0 同样是有效会话，必须参与前后校验。
         Box::pin(async move {
-            self.core.ensure_session(generation).map_err(Self::map_core_error)?;
+            self.core
+                .ensure_session(generation)
+                .map_err(Self::map_core_error)?;
             let result = self.core.call(method, params.clone()).await;
-            self.core.ensure_session(generation).map_err(Self::map_core_error)?;
+            self.core
+                .ensure_session(generation)
+                .map_err(Self::map_core_error)?;
             result.map_err(Self::map_core_error)
         })
     }
@@ -60,10 +64,16 @@ impl HostDeps for ToolHost {
         params: &'a Value,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<Value, AgentToolError>> + Send + 'a>> {
         Box::pin(async move {
-            let generation=params["_expectedSessionGeneration"].as_u64().unwrap_or_else(||self.core.session_generation());
-            self.core.ensure_session(generation).map_err(Self::map_core_error)?;
-            let result=self.transfers.call(method,params.clone()).await;
-            self.core.ensure_session(generation).map_err(Self::map_core_error)?;
+            let generation = params["_expectedSessionGeneration"]
+                .as_u64()
+                .unwrap_or_else(|| self.core.session_generation());
+            self.core
+                .ensure_session(generation)
+                .map_err(Self::map_core_error)?;
+            let result = self.transfers.call(method, params.clone()).await;
+            self.core
+                .ensure_session(generation)
+                .map_err(Self::map_core_error)?;
             result.map_err(Self::map_core_error)
         })
     }

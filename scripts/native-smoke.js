@@ -19,6 +19,7 @@ const timer = setTimeout(() => { process.stderr.write('Native smoke timed out\n'
 child.on('error', error => { process.stderr.write(error.message + '\n'); process.exitCode = 1; });
 child.on('exit', (code) => {
   clearTimeout(timer);
+  if (code !== 0) process.stderr.write(`Native smoke process exited with code ${code}\n`);
   try {
     const result = JSON.parse(fs.readFileSync(report, 'utf8'));
     const passed = result.checks.filter(c => c.ok).length;

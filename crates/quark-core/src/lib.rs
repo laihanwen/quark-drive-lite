@@ -1,11 +1,11 @@
 //! Desktop-independent Quark API, encrypted session and settings.
 pub mod diagnostics;
 pub mod features;
-pub mod preview;
-mod library;
 mod files;
 pub mod hot_ui;
 pub mod hub;
+mod library;
+pub mod preview;
 pub mod qr;
 mod session;
 mod share;
@@ -72,6 +72,50 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// A short-lived download request snapshot for the in-process downloader.
+///
+/// Account cookies are retained separately and selected for each redirect hop
+/// by host, scheme, and path. The snapshot is deliberately neither
+/// serializable nor printable.
+pub struct DownloadHandoff {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub size: Option<u64>,
+    pub md5: Option<String>,
+    cookie_snapshot: Value,
+}
+
+impl DownloadHandoff {
+    /// Build a handoff without account cookies for local downloader tests or
+    /// callers that only need a public resource.
+    pub fn new(
+        url: impl Into<String>,
+        headers: Vec<(String, String)>,
+        size: Option<u64>,
+        md5: Option<String>,
+    ) -> Self {
+        Self {
+            url: url.into(),
+            headers,
+            size,
+            md5,
+            cookie_snapshot: serde_json::json!({ "cookies": [] }),
+        }
+    }
+
+    /// Return only cookies that are valid for this exact request hop. Cookies
+    /// are never sent over plain HTTP or outside the trusted Quark domains.
+    #[must_use]
+    pub fn cookie_header_for_url(&self, url: &Url) -> String {
+        session::cookie_header_for_url(&self.cookie_snapshot, url)
+    }
+}
+
+struct RequestCookieSnapshot {
+    header: String,
+    jar: Value,
+}
 
 fn fresh_binding() -> String {
     use rand::RngCore;
@@ -236,7 +280,9 @@ impl Core {
         if document.as_object().is_some_and(|doc| doc.is_empty()) {
             document["settings"] = features::fresh_settings();
         }
-        if session::retire_legacy_auth(&mut document) {
+        let mut migrated = session::retire_legacy_auth(&mut document);
+        migrated |= session::retire_legacy_download_settings(&mut document);
+        if migrated {
             store.write(&document)?;
         }
         let tuning = tuning::TuningProfile::load_from_dir(&profile);
@@ -333,15 +379,6 @@ impl Core {
     pub fn earliest_critical_cookie_expiry_ms(&self) -> Option<i64> {
         session::earliest_critical_cookie_expiry_ms(&self.lock_state().document)
     }
-    /// A single authenticated session. Never broaden a host-only cookie or
-    /// mix credentials for different users when resolving a sibling service.
-    pub fn shared_cookie_in_session(&self, generation: u64, url: &Url) -> Option<String> {
-        let state = self.lock_state();
-        if generation != state.session_generation || !session::fast_selected(&state.document) {
-            return None;
-        }
-        session::shared_login_header(&state.document, url)
-    }
     pub fn active_coupon_info(&self) -> Option<(f64, Option<String>)> {
         let mut state = self.lock_state();
         let now = session::now_ms();
@@ -409,7 +446,9 @@ impl Core {
         match params.get("_expectedSessionGeneration") {
             None => Ok(self.session_generation()),
             Some(value) => {
-                let generation = value.as_u64().ok_or_else(|| Error::new("INVALID_ARG", "账号会话参数无效"))?;
+                let generation = value
+                    .as_u64()
+                    .ok_or_else(|| Error::new("INVALID_ARG", "账号会话参数无效"))?;
                 self.ensure_session(generation)?;
                 Ok(generation)
             }
@@ -451,7 +490,8 @@ impl Core {
     }
     pub fn feature_revision(&self) -> u64 {
         self.inner.state.lock().unwrap().document["settings"]["featureRevision"]
-            .as_u64().unwrap_or_default()
+            .as_u64()
+            .unwrap_or_default()
     }
 
     pub fn set_settings(&self, patch: Value) -> Result<Value> {
@@ -472,37 +512,29 @@ impl Core {
         }
         let mut state = self.inner.state.lock().unwrap();
         let before = session::settings(&state.document);
-        let selection = patch["downloadChannel"].as_str().map(str::to_owned);
-        if selection.is_some() && patch.get("channelGeneration")
-            .is_some_and(|g| g.as_u64() != Some(state.session_generation))
-        {
-            return Err(Error::new("ABORTED", "账号已切换，请重新选择下载通道"));
-        }
-        if selection.as_deref() == Some("fast")
-            && (session::account_state(&state.document)["loggedIn"] != true
-                || state.document["accountBinding"].as_str().is_none_or(str::is_empty))
-        {
-            return Err(Error::new("NEED_LOGIN", "请先登录网盘再开启快传"));
-        }
         let mut merged = session::merge_settings(before.clone(), patch);
         let feature_changed = merged != before;
         let revision = before["featureRevision"].as_u64().unwrap_or_default();
         merged["featureRevision"] = json!(revision.saturating_add(u64::from(feature_changed)));
         let mut next = state.document.clone();
-        match selection.as_deref() {
-            Some("fast") => next["fastDownloadBinding"] = next["accountBinding"].clone(),
-            Some("standard") => next["fastDownloadBinding"] = Value::Null,
-            _ => {}
-        }
         next["settings"] = merged.clone();
         next["savedAt"] = json!(session::now_ms());
         state.store.write(&next)?;
         state.document = next;
-        state.previews.retain(|g| if g.feature.enabled(&merged){true}else{g.revoke();false});
+        state.previews.retain(|g| {
+            if g.feature.enabled(&merged) {
+                true
+            } else {
+                g.revoke();
+                false
+            }
+        });
         let mut stopped = Vec::new();
         for feature in Feature::ALL {
             if !feature.enabled(&merged) {
-                if let Some(activity) = std::mem::take(&mut state.feature_uses[feature as usize]).upgrade() {
+                if let Some(activity) =
+                    std::mem::take(&mut state.feature_uses[feature as usize]).upgrade()
+                {
                     activity.cancel();
                     stopped.push(activity);
                 }
@@ -516,7 +548,9 @@ impl Core {
     }
 
     pub async fn run_feature<T>(
-        &self, feature: Feature, task: impl std::future::Future<Output = Result<T>>,
+        &self,
+        feature: Feature,
+        task: impl std::future::Future<Output = Result<T>>,
     ) -> Result<T> {
         let activity = {
             let mut state = self.inner.state.lock().unwrap();
@@ -546,7 +580,6 @@ impl Core {
             doc["expired"] = json!(false);
             doc["account"] = Value::Null;
             doc["accountBinding"] = json!(fresh_binding());
-            doc["fastDownloadBinding"] = Value::Null;
         })
     }
     /// Verify candidate browser/Web cookies against `/1/clouddrive/config` BEFORE mutating
@@ -617,7 +650,12 @@ impl Core {
             let endpoint = Url::parse(BROWSER_PROFILE_URL).unwrap();
             if let Some(header) = session::shared_login_header(&candidate_doc, &endpoint) {
                 if let Ok(profile) = self
-                    .read_browser_profile(generation, endpoint, header, Some(Duration::from_secs(5)))
+                    .read_browser_profile(
+                        generation,
+                        endpoint,
+                        header,
+                        Some(Duration::from_secs(5)),
+                    )
                     .await
                 {
                     verified_uid = server_uid(&profile);
@@ -633,16 +671,17 @@ impl Core {
     }
 
     pub fn commit_login(&self, login: VerifiedLogin) -> Result<()> {
-        let VerifiedLogin { generation, uid: verified_uid, cookies: candidate_cookies } = login;
+        let VerifiedLogin {
+            generation,
+            uid: verified_uid,
+            cookies: candidate_cookies,
+        } = login;
         self.update_state(Some(generation), true, |doc| {
             let binding = if !verified_uid.is_empty() {
                 reuse_or_mint_binding(doc, &verified_uid)
             } else {
                 fresh_binding()
             };
-            if doc["accountBinding"] != binding {
-                doc["fastDownloadBinding"] = Value::Null;
-            }
             doc["cookies"] = candidate_cookies;
             doc["expired"] = json!(false);
             doc["account"] = json!({ "userId": verified_uid });
@@ -687,7 +726,9 @@ impl Core {
         state.store.write(&next)?;
         state.document = next;
         if replace_session {
-            for grant in state.previews.drain(..) { grant.revoke(); }
+            for grant in state.previews.drain(..) {
+                grant.revoke();
+            }
             state.session_generation = state.session_generation.wrapping_add(1);
             state.member_requests = Default::default();
             state.active_qr = None;
@@ -717,6 +758,70 @@ impl Core {
         self.request(generation, Method::POST, path, &[], Some(body))
             .await
     }
+
+    /// Mint a short-lived download URL together with the exact Cookie snapshot
+    /// that signed it. Never serialize or log the returned request headers.
+    pub async fn download_handoff(&self, generation: u64, fid: &str) -> Result<DownloadHandoff> {
+        if fid.trim().is_empty() {
+            return Err(Error::new("INVALID_ARG", "缺少下载文件标识"));
+        }
+        self.ensure_session(generation)?;
+        let url = api_url("/1/clouddrive/file/download", &[])?;
+        self.download_handoff_at_url(generation, fid, url).await
+    }
+
+    async fn download_handoff_at_url(
+        &self,
+        generation: u64,
+        fid: &str,
+        url: Url,
+    ) -> Result<DownloadHandoff> {
+        let (envelope, snapshot) = self
+            .request_once_with_cookie(
+                generation,
+                Method::POST,
+                url,
+                Some(&json!({"fids": [fid]})),
+                Duration::from_secs(30),
+            )
+            .await?;
+        parse_download_handoff(&envelope, &snapshot.jar)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn download_handoff_for_test(
+        &self,
+        generation: u64,
+        fid: &str,
+        base_url: &str,
+    ) -> Result<DownloadHandoff> {
+        if fid.trim().is_empty() {
+            return Err(Error::new("INVALID_ARG", "缺少下载文件标识"));
+        }
+        self.ensure_session(generation)?;
+        let base =
+            Url::parse(base_url).map_err(|_| Error::new("INVALID_ARG", "测试服务地址格式无效"))?;
+        let loopback = matches!(
+            base.host_str(),
+            Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+        );
+        if base.scheme() != "http"
+            || !loopback
+            || !base.username().is_empty()
+            || base.password().is_some()
+        {
+            return Err(Error::new(
+                "INVALID_ARG",
+                "测试下载接口只能使用本机 HTTP 地址",
+            ));
+        }
+        let url = base
+            .join("/1/clouddrive/file/download")
+            .map_err(|_| Error::new("INVALID_ARG", "测试服务地址格式无效"))?;
+        self.download_handoff_at_url(generation, fid, url).await
+    }
+
     async fn member_info(&self, generation: u64, timeout: Option<Duration>) -> Result<Value> {
         self.share_member_request(generation, timeout.is_some(), || async move {
             let query = [
@@ -771,7 +876,14 @@ impl Core {
     ) -> Result<Value> {
         match timeout {
             Some(timeout) => {
-                self.request_once(generation, Method::GET, api_url(path, query)?, None, timeout).await
+                self.request_once(
+                    generation,
+                    Method::GET,
+                    api_url(path, query)?,
+                    None,
+                    timeout,
+                )
+                .await
             }
             None => self.get_in_session(generation, path, query).await,
         }
@@ -791,7 +903,8 @@ impl Core {
             }
             session::cookie_header_for_url(&state.document, &url)
         };
-        self.read_browser_profile(generation, url, cookie, timeout).await
+        self.read_browser_profile(generation, url, cookie, timeout)
+            .await
     }
 
     async fn read_browser_profile(
@@ -850,11 +963,7 @@ impl Core {
         timeout: Option<Duration>,
     ) -> Result<Value> {
         let primary = self
-            .fetch_browser_account_endpoint(
-                generation,
-                BROWSER_PROFILE_URL,
-                timeout,
-            )
+            .fetch_browser_account_endpoint(generation, BROWSER_PROFILE_URL, timeout)
             .await;
         match primary {
             Ok(env) if !env.is_null() => Ok(env),
@@ -919,7 +1028,13 @@ impl Core {
         for attempt in 0..tries {
             self.ensure_session(generation)?;
             let result = self
-                .request_once(generation, method.clone(), url.clone(), body.as_ref(), Duration::from_secs(30))
+                .request_once(
+                    generation,
+                    method.clone(),
+                    url.clone(),
+                    body.as_ref(),
+                    Duration::from_secs(30),
+                )
                 .await;
             self.ensure_session(generation)?;
             if attempt + 1 == tries
@@ -942,13 +1057,30 @@ impl Core {
         body: Option<&Value>,
         timeout: Duration,
     ) -> Result<Value> {
-        let cookie = {
+        self.request_once_with_cookie(generation, method, url, body, timeout)
+            .await
+            .map(|(envelope, _)| envelope)
+    }
+
+    async fn request_once_with_cookie(
+        &self,
+        generation: u64,
+        method: Method,
+        url: Url,
+        body: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<(Value, RequestCookieSnapshot)> {
+        let snapshot = {
             let state = self.lock_state();
             if state.session_generation != generation {
                 return Err(Error::new("ABORTED", "账号已切换，请重新执行操作"));
             }
-            session::cookie_header_for_path(&state.document, url.path())
+            RequestCookieSnapshot {
+                header: session::cookie_header_for_path(&state.document, url.path()),
+                jar: json!({ "cookies": state.document["cookies"].clone() }),
+            }
         };
+        let cookie = snapshot.header.clone();
         if cookie.is_empty() {
             return Err(Error::new("NEED_LOGIN", "请先登录夸克网盘"));
         }
@@ -1004,7 +1136,11 @@ impl Core {
             return Err(with_status(Error::new("SERVER", "服务端元数据响应过大")));
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|error| with_status(network_error(error)))? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| with_status(network_error(error)))?
+        {
             if bytes.len().saturating_add(chunk.len()) > MAX_METADATA {
                 return Err(with_status(Error::new("SERVER", "服务端元数据响应过大")));
             }
@@ -1032,7 +1168,7 @@ impl Core {
         if scoped_download && !set_cookies.is_empty() {
             merge_cookies()?;
         }
-        Ok(env)
+        Ok((env, snapshot))
     }
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
         match method {
@@ -1082,7 +1218,6 @@ impl Core {
                     doc["expired"] = json!(false);
                     doc["account"] = Value::Null;
                     doc["accountBinding"] = Value::Null;
-                    doc["fastDownloadBinding"] = Value::Null;
                 })?;
                 Ok(Value::Null)
             }
@@ -1097,7 +1232,9 @@ impl Core {
                     );
                 }
                 let generation = self.session_generation();
-                let env = self.member_info(generation, self.metadata_timeout(&params)).await?;
+                let env = self
+                    .member_info(generation, self.metadata_timeout(&params))
+                    .await?;
                 if let Some(tier) = session::classify_member_tier(&env) {
                     let _ = self.update_in_session_if_changed(generation, |doc| {
                         if !doc["account"].is_object() {
@@ -1115,17 +1252,22 @@ impl Core {
             "auth.getUserInfo" => self.user_info(&params).await,
             "settings.get" => Ok(self.settings()),
             "settings.set" => self.set_settings(params),
-            _ if method.starts_with("archive.") => self
-                .run_feature(Feature::Archive, self.files_call(method, params))
-                .await,
+            _ if method.starts_with("archive.") => {
+                self.run_feature(Feature::Archive, self.files_call(method, params))
+                    .await
+            }
             "fs.library" => self.library(params).await,
-            "fs.category" => self.run_feature(Feature::Categories, self.files_call(method,params)).await,
+            "fs.category" => {
+                self.run_feature(Feature::Categories, self.files_call(method, params))
+                    .await
+            }
             _ if method.starts_with("fs.") || method.starts_with("recycle.") => {
                 self.files_call(method, params).await
             }
-            _ if method.starts_with("share.") => self
-                .run_feature(Feature::Share, self.share_call(method, params))
-                .await,
+            _ if method.starts_with("share.") => {
+                self.run_feature(Feature::Share, self.share_call(method, params))
+                    .await
+            }
             _ => Err(Error::new("INVALID_ARG", "未知核心方法")),
         }
     }
@@ -1261,14 +1403,16 @@ impl Core {
     fn call_status(&self) -> Value {
         let state = self.lock_state();
         let mut status = session::account_state(&state.document);
-        status["fastSelected"] = json!(session::fast_selected(&state.document));
         status["sessionGeneration"] = json!(state.session_generation);
         status
     }
 
     fn qr_cancel(&self, params: &Value) -> Value {
         let mut state = self.lock_state();
-        let tok = params["token"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let tok = params["token"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let flow_id = params["flowId"].as_u64();
         let force = params["force"] == true;
         let should_clear = match (&state.active_qr, tok, flow_id) {
@@ -1363,8 +1507,7 @@ impl Core {
             "{}&client_id=532&ssb=weblogin&uc_param_str=&uc_biz_str=S:custom|OPT:SAREA@0|OPT:IMMERSIVE@1|OPT:BACK_BTN_STYLE@0",
             token_url.as_str()
         );
-        let svg = qr::render_svg(&qr_url)
-            .map_err(|_| Error::new("SERVER", "二维码渲染失败"))?;
+        let svg = qr::render_svg(&qr_url).map_err(|_| Error::new("SERVER", "二维码渲染失败"))?;
         Ok(json!({
             "token": token,
             "flowId": flow_id,
@@ -1392,9 +1535,7 @@ impl Core {
             let Some(active) = state.active_qr.as_ref() else {
                 return Ok(json!({ "state": "canceled" }));
             };
-            if active.token != token
-                || requested_flow_id.is_some_and(|fid| fid != active.flow_id)
-            {
+            if active.token != token || requested_flow_id.is_some_and(|fid| fid != active.flow_id) {
                 return Ok(json!({ "state": "canceled" }));
             }
             if active.service_ticket.is_none()
@@ -1403,7 +1544,11 @@ impl Core {
                 state.active_qr = None;
                 return Ok(json!({ "state": "expired" }));
             }
-            (active.flow_id, active.jar.clone(), active.service_ticket.clone())
+            (
+                active.flow_id,
+                active.jar.clone(),
+                active.service_ticket.clone(),
+            )
         };
 
         let st = if let Some(existing_st) = cached_st {
@@ -1673,7 +1818,8 @@ impl Core {
         if !cfg_set_cookies.is_empty() {
             session::merge_set_cookie(&mut candidate_doc, &cfg_set_cookies, "/1/clouddrive/config");
         }
-        if files::number(&cfg_env["code"], -1) != 0 || !cfg_env["data"].is_object()
+        if files::number(&cfg_env["code"], -1) != 0
+            || !cfg_env["data"].is_object()
             || session::cookie_header(&candidate_doc).is_empty()
         {
             return Err(Error::new("NEED_LOGIN", "扫码登录未能确认网盘会话，请重试"));
@@ -1709,14 +1855,13 @@ impl Core {
             next["cookies"] = normalized;
             next["expired"] = json!(false);
             next["account"] = json!({ "userId": uid, "nickname": nick });
-            if next["accountBinding"] != binding {
-                next["fastDownloadBinding"] = Value::Null;
-            }
             next["accountBinding"] = json!(binding);
             next["savedAt"] = json!(session::now_ms());
             state.store.write(&next)?;
             state.document = next;
-            for grant in state.previews.drain(..) { grant.revoke(); }
+            for grant in state.previews.drain(..) {
+                grant.revoke();
+            }
             state.session_generation = state.session_generation.wrapping_add(1);
             state.member_requests = Default::default();
             state.active_qr = None;
@@ -1727,7 +1872,6 @@ impl Core {
         Ok(json!({
             "state": "ok",
             "verified": true,
-            "fastCredReady": account["fastCredReady"],
             "account": account,
         }))
     }
@@ -1744,7 +1888,11 @@ impl Core {
             }));
         }
         let env = self
-            .post_in_session(generation, "/1/clouddrive/dl_accel_coupon/qualification", json!({}))
+            .post_in_session(
+                generation,
+                "/1/clouddrive/dl_accel_coupon/qualification",
+                json!({}),
+            )
             .await;
         match env {
             Ok(v) => {
@@ -1763,12 +1911,12 @@ impl Core {
                 let effective = status == "EFFECTIVE";
                 if effective && expired_left_ms > 0 {
                     let mut state = self.lock_state();
-                    if state.session_generation != generation { return Err(Error::new("ABORTED", "账号已切换")); }
+                    if state.session_generation != generation {
+                        return Err(Error::new("ABORTED", "账号已切换"));
+                    }
                     let expires_at = session::now_ms().saturating_add(expired_left_ms);
-                    let existing_task = state
-                        .active_coupon
-                        .as_ref()
-                        .and_then(|c| c.task_id.clone());
+                    let existing_task =
+                        state.active_coupon.as_ref().and_then(|c| c.task_id.clone());
                     state.active_coupon = Some(ActiveCoupon {
                         accel_ratio: if accel_ratio > 0.0 { accel_ratio } else { 2.0 },
                         expires_at_ms: expires_at,
@@ -1833,7 +1981,9 @@ impl Core {
         let d = &env["data"];
         let accel_ratio = parse_coupon_ratio(&d["accel_ratio"]);
         let actual_duration = files::number(
-            d.get("duration").or_else(|| d.get("product_last")).unwrap_or(&Value::Null),
+            d.get("duration")
+                .or_else(|| d.get("product_last"))
+                .unwrap_or(&Value::Null),
             duration_sec,
         )
         .clamp(1, 3600);
@@ -1842,7 +1992,9 @@ impl Core {
         if effective {
             let ratio_val = if accel_ratio > 0.0 { accel_ratio } else { 2.0 };
             let mut state = self.lock_state();
-            if state.session_generation != generation { return Err(Error::new("ABORTED", "账号已切换")); }
+            if state.session_generation != generation {
+                return Err(Error::new("ABORTED", "账号已切换"));
+            }
             state.active_coupon = Some(ActiveCoupon {
                 accel_ratio: ratio_val,
                 expires_at_ms,
@@ -1937,7 +2089,12 @@ fn server_uid(env: &Value) -> String {
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && *s != "0" && s.len() <= 256)
                 .map(str::to_owned)
-                .or_else(|| container[k].as_u64().filter(|n| *n > 0).map(|n| n.to_string()))
+                .or_else(|| {
+                    container[k]
+                        .as_u64()
+                        .filter(|n| *n > 0)
+                        .map(|n| n.to_string())
+                })
             {
                 return id;
             }
@@ -2050,6 +2207,47 @@ fn api_url(path: &str, query: &[(&str, String)]) -> Result<Url> {
     }
     Ok(url)
 }
+
+fn parse_download_handoff(envelope: &Value, cookie_snapshot: &Value) -> Result<DownloadHandoff> {
+    let item = envelope["data"]
+        .as_array()
+        .and_then(|items| items.first())
+        .or_else(|| envelope["data"].as_object().map(|_| &envelope["data"]))
+        .ok_or_else(|| Error::new("SERVER", "服务端未返回下载信息"))?;
+    let raw = item["download_url"]
+        .as_str()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| Error::new("SERVER", "服务端未返回下载地址"))?;
+    let parsed = Url::parse(raw).map_err(|_| Error::new("SERVER", "下载地址格式无效"))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(Error::new("SERVER", "下载地址格式无效"));
+    }
+    let size = item["size"]
+        .as_u64()
+        .or_else(|| item["size"].as_str().and_then(|value| value.parse().ok()))
+        .filter(|size| *size > 0);
+    let md5 = item["md5"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase);
+    let headers = vec![
+        ("Referer".to_owned(), "https://pan.quark.cn/".to_owned()),
+        ("User-Agent".to_owned(), USER_AGENT.to_owned()),
+    ];
+    Ok(DownloadHandoff {
+        url: raw.to_owned(),
+        headers,
+        size,
+        md5,
+        cookie_snapshot: cookie_snapshot.clone(),
+    })
+}
+
 fn network_error(e: reqwest::Error) -> Error {
     // reqwest::Error may include signed URLs; never propagate its Display string.
     if e.is_timeout() {
@@ -2094,7 +2292,10 @@ fn envelope_error(http_status: u16, env: &Value) -> Option<Error> {
     } else if biz == 26103 {
         ("ARCHIVE_UNSUPPORTED", "暂不支持云解压该压缩包格式")
     } else if biz == 26104 {
-        ("ARCHIVE_TOO_MANY_FILES", "压缩包内文件数量过多，超出云端预览或解压限制")
+        (
+            "ARCHIVE_TOO_MANY_FILES",
+            "压缩包内文件数量过多，超出云端预览或解压限制",
+        )
     } else if biz == 26105 {
         ("SERVER", "云解压服务繁忙，请稍后重试")
     } else if biz == 32019 {
@@ -2195,14 +2396,14 @@ pub fn device_model() -> String {
             };
             #[cfg(target_os = "windows")]
             {
-                return format!(
+                format!(
                     "Windows 10 {}",
                     if cfg!(target_pointer_width = "64") {
                         "64-bit"
                     } else {
                         "32-bit"
                     }
-                );
+                )
             }
             #[cfg(not(target_os = "windows"))]
             {
@@ -2238,11 +2439,19 @@ mod tests {
         let old = c.reserve_qr_flow();
         let new = c.reserve_qr_flow();
         c.activate_qr(new, "current", json!({})).unwrap();
-        assert_eq!(c.activate_qr(old, "late", json!({})).unwrap_err().code, "ABORTED");
+        assert_eq!(
+            c.activate_qr(old, "late", json!({})).unwrap_err().code,
+            "ABORTED"
+        );
         assert_eq!(c.lock_state().active_qr.as_ref().unwrap().flow_id, new);
         let pending = c.reserve_qr_flow();
         c.qr_cancel(&json!({"force": true}));
-        assert_eq!(c.activate_qr(pending, "closed", json!({})).unwrap_err().code, "ABORTED");
+        assert_eq!(
+            c.activate_qr(pending, "closed", json!({}))
+                .unwrap_err()
+                .code,
+            "ABORTED"
+        );
         assert!(c.lock_state().active_qr.is_none());
     }
 
@@ -2373,13 +2582,17 @@ mod tests {
     async fn settings_are_durable_and_corruption_never_overwritten() {
         let dir = tempfile::tempdir().unwrap();
         let core = Core::open(dir.path()).unwrap();
-        core.call("settings.set", json!({"theme":"dark","downloadParallel":7}))
-            .await
-            .unwrap();
+        core.call(
+            "settings.set",
+            json!({"theme":"dark","downloadConcurrency":7}),
+        )
+        .await
+        .unwrap();
         drop(core);
         let core = Core::open(dir.path()).unwrap();
         assert_eq!(core.settings()["theme"], "dark");
-        assert_eq!(core.settings()["downloadParallel"], 7);
+        assert_eq!(core.settings()["downloadConcurrency"], 7);
+        assert!(core.settings().get("downloadParallel").is_none());
         let file = dir.path().join("session.bin");
         let mut raw = std::fs::read(&file).unwrap();
         assert!(raw.starts_with(b"QCK2"));
@@ -2428,20 +2641,36 @@ mod tests {
 
     #[tokio::test]
     async fn background_metadata_timeout_is_configurable_and_bounds_the_response_body() {
-        use std::{io::{Read, Write}, net::TcpListener};
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
 
         let dir = tempfile::tempdir().unwrap();
         let core = Core::open_no_proxy(dir.path()).unwrap();
-        core.replace_cookies(json!([{"name":"fixture","value":"local-only","domain":"quark.cn"}])).unwrap();
+        core.replace_cookies(json!([{"name":"fixture","value":"local-only","domain":"quark.cn"}]))
+            .unwrap();
         let generation = core.session_generation();
         let background = json!({"background":true});
-        assert_eq!(core.metadata_timeout(&background), Some(Duration::from_secs(6)));
+        assert_eq!(
+            core.metadata_timeout(&background),
+            Some(Duration::from_secs(6))
+        );
         assert_eq!(core.metadata_timeout(&Value::Null), None);
-        core.call("settings.set", json!({"backgroundMetadataTimeoutSeconds":0})).await.unwrap();
+        core.call(
+            "settings.set",
+            json!({"backgroundMetadataTimeoutSeconds":0}),
+        )
+        .await
+        .unwrap();
         assert_eq!(core.metadata_timeout(&background), None);
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = Url::parse(&format!("http://{}/1/clouddrive/member", listener.local_addr().unwrap())).unwrap();
+        let url = Url::parse(&format!(
+            "http://{}/1/clouddrive/member",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
         let worker = std::thread::spawn(move || {
             for (response, delay_ms) in [
                 (b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{".as_slice(), 300),
@@ -2455,12 +2684,22 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(delay_ms));
             }
         });
-        let error = core.request_once(generation, Method::GET, url.clone(), None, Duration::from_millis(100))
-            .await.unwrap_err();
+        let error = core
+            .request_once(
+                generation,
+                Method::GET,
+                url.clone(),
+                None,
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap_err();
         assert_eq!(error.code, "TIMEOUT");
         assert_eq!(error.http_status, Some(200));
-        let error = core.request_once(generation, Method::POST, url, None, Duration::from_secs(2))
-            .await.unwrap_err();
+        let error = core
+            .request_once(generation, Method::POST, url, None, Duration::from_secs(2))
+            .await
+            .unwrap_err();
         assert_eq!(error.code, "SERVER");
         assert_eq!(error.http_status, Some(503));
         worker.join().unwrap();
@@ -2485,11 +2724,13 @@ mod tests {
             });
             let switch = async {
                 // A manual read need not wait for the automatic read's time budget.
-                let manual = core.share_member_request(generation, false, async || Ok(json!("manual")));
+                let manual =
+                    core.share_member_request(generation, false, async || Ok(json!("manual")));
                 assert_eq!(manual.await.unwrap(), json!("manual"));
                 core.call("auth.logout", Value::Null).await.unwrap();
                 let new_generation = core.session_generation();
-                let new = core.share_member_request(new_generation, true, async || Ok(json!("new")));
+                let new =
+                    core.share_member_request(new_generation, true, async || Ok(json!("new")));
                 assert_eq!(new.await.unwrap(), json!("new"));
                 release.send(()).unwrap();
             };
@@ -2537,21 +2778,28 @@ mod tests {
 
     #[tokio::test]
     async fn scoped_download_rejection_cannot_replace_or_expire_drive_login() {
-        use std::{io::{Read, Write}, net::TcpListener};
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
 
         let dir = tempfile::tempdir().unwrap();
         let core = Core::open_no_proxy(dir.path()).unwrap();
-        core.replace_cookies(json!([{"name":"__pus","value":"drive","domain":"quark.cn"}])).unwrap();
-        core.set_settings(json!({"downloadChannel":"fast"})).unwrap();
+        core.replace_cookies(json!([{"name":"__pus","value":"drive","domain":"quark.cn"}]))
+            .unwrap();
         let generation = core.session_generation();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = Url::parse(&format!(
-            "http://{}/1/clouddrive/file/download", listener.local_addr().unwrap()
-        )).unwrap();
+            "http://{}/1/clouddrive/file/download",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
         let worker = std::thread::spawn(move || {
             for status in ["200 OK", "401 Unauthorized", "401 Unauthorized"] {
                 let (mut socket, _) = listener.accept().unwrap();
-                socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
                 let mut request = [0; 4096];
                 assert!(socket.read(&mut request).unwrap() > 0);
                 let body = r#"{"status":401,"code":31004}"#;
@@ -2559,13 +2807,24 @@ mod tests {
             }
         });
         for scoped in [true, true, false] {
-            let body = if scoped { json!({"token":"fixture"}) } else { json!({}) };
-            let error = core.request_once(generation, Method::POST, url.clone(), Some(&body),
-                Duration::from_secs(3)).await.unwrap_err();
+            let body = if scoped {
+                json!({"token":"fixture"})
+            } else {
+                json!({})
+            };
+            let error = core
+                .request_once(
+                    generation,
+                    Method::POST,
+                    url.clone(),
+                    Some(&body),
+                    Duration::from_secs(3),
+                )
+                .await
+                .unwrap_err();
             if scoped {
                 assert_eq!(core.cookie_header(), "__pus=drive");
                 assert_eq!(error.code, "FORBIDDEN");
-                assert_eq!(core.call_status()["fastSelected"], true);
                 let restored = Core::open_no_proxy(dir.path()).unwrap();
                 assert_eq!(restored.cookie_header(), "__pus=drive");
                 assert_eq!(restored.call_status()["loggedIn"], true);
@@ -2694,57 +2953,24 @@ mod tests {
         assert!(!worth_consuming_coupon(100 * 1024 * 1024, "SUPER_VIP"));
     }
 
-    #[tokio::test]
-    async fn one_login_is_enough_and_fast_selection_is_bound_to_the_user() {
-        let tmp = tempfile::tempdir().unwrap();
-        let core = Core::open_no_proxy(tmp.path()).unwrap();
-        let login = |uid: &str| VerifiedLogin {
-            generation: core.session_generation(),
-            cookies: json!([{"name":"__pus","value":"fixture","domain":"quark.cn","path":"/"}]),
-            uid: uid.to_owned(),
-        };
-        let url = Url::parse("https://pan.quark.cn/desktop/account/userinfo").unwrap();
-        assert!(core.set_settings(json!({"downloadChannel":"fast"})).is_err());
-        core.commit_login(login("42")).unwrap();
-        assert_eq!(core.settings()["downloadChannel"], "standard");
-        assert_eq!(core.call_status()["fastCredReady"], true);
-        core.set_settings(json!({"downloadChannel":"fast"})).unwrap();
-        let old = core.session_generation();
-        assert!(core.shared_cookie_in_session(old, &url).is_some());
-        assert!(core.shared_cookie_in_session(old, &Url::parse("https://example.org/").unwrap()).is_none());
-        core.commit_login(login("42")).unwrap();
-        assert!(core.shared_cookie_in_session(old, &url).is_none());
-        assert_eq!(core.settings()["downloadChannel"], "fast");
-        assert_eq!(Core::open_no_proxy(tmp.path()).unwrap().settings()["downloadChannel"], "fast");
-        core.commit_login(login("77")).unwrap();
-        assert_eq!(core.settings()["downloadChannel"], "standard");
-        let stale = json!({"downloadChannel":"fast","channelGeneration":old});
-        assert_eq!(core.set_settings(stale).unwrap_err().code, "ABORTED");
-        core.set_settings(json!({"downloadChannel":"fast"})).unwrap();
-        core.commit_login(login("")).unwrap();
-        assert_eq!(core.settings()["downloadChannel"], "standard");
-        core.set_settings(json!({"downloadChannel":"fast"})).unwrap();
-        core.call("auth.logout", Value::Null).await.unwrap();
-        assert_eq!(core.call_status()["fastCredReady"], false);
-        assert_eq!(core.settings()["downloadChannel"], "standard");
-    }
-
     #[test]
-    fn legacy_rejection_does_not_disable_the_drive_login_or_trigger_a_send() {
+    fn legacy_rejection_does_not_disable_the_drive_login() {
         let tmp = tempfile::tempdir().unwrap();
         let core = Core::open_no_proxy(tmp.path()).unwrap();
-        core.replace_cookies(json!([{"name":"__pus","value":"test","domain":"quark.cn"}])).unwrap();
+        core.replace_cookies(json!([{"name":"__pus","value":"test","domain":"quark.cn"}]))
+            .unwrap();
         core.update_state(None, false, |doc| {
-            doc["settings"]["downloadChannel"] = json!("fast");
             doc["auxAuth"] = json!({"reauthRequired":true, "ticket":"obsolete"});
-        }).unwrap();
+        })
+        .unwrap();
         let restored = Core::open_no_proxy(tmp.path()).unwrap();
         let status = restored.call_status();
         assert_eq!(status["loggedIn"], true);
-        assert_eq!(status["fastReauthRequired"], false);
-        assert_eq!(status["fastSelected"], false);
-        assert_eq!(restored.settings()["downloadChannel"], "standard");
-        assert!(store::LocalStore::open(tmp.path()).unwrap().1.get("auxAuth").is_none());
+        assert!(store::LocalStore::open(tmp.path())
+            .unwrap()
+            .1
+            .get("auxAuth")
+            .is_none());
     }
 
     #[test]
@@ -2752,11 +2978,23 @@ mod tests {
         let mut doc = json!({"cookies":[{"name":"__pus","value":"fixture","domain":"quark.cn"}]});
         let profile = Url::parse(BROWSER_PROFILE_URL).unwrap();
         assert!(session::shared_login_header(&doc, &profile).is_some());
-        doc["cookies"].as_array_mut().unwrap().push(json!({"name":"__pus","value":"other","domain":"pan.quark.cn"}));
+        doc["cookies"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"__pus","value":"other","domain":"pan.quark.cn"}));
         assert!(session::shared_login_header(&doc, &profile).is_none());
-        assert!(server_uid(&json!({"data":{}, "cookies":[{"name":"__uid","value":"42"}]})).is_empty());
-        assert_eq!(qr_user_id(&json!({"data":{"uid":42}}), &json!({})).unwrap(), "42");
-        assert!(qr_user_id(&json!({"data":{"uid":42}}), &json!({"data":{"user_id":"other"}})).is_err());
+        assert!(
+            server_uid(&json!({"data":{}, "cookies":[{"name":"__uid","value":"42"}]})).is_empty()
+        );
+        assert_eq!(
+            qr_user_id(&json!({"data":{"uid":42}}), &json!({})).unwrap(),
+            "42"
+        );
+        assert!(qr_user_id(
+            &json!({"data":{"uid":42}}),
+            &json!({"data":{"user_id":"other"}})
+        )
+        .is_err());
     }
 
     #[test]
@@ -2785,9 +3023,18 @@ mod tests {
         );
         let drive_hdr = session::cookie_header(&jar);
         assert!(drive_hdr.contains("__pus=pus-val"), "drive_hdr={drive_hdr}");
-        assert!(drive_hdr.contains("_UP_F7E_8D_=uop-tok"), "drive_hdr={drive_hdr}");
-        assert!(!drive_hdr.contains("_UP_28A_52_"), "uop host-only leaked: {drive_hdr}");
-        assert!(!drive_hdr.contains("ctoken="), "pan host-only leaked: {drive_hdr}");
+        assert!(
+            drive_hdr.contains("_UP_F7E_8D_=uop-tok"),
+            "drive_hdr={drive_hdr}"
+        );
+        assert!(
+            !drive_hdr.contains("_UP_28A_52_"),
+            "uop host-only leaked: {drive_hdr}"
+        );
+        assert!(
+            !drive_hdr.contains("ctoken="),
+            "pan host-only leaked: {drive_hdr}"
+        );
 
         // 1. Domainless & explicit pan.quark.cn/.pan.quark.cn auth cookies must widen to quark.cn Path=/
         let mut jar_explicit = json!({ "cookies": [] });
@@ -2825,8 +3072,14 @@ mod tests {
             true,
         );
         let after_del = session::cookie_header_for_path(&jar_explicit, "/1/clouddrive/config");
-        assert!(after_del.contains("__pus=pus-dom"), "live __pus wiped: {after_del}");
-        assert!(after_del.contains("__uus=uus-dom"), "live __uus wiped: {after_del}");
+        assert!(
+            after_del.contains("__pus=pus-dom"),
+            "live __pus wiped: {after_del}"
+        );
+        assert!(
+            after_del.contains("__uus=uus-dom"),
+            "live __uus wiped: {after_del}"
+        );
 
         // 3. Zero-PII cookie summary must only emit names/attributes, never secret values
         let summary = session::summarize_set_cookie_names(&[
@@ -2834,7 +3087,10 @@ mod tests {
             "ctoken=PAN_SECRET; Path=/".into(),
         ]);
         let joined = summary.join(",");
-        assert!(joined.contains("__pus(dom=pan.quark.cn,path=/)"), "joined={joined}");
+        assert!(
+            joined.contains("__pus(dom=pan.quark.cn,path=/)"),
+            "joined={joined}"
+        );
         assert!(!joined.contains("TOP_SECRET_VALUE") && !joined.contains("PAN_SECRET"));
 
         let mut doc = json!({});
@@ -2853,10 +3109,151 @@ async fn stale_write_generation_is_rejected_before_any_cloud_request() {
     let old = core.session_generation();
     core.call("auth.logout", Value::Null).await.unwrap();
     for method in [
-        "fs.mkdir", "fs.rename", "fs.copy", "fs.move", "fs.remove",
-        "fs.revertRevision", "recycle.remove", "recycle.recover", "coupon.consume",
+        "fs.mkdir",
+        "fs.rename",
+        "fs.copy",
+        "fs.move",
+        "fs.remove",
+        "fs.revertRevision",
+        "recycle.remove",
+        "recycle.recover",
+        "coupon.consume",
     ] {
         let args = json!({"_expectedSessionGeneration":old});
-        assert_eq!(core.call(method, args).await.unwrap_err().code, "ABORTED", "{method}");
+        assert_eq!(
+            core.call(method, args).await.unwrap_err().code,
+            "ABORTED",
+            "{method}"
+        );
     }
+}
+
+#[test]
+fn download_handoff_keeps_only_a_validated_url_and_matching_request_headers() {
+    let envelope = json!({
+        "status": 200,
+        "code": 0,
+        "data": [{
+            "download_url": "https://dl-pc.drive.quark.cn/file?sign=synthetic",
+            "size": "4096",
+            "md5": "0123456789ABCDEF0123456789ABCDEF"
+        }]
+    });
+    let snapshot = json!({"cookies":[
+        {"name":"__pus", "value":"synthetic", "domain":"quark.cn", "path":"/"},
+        {"name":"scoped", "value":"path-only", "domain":"dl-pc.drive.quark.cn", "path":"/private/", "hostOnly":true},
+        {"name":"api_only", "value":"private", "domain":"drive-pc.quark.cn", "path":"/", "hostOnly":true}
+    ]});
+    let handoff = parse_download_handoff(&envelope, &snapshot).unwrap();
+    assert_eq!(
+        handoff.url,
+        "https://dl-pc.drive.quark.cn/file?sign=synthetic"
+    );
+    assert_eq!(handoff.size, Some(4096));
+    assert_eq!(
+        handoff.md5.as_deref(),
+        Some("0123456789abcdef0123456789abcdef")
+    );
+    assert!(!handoff
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("Cookie")));
+    let public_path = Url::parse("https://dl-pc.drive.quark.cn/file").unwrap();
+    assert_eq!(
+        handoff.cookie_header_for_url(&public_path),
+        "__pus=synthetic"
+    );
+    let private_path = Url::parse("https://dl-pc.drive.quark.cn/private/file").unwrap();
+    let private_cookie = handoff.cookie_header_for_url(&private_path);
+    assert!(private_cookie.contains("__pus=synthetic"));
+    assert!(private_cookie.contains("scoped=path-only"));
+    assert!(!private_cookie.contains("api_only"));
+    assert!(handoff
+        .cookie_header_for_url(&Url::parse("http://dl-pc.drive.quark.cn/private/").unwrap())
+        .is_empty());
+    assert!(handoff
+        .cookie_header_for_url(&Url::parse("https://example.com/").unwrap())
+        .is_empty());
+    assert!(handoff
+        .headers
+        .iter()
+        .any(|(name, value)| { name == "Referer" && value == "https://pan.quark.cn/" }));
+    assert!(handoff.headers.iter().any(|(name, _)| name == "User-Agent"));
+
+    let invalid_digest = json!({
+        "data": [{
+            "download_url": "https://cdn.example.test/file?sign=synthetic",
+            "md5": "not-an-md5"
+        }]
+    });
+    assert_eq!(
+        parse_download_handoff(&invalid_digest, &json!({"cookies":[]}))
+            .unwrap()
+            .md5,
+        None
+    );
+
+    let forbidden = json!({
+        "data": [{"download_url": "file:///tmp/synthetic", "size": 1}]
+    });
+    assert_eq!(
+        parse_download_handoff(&forbidden, &json!({"cookies":[]}))
+            .err()
+            .unwrap()
+            .code,
+        "SERVER"
+    );
+
+    let insecure = json!({"data":[{"download_url":"http://dl-pc.drive.quark.cn/file"}]});
+    let insecure = parse_download_handoff(&insecure, &snapshot).unwrap();
+    assert!(!insecure.headers.iter().any(|(name, _)| name == "Cookie"));
+}
+
+#[tokio::test]
+async fn request_cookie_snapshot_is_not_replaced_by_response_rotation() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::open_no_proxy(dir.path()).unwrap();
+    core.replace_cookies(json!([{
+        "name": "__puus",
+        "value": "before-rotation",
+        "domain": "quark.cn",
+        "path": "/"
+    }]))
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/1/clouddrive/file/download",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = [0u8; 8192];
+        assert!(socket.read(&mut request).unwrap() > 0);
+        let body = r#"{"status":200,"code":0,"data":[]}"#;
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nSet-Cookie: __puus=after-rotation; Domain=.quark.cn; Path=/\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+    });
+    let (_, cookie) = core
+        .request_once_with_cookie(
+            core.session_generation(),
+            Method::POST,
+            url,
+            Some(&json!({"fids": ["synthetic"]})),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+    worker.join().unwrap();
+    assert!(cookie.header.contains("__puus=before-rotation"));
+    assert!(!cookie.header.contains("after-rotation"));
+    assert!(core.cookie_header().contains("__puus=after-rotation"));
 }

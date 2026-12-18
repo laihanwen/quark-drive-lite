@@ -132,10 +132,7 @@ fn accepted(env: &Value) -> Value {
         !truth(&r["failed"])
             && st_num != Some(3)
             && r["success"] != false
-            && (truth(&r["finish"])
-                || truth(&r["done"])
-                || st_num == Some(2)
-                || st_str == "finish")
+            && (truth(&r["finish"]) || truth(&r["done"]) || st_num == Some(2) || st_str == "finish")
     });
     let mut out = if id.is_empty() {
         json!({"done":true})
@@ -159,10 +156,8 @@ pub(crate) fn accepted_checked(env: &Value) -> Result<Value> {
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        let finished = truth(&r["finish"])
-            || truth(&r["done"])
-            || st_num == Some(2)
-            || st_str == "finish";
+        let finished =
+            truth(&r["finish"]) || truth(&r["done"]) || st_num == Some(2) || st_str == "finish";
         if truth(&r["failed"])
             || st_num == Some(3)
             || matches!(
@@ -194,7 +189,15 @@ fn task_entry(value: &Value) -> Result<Value> {
     // Explicit failure always wins over completion flags.
     if truth(&value["failed"])
         || status_num == Some(3)
-        || ["fail", "failed", "failure", "error", "cancelled", "canceled"].contains(&status.as_str())
+        || [
+            "fail",
+            "failed",
+            "failure",
+            "error",
+            "cancelled",
+            "canceled",
+        ]
+        .contains(&status.as_str())
         || (finished && value["success"] == false)
     {
         return Err(Error::new("TASK_FAILED", "云端文件操作失败，请刷新后重试"));
@@ -361,7 +364,8 @@ fn storage_source_label(key: &str) -> &'static str {
 
 fn parse_dir_detail(fid: &str, env: &Value) -> Value {
     let data = &env["data"];
-    let size = ["include_items_size", "total_size", "size"].into_iter()
+    let size = ["include_items_size", "total_size", "size"]
+        .into_iter()
         .filter_map(|key| data.get(key))
         .map(|value| number(value, -1))
         .find(|&value| value >= 0);
@@ -430,7 +434,11 @@ fn parse_archive_preview(env: &Value, page: i64, size: i64) -> Value {
             let dir = truth(raw.get("is_folder").unwrap_or(&raw["dir"]));
             let path = html_escape::decode_html_entities(&text(&raw["path"])).into_owned();
             let path_no = number(&raw["path_no"], 0);
-            let sz = if dir { 0 } else { number(&raw["size"], 0).max(0) };
+            let sz = if dir {
+                0
+            } else {
+                number(&raw["size"], 0).max(0)
+            };
             let updated_at = number(&raw["updated_at"], 0);
             let ext = if dir {
                 String::new()
@@ -514,7 +522,10 @@ fn parse_archive_task(env: &Value) -> Result<Value> {
         )
         || (done && raw["success"] == false);
     if failed {
-        return Err(Error::new("TASK_FAILED", "云解压任务失败，请检查密码、空间或文件格式后重试"));
+        return Err(Error::new(
+            "TASK_FAILED",
+            "云解压任务失败，请检查密码、空间或文件格式后重试",
+        ));
     }
     let progress_raw = number(&raw["progress"], if done { 1000 } else { 0 }).clamp(0, 1000);
     let pct = if done {
@@ -552,7 +563,11 @@ fn parse_recycle_page(env: &Value, page: i64, size: i64) -> Value {
             let expire_at = number(&raw["move_deep_recycle_at"], 0);
             let remain_ms = number(&raw["invisible_remain"], -1);
             base["recordId"] = json!(record_id);
-            base["pdirName"] = json!(if pdir_name.is_empty() { "全部文件".to_owned() } else { pdir_name });
+            base["pdirName"] = json!(if pdir_name.is_empty() {
+                "全部文件".to_owned()
+            } else {
+                pdir_name
+            });
             base["deletedAt"] = json!(deleted_at);
             base["expireAt"] = json!(expire_at);
             base["remainMs"] = json!(remain_ms);
@@ -630,7 +645,12 @@ pub(crate) fn page_result(env: &Value, page: i64, size: i64) -> Value {
     json!({"list":entries,"total":total,"page":page,"size":size,"hasMore":has_more})
 }
 impl Core {
-    pub(crate) async fn file_page(&self, generation: u64, params: &Value, search: bool) -> Result<Value> {
+    pub(crate) async fn file_page(
+        &self,
+        generation: u64,
+        params: &Value,
+        search: bool,
+    ) -> Result<Value> {
         let page = number(&params["page"], 1).max(1);
         let size = number(&params["size"], 50).clamp(1, 1000);
         let mut query = vec![
@@ -726,7 +746,11 @@ impl Core {
                         all_found = false;
                         break;
                     }
-                    Err(e) if e.code == "NEED_LOGIN" || e.code == "ABORTED" || e.code == "TASK_FAILED" => {
+                    Err(e)
+                        if e.code == "NEED_LOGIN"
+                            || e.code == "ABORTED"
+                            || e.code == "TASK_FAILED" =>
+                    {
                         return Err(e);
                     }
                     Err(_) => {
@@ -1171,7 +1195,9 @@ mod tests {
         );
         // 3=fail -> TASK_FAILED
         assert_eq!(
-            task_entry(&json!({"task_id":"t","status":3})).unwrap_err().code,
+            task_entry(&json!({"task_id":"t","status":3}))
+                .unwrap_err()
+                .code,
             "TASK_FAILED"
         );
         assert_eq!(
@@ -1221,7 +1247,10 @@ mod tests {
         assert_eq!(crumbs.len(), 2);
         assert_eq!(crumbs[1]["fid"], "d1");
         assert_eq!(crumbs[1]["name"], "R&D <2026> \"Alpha\"");
-        assert_eq!(required(&json!("  trimmed.txt  "), "新名称").unwrap(), "trimmed.txt");
+        assert_eq!(
+            required(&json!("  trimmed.txt  "), "新名称").unwrap(),
+            "trimmed.txt"
+        );
     }
     #[test]
     fn crumbs_fallback_reconstructs_full_path_and_parent_from_file_info() {
@@ -1303,14 +1332,20 @@ mod tests {
         assert_eq!(ap["list"][1]["ext"], "txt");
         assert_eq!(ap["hasMore"], false);
 
-        let at_run = parse_archive_task(&json!({"data": {"task_id": "t1", "status": 1, "progress": 425}})).unwrap();
+        let at_run =
+            parse_archive_task(&json!({"data": {"task_id": "t1", "status": 1, "progress": 425}}))
+                .unwrap();
         assert_eq!(at_run["done"], false);
         assert_eq!(at_run["progress"], 42.5);
-        let at_done = parse_archive_task(&json!({"data": {"task_id": "t1", "status": 2, "progress": 1000}})).unwrap();
+        let at_done =
+            parse_archive_task(&json!({"data": {"task_id": "t1", "status": 2, "progress": 1000}}))
+                .unwrap();
         assert_eq!(at_done["done"], true);
         assert_eq!(at_done["progress"], 100.0);
         assert_eq!(
-            parse_archive_task(&json!({"data": {"task_id": "t1", "status": 3}})).unwrap_err().code,
+            parse_archive_task(&json!({"data": {"task_id": "t1", "status": 3}}))
+                .unwrap_err()
+                .code,
             "TASK_FAILED"
         );
 
@@ -1390,7 +1425,8 @@ mod tests {
         assert_eq!(missing_sz["size"], 0);
         assert_eq!(missing_sz["sizeKnown"], false);
 
-        let zero_sz = file_item(&json!({"fid": "f1", "file_name": "empty.txt", "dir": false, "size": 0}));
+        let zero_sz =
+            file_item(&json!({"fid": "f1", "file_name": "empty.txt", "dir": false, "size": 0}));
         assert_eq!(zero_sz["size"], 0);
         assert_eq!(zero_sz["sizeKnown"], true);
 

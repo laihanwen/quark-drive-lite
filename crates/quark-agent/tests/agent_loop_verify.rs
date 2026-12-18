@@ -101,7 +101,11 @@ mod fake {
                         let fid = p["fid"].as_str().unwrap_or("");
                         match self.nodes.lock().unwrap().get(fid) {
                             Some(n) => Ok(json!({ "item": n.clone() })),
-                            None => Err(AgentToolError::from_upstream("NOT_FOUND", "未找到该文件", None)),
+                            None => Err(AgentToolError::from_upstream(
+                                "NOT_FOUND",
+                                "未找到该文件",
+                                None,
+                            )),
                         }
                     }
                     "fs.list" => {
@@ -114,7 +118,9 @@ mod fake {
                             .filter(|n| n["pdirFid"].as_str() == Some(parent))
                             .cloned()
                             .collect();
-                        Ok(json!({"list": list, "total": list.len(), "page":1, "size":200, "hasMore": false}))
+                        Ok(
+                            json!({"list": list, "total": list.len(), "page":1, "size":200, "hasMore": false}),
+                        )
                     }
                     "fs.mkdir" => {
                         let name = p["name"].as_str().unwrap_or("");
@@ -124,7 +130,10 @@ mod fake {
                         Ok(json!({"done": true}))
                     }
                     "fs.rename" => {
-                        self.rename(p["fid"].as_str().unwrap_or(""), p["name"].as_str().unwrap_or(""));
+                        self.rename(
+                            p["fid"].as_str().unwrap_or(""),
+                            p["name"].as_str().unwrap_or(""),
+                        );
                         Ok(json!({"done": true}))
                     }
                     "fs.move" => {
@@ -137,14 +146,26 @@ mod fake {
                         Ok(json!({"done": true}))
                     }
                     "fs.remove" => {
-                        let fids: Vec<String> = p["fids"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+                        let fids: Vec<String> = p["fids"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         self.remove_nodes(&fids);
                         Ok(json!({"done": true}))
                     }
                     "fs.waitTask" => Ok(json!({"done": true})),
-                    "auth.status" => Ok(json!({"loggedIn": true, "expired": false, "nickname": "验证", "memberLabel": ""})),
+                    "auth.status" => Ok(
+                        json!({"loggedIn": true, "expired": false, "nickname": "验证", "memberLabel": ""}),
+                    ),
                     "auth.quota" => Ok(json!({"total": 100, "used": 10, "free": 90})),
-                    _ => Err(AgentToolError::new(AgentError::InvalidArg, format!("fake 未实现 {method}"))),
+                    _ => Err(AgentToolError::new(
+                        AgentError::InvalidArg,
+                        format!("fake 未实现 {method}"),
+                    )),
                 }
             })
         }
@@ -162,7 +183,10 @@ mod fake {
                         self.uploads.lock().unwrap().push(params.clone());
                         Ok(json!(["task-up"]))
                     }
-                    _ => Err(AgentToolError::new(AgentError::InvalidArg, format!("fake 未实现 {method}"))),
+                    _ => Err(AgentToolError::new(
+                        AgentError::InvalidArg,
+                        format!("fake 未实现 {method}"),
+                    )),
                 }
             })
         }
@@ -189,7 +213,11 @@ struct Harness {
 impl Harness {
     fn new() -> Self {
         // 短路径（Unix socket SUN_LEN 限制）
-        let short_base=if cfg!(unix){PathBuf::from("/tmp")}else{std::env::temp_dir()};
+        let short_base = if cfg!(unix) {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
         let dir = short_base.join(format!(
             "qk-loop-{}-{}",
             std::process::id(),
@@ -210,7 +238,10 @@ impl Harness {
         }
         impl ConfigSource for Src {
             fn access(&self) -> AccessSnapshot {
-                AccessSnapshot { enabled: true, token: self.token.clone() }
+                AccessSnapshot {
+                    enabled: true,
+                    token: self.token.clone(),
+                }
             }
             fn scope(&self) -> ScopeSnapshot {
                 ScopeSnapshot {
@@ -223,17 +254,33 @@ impl Harness {
             }
         }
         let gateway = Arc::new(AgentGateway::new(
-            Arc::new(Src { token: token.clone(), dir: dir.clone() }),
+            Arc::new(Src {
+                token: token.clone(),
+                dir: dir.clone(),
+            }),
             tools.clone() as Arc<dyn ToolRegistry>,
             journal,
         ));
-        #[cfg(unix)] let sock = dir.join("bridge.sock").to_string_lossy().to_string();
-        #[cfg(windows)] let sock=format!(r"\\.\pipe\qk-loop-{}",uuid::Uuid::new_v4());
-        Self { drive, tools, gateway, token, sock, dir, results: Mutex::new(Vec::new()) }
+        #[cfg(unix)]
+        let sock = dir.join("bridge.sock").to_string_lossy().to_string();
+        #[cfg(windows)]
+        let sock = format!(r"\\.\pipe\qk-loop-{}", uuid::Uuid::new_v4());
+        Self {
+            drive,
+            tools,
+            gateway,
+            token,
+            sock,
+            dir,
+            results: Mutex::new(Vec::new()),
+        }
     }
 
     fn record(&self, name: &str, ok: bool, detail: String) {
-        self.results.lock().unwrap().push((name.to_string(), ok, detail));
+        self.results
+            .lock()
+            .unwrap()
+            .push((name.to_string(), ok, detail));
     }
 
     async fn call_tool(&self, name: &str, args: Value) -> Value {
@@ -258,76 +305,183 @@ async fn agent_loop_verify() {
     // 步骤 1：drive_status 就绪且无凭据泄漏
     let s = h.call_tool("drive_status", json!({})).await;
     let leak = s.to_string().to_lowercase();
-    let no_leak = !["token", "cookie", "authorization", "secret"].iter().any(|k| leak.contains(k));
-    h.record("drive_status 就绪且无凭据", s.get("logged_in") == Some(&json!(true)) && no_leak, s.to_string());
+    let no_leak = !["token", "cookie", "authorization", "secret"]
+        .iter()
+        .any(|k| leak.contains(k));
+    h.record(
+        "drive_status 就绪且无凭据",
+        s.get("logged_in") == Some(&json!(true)) && no_leak,
+        s.to_string(),
+    );
 
     // 步骤 2：list_dir 分页上限压到 200
-    let d = h.call_tool("list_dir", json!({"pdir_fid":"root","size":500})).await;
-    h.record("list_dir size 上限 200 并提示截断", d["size"] == json!(200) && d["truncated"] == json!(true), d.to_string());
+    let d = h
+        .call_tool("list_dir", json!({"pdir_fid":"root","size":500}))
+        .await;
+    h.record(
+        "list_dir size 上限 200 并提示截断",
+        d["size"] == json!(200) && d["truncated"] == json!(true),
+        d.to_string(),
+    );
 
     // 步骤 3：create_folder 返回可直接使用的 fid
-    let c = h.call_tool("create_folder", json!({"parent_fid":"root","name":"整理"})).await;
+    let c = h
+        .call_tool("create_folder", json!({"parent_fid":"root","name":"整理"}))
+        .await;
     let dir_fid = c["created_fid"].as_str().unwrap_or("").to_string();
-    h.record("create_folder 可见且返回 fid", !dir_fid.is_empty() && c["visible"] == json!(true), c.to_string());
+    h.record(
+        "create_folder 可见且返回 fid",
+        !dir_fid.is_empty() && c["visible"] == json!(true),
+        c.to_string(),
+    );
 
     // 步骤 4：tree_dir 深度与条目上限
     h.drive.add("f1", "a.txt", false, "root", 3);
     h.drive.add("f2", "b.jpg", false, "root", 5);
     h.drive.mkdir("sub1", "子", "root");
     h.drive.add("f3", "c.txt", false, "sub1", 7);
-    let t = h.call_tool("tree_dir", json!({"root_fid":"root","max_depth":1,"max_entries":100})).await;
-    h.record("tree_dir 深度 1 截住子目录并报告 incomplete", t["incomplete_subtrees"] == json!(2) && t["count"] == json!(2), t.to_string());
+    let t = h
+        .call_tool(
+            "tree_dir",
+            json!({"root_fid":"root","max_depth":1,"max_entries":100}),
+        )
+        .await;
+    h.record(
+        "tree_dir 深度 1 截住子目录并报告 incomplete",
+        t["incomplete_subtrees"] == json!(2) && t["count"] == json!(2),
+        t.to_string(),
+    );
 
     // 步骤 5：plan_create 生成计划并绑定哈希
-    let p = h.call_tool("plan_create", json!({"root_fid":"root","by":"ext"})).await;
+    let p = h
+        .call_tool("plan_create", json!({"root_fid":"root","by":"ext"}))
+        .await;
     let plan_id = p["plan"]["plan_id"].as_str().unwrap_or("").to_string();
     let revision = p["plan"]["revision"].as_u64().unwrap_or(0);
     let hash = p["plan"]["content_hash"].as_str().unwrap_or("").to_string();
-    h.record("plan_create 计划含摘要与条目预览", !plan_id.is_empty() && p["entries"].as_array().map(|a| !a.is_empty()).unwrap_or(false), p.to_string());
+    h.record(
+        "plan_create 计划含摘要与条目预览",
+        !plan_id.is_empty()
+            && p["entries"]
+                .as_array()
+                .map(|a| !a.is_empty())
+                .unwrap_or(false),
+        p.to_string(),
+    );
 
     // 步骤 6：缺 content_hash 拒绝执行
-    let e1 = h.call_tool("plan_execute", json!({"plan_id":plan_id,"revision":revision})).await;
-    h.record("plan_execute 缺哈希 → AGENT_PLAN_STALE", e1["error"]["code"] == json!("AGENT_PLAN_STALE"), e1.to_string());
+    let e1 = h
+        .call_tool(
+            "plan_execute",
+            json!({"plan_id":plan_id,"revision":revision}),
+        )
+        .await;
+    h.record(
+        "plan_execute 缺哈希 → AGENT_PLAN_STALE",
+        e1["error"]["code"] == json!("AGENT_PLAN_STALE"),
+        e1.to_string(),
+    );
 
     // 步骤 7：正确授权执行成功
-    let e2 = h.call_tool("plan_execute", json!({"plan_id":plan_id,"revision":revision,"content_hash":hash})).await;
-    h.record("plan_execute 全部受理", e2["summary"]["accepted"] == json!(2) && e2["partial"] == json!(false), e2.to_string());
+    let e2 = h
+        .call_tool(
+            "plan_execute",
+            json!({"plan_id":plan_id,"revision":revision,"content_hash":hash}),
+        )
+        .await;
+    h.record(
+        "plan_execute 全部受理",
+        e2["summary"]["accepted"] == json!(2) && e2["partial"] == json!(false),
+        e2.to_string(),
+    );
 
     // 步骤 8：重复执行 → CONFLICT
-    let e3 = h.call_tool("plan_execute", json!({"plan_id":plan_id,"revision":revision,"content_hash":p["plan"]["content_hash"]})).await;
-    h.record("plan_execute 重复执行 → AGENT_CONFLICT", e3["error"]["code"] == json!("AGENT_CONFLICT"), e3.to_string());
+    let e3 = h
+        .call_tool(
+            "plan_execute",
+            json!({"plan_id":plan_id,"revision":revision,"content_hash":p["plan"]["content_hash"]}),
+        )
+        .await;
+    h.record(
+        "plan_execute 重复执行 → AGENT_CONFLICT",
+        e3["error"]["code"] == json!("AGENT_CONFLICT"),
+        e3.to_string(),
+    );
 
     // 步骤 9：move 拒绝移入自身子目录
-    let m = h.call_tool("move_entries", json!({"fids":["root"],"to_fid":dir_fid})).await;
-    h.record("move 移入自身子目录被拒", m["error"]["code"] == json!("AGENT_INVALID_ARG"), m.to_string());
+    let m = h
+        .call_tool("move_entries", json!({"fids":["root"],"to_fid":dir_fid}))
+        .await;
+    h.record(
+        "move 移入自身子目录被拒",
+        m["error"]["code"] == json!("AGENT_INVALID_ARG"),
+        m.to_string(),
+    );
 
     // 步骤 10：upload 本地路径不在授权目录 → OUT_OF_SCOPE（范围校验先于名称清洗，顺序正确）
     let unauth_path = std::env::temp_dir()
         .join("qdl-unauthorized-x")
         .to_string_lossy()
         .into_owned();
-    let bad_up = h.call_tool("upload_file", json!({"local_path":unauth_path,"name":"../evil"})).await;
-    h.record("upload 未授权本地路径被拒", bad_up["error"]["code"] == json!("AGENT_OUT_OF_SCOPE"), bad_up.to_string());
+    let bad_up = h
+        .call_tool(
+            "upload_file",
+            json!({"local_path":unauth_path,"name":"../evil"}),
+        )
+        .await;
+    h.record(
+        "upload 未授权本地路径被拒",
+        bad_up["error"]["code"] == json!("AGENT_OUT_OF_SCOPE"),
+        bad_up.to_string(),
+    );
 
     // 步骤 11：delete_entries 双阶段
     h.drive.add("del1", "待删.txt", false, "root", 1);
-    let dry = h.call_tool("delete_entries", json!({"fids":["del1"]})).await;
+    let dry = h
+        .call_tool("delete_entries", json!({"fids":["del1"]}))
+        .await;
     let dry_ok = dry["dry_run"] == json!(true) && dry["entries"][0]["name"] == json!("待删.txt");
     h.record("delete dry_run 只列目标", dry_ok, dry.to_string());
-    let wrong = h.call_tool("delete_entries", json!({"fids":["del1"],"dry_run":false,"confirm_names":["错名"]})).await;
-    h.record("delete confirm 不匹配 → AGENT_CONFLICT", wrong["error"]["code"] == json!("AGENT_CONFLICT"), wrong.to_string());
-    let del = h.call_tool("delete_entries", json!({"fids":["del1"],"dry_run":false,"confirm_names":["待删.txt"]})).await;
-    h.record("delete 确认后逐项 deleted", del["results"][0]["status"] == json!("deleted") && del["deleted_to_recycle"] == json!(true), del.to_string());
+    let wrong = h
+        .call_tool(
+            "delete_entries",
+            json!({"fids":["del1"],"dry_run":false,"confirm_names":["错名"]}),
+        )
+        .await;
+    h.record(
+        "delete confirm 不匹配 → AGENT_CONFLICT",
+        wrong["error"]["code"] == json!("AGENT_CONFLICT"),
+        wrong.to_string(),
+    );
+    let del = h
+        .call_tool(
+            "delete_entries",
+            json!({"fids":["del1"],"dry_run":false,"confirm_names":["待删.txt"]}),
+        )
+        .await;
+    h.record(
+        "delete 确认后逐项 deleted",
+        del["results"][0]["status"] == json!("deleted") && del["deleted_to_recycle"] == json!(true),
+        del.to_string(),
+    );
 
     // 步骤 12：journal 记录工具调用且脱敏
     let j = h.call_tool("list_journal", json!({"limit":50})).await;
     let records = j["records"].as_array().cloned().unwrap_or_default();
     let has_delete = records.iter().any(|r| r["tool"] == json!("delete_entries"));
     let leak = j.to_string().to_lowercase();
-    h.record("journal 含工具记录且无凭据", has_delete && !leak.contains("secret"), format!("records={}", records.len()));
+    h.record(
+        "journal 含工具记录且无凭据",
+        has_delete && !leak.contains("secret"),
+        format!("records={}", records.len()),
+    );
 
     // 步骤 13：只读模式拦截全部写操作（transfer_control 需要先有任务才到达权限检查）
-    h.drive.uploads.lock().unwrap().push(json!({"localPaths":["/tmp/x"],"pdirFid":"root"}));
+    h.drive
+        .uploads
+        .lock()
+        .unwrap()
+        .push(json!({"localPaths":["/tmp/x"],"pdirFid":"root"}));
     let ctx_ro = ToolContext {
         actor: "ro".into(),
         generation: 1,
@@ -348,7 +502,10 @@ async fn agent_loop_verify() {
         ("upload_file", json!({"local_path":"/tmp/x"})),
         ("save_text_file", json!({"name":"n","text":"t"})),
         ("transfer_control", json!({"task_id":"t","action":"pause"})),
-        ("plan_execute", json!({"plan_id":"p","revision":1,"content_hash":"h"})),
+        (
+            "plan_execute",
+            json!({"plan_id":"p","revision":1,"content_hash":"h"}),
+        ),
         ("delete_entries", json!({"fids":["root"],"dry_run":true})),
     ] {
         let out = match h.tools.execute(&ctx_ro, name, &args).await {
@@ -356,18 +513,26 @@ async fn agent_loop_verify() {
             Err(e) => json!({"error": e.to_json()}),
         };
         let code = out["error"]["code"].as_str().unwrap_or("");
-        let blocked = code == "AGENT_READ_ONLY"
-            || (name == "transfer_control" && code == "AGENT_NOT_FOUND"); // 不存在的任务同样未执行任何动作
+        let blocked =
+            code == "AGENT_READ_ONLY" || (name == "transfer_control" && code == "AGENT_NOT_FOUND"); // 不存在的任务同样未执行任何动作
         if !blocked {
             ro_all_ok = false;
             h.record(&format!("只读拦截 {name}"), false, out.to_string());
         }
     }
-    h.record("只读模式拦截全部 9 个写入口", ro_all_ok, "9 个写工具逐一验证".into());
+    h.record(
+        "只读模式拦截全部 9 个写入口",
+        ro_all_ok,
+        "9 个写工具逐一验证".into(),
+    );
 
     // 步骤 14：真实 Node CLI 子进程走网关
     let script = std::env::var_os("QDL_REPO_ROOT")
-        .map(|r| std::path::PathBuf::from(r).join("tools").join("agent-cli.js"))
+        .map(|r| {
+            std::path::PathBuf::from(r)
+                .join("tools")
+                .join("agent-cli.js")
+        })
         .filter(|p| p.exists())
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| format!("{}/../../tools/agent-cli.js", env!("CARGO_MANIFEST_DIR")));
@@ -392,7 +557,12 @@ async fn agent_loop_verify() {
     h.record(
         "Node CLI 子进程经网关调用 list_dir",
         cli_ok,
-        format!("exit={} stdout={} stderr={}", out.status, stdout.trim(), String::from_utf8_lossy(&out.stderr).trim()),
+        format!(
+            "exit={} stdout={} stderr={}",
+            out.status,
+            stdout.trim(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
     );
 
     h.gateway.stop().await;
