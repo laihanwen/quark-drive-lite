@@ -6934,7 +6934,7 @@
       if (activeView && activeView.hidden) document.activeElement.blur();
     }
     if (viewChanged) {
-      window.scrollTo(0, 0);
+      if (typeof window.scrollTo === 'function') window.scrollTo(0, 0);
       if (document.documentElement) document.documentElement.scrollLeft = 0;
       if (document.body) document.body.scrollLeft = 0;
     }
