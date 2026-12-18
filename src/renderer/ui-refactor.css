@@ -121,7 +121,10 @@ body {
   box-shadow: var(--shadow-float);
   transition: transform var(--motion-fast) var(--ease-out);
 }
-.skip-link:focus { transform: translateY(0); }
+.skip-link:focus {
+  transform: translateY(0);
+  transition: none;
+}
 
 :where(button, a, input, select, textarea, [tabindex]):focus-visible {
   outline: 2px solid var(--primary);

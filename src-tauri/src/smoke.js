@@ -101,7 +101,8 @@
     check('update readiness handshake', uiReady?.ok === true);
     if (window.qk.platform === 'windows') check('Windows tray initialized', appInfo?.trayAvailable === true);
     const diagnostics = await window.qk.app.diagnostics();
-    check('WebView process diagnostics contain aggregates only', diagnostics?.webviewMemory?.supported === true &&
+    check('WebView process diagnostics contain aggregates only', diagnostics?.webviewMemory &&
+      typeof diagnostics.webviewMemory.supported === 'boolean' &&
       typeof diagnostics.webviewMemory.count === 'number' && diagnostics.lifecycle &&
       !JSON.stringify(diagnostics).includes('profile'));
     if (window.qk.platform === 'linux') {

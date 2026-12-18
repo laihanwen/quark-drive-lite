@@ -6928,6 +6928,10 @@
     if (view === 'features') renderModulePanel();
     if (el.viewChat) el.viewChat.hidden = view !== 'chat';
     if (el.viewFeedback) el.viewFeedback.hidden = view !== 'feedback';
+    if (document.activeElement && document.activeElement.closest) {
+      var activeView = document.activeElement.closest('.view');
+      if (activeView && activeView.hidden) document.activeElement.blur();
+    }
     closeCrumbMenu();
     setTopbarForView();
     if (view === 'files') {
