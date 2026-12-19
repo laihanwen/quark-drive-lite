@@ -66,6 +66,7 @@ struct State {
     main_release_generation: Arc<AtomicU64>,
     window_restore_scheduled: Arc<AtomicBool>,
     window_restore_requested: Arc<AtomicBool>,
+    pending_close_request: Arc<Mutex<Option<Value>>>,
     window_ops: Arc<tokio::sync::Mutex<()>>,
     background_release_ack: BackgroundReleaseAck,
     background_release_notify: Arc<tokio::sync::Notify>,
@@ -93,6 +94,7 @@ struct ShutdownCoordinatorInner {
     done: AtomicBool,
     wait_lock: Mutex<()>,
     wait_cv: Condvar,
+    session_report: Mutex<Option<Value>>,
 }
 
 impl Default for ShutdownCoordinator {
@@ -102,6 +104,7 @@ impl Default for ShutdownCoordinator {
             done: AtomicBool::new(false),
             wait_lock: Mutex::new(()),
             wait_cv: Condvar::new(),
+            session_report: Mutex::new(None),
         }))
     }
 }
@@ -175,8 +178,17 @@ impl ShutdownCoordinator {
                     Duration::from_secs(2),
                 )
             };
-            let _ = tokio::time::timeout(pause_limit, manager.pause_all()).await;
-            let _ = tokio::time::timeout(flush_limit, manager.flush_pending()).await;
+            let pause_status = match tokio::time::timeout(pause_limit, manager.pause_all()).await {
+                Ok(Ok(())) => "ok",
+                Ok(Err(_)) => "error",
+                Err(_) => "timeout",
+            };
+            let flush_status =
+                match tokio::time::timeout(flush_limit, manager.flush_pending()).await {
+                    Ok(Ok(())) => "ok",
+                    Ok(Err(_)) => "error",
+                    Err(_) => "timeout",
+                };
             if !system_shutdown && hub.is_opted_in() && hub.pending_sample_count() > 0 {
                 let _ = tokio::time::timeout(
                     Duration::from_secs(2),
@@ -184,19 +196,24 @@ impl ShutdownCoordinator {
                 )
                 .await;
             }
-            let _ = tokio::time::timeout(service_limit, async {
+            let service_status = match tokio::time::timeout(service_limit, async {
                 features.shutdown().await;
                 agent.stop().await;
             })
-            .await;
+            .await
+            {
+                Ok(_) => "ok",
+                Err(_) => "timeout",
+            };
             if system_shutdown {
-                if let Some(path) = std::env::var_os("QDL_TEST_SESSION_SHUTDOWN_REPORT") {
-                    let report = json!({
+                if let Ok(mut report) = coordinator.0.session_report.lock() {
+                    *report = Some(json!({
                         "event": "session_end",
-                        "completed": true,
+                        "pauseStatus": pause_status,
+                        "flushStatus": flush_status,
+                        "serviceStatus": service_status,
                         "elapsedMs": started.elapsed().as_millis() as u64
-                    });
-                    let _ = std::fs::write(path, serde_json::to_vec(&report).unwrap_or_default());
+                    }));
                 }
             }
             coordinator.finish();
@@ -214,6 +231,18 @@ impl ShutdownCoordinator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.0.wait_cv.notify_all();
+    }
+
+    fn write_session_report(&self, path: &std::ffi::OsStr, coordinator_completed: bool) {
+        let mut report = self
+            .0
+            .session_report
+            .lock()
+            .ok()
+            .and_then(|mut report| report.take())
+            .unwrap_or_else(|| json!({ "event": "session_end", "elapsedMs": null }));
+        report["coordinatorCompleted"] = json!(coordinator_completed);
+        let _ = std::fs::write(path, serde_json::to_vec(&report).unwrap_or_default());
     }
 }
 
@@ -746,6 +775,7 @@ fn main() {
                 main_release_generation: Arc::new(AtomicU64::new(0)),
                 window_restore_scheduled: Arc::new(AtomicBool::new(false)),
                 window_restore_requested: Arc::new(AtomicBool::new(false)),
+                pending_close_request: Arc::new(Mutex::new(None)),
                 window_ops: Arc::new(tokio::sync::Mutex::new(())),
                 background_release_ack: Arc::new(Mutex::new(None)),
                 background_release_notify: Arc::new(tokio::sync::Notify::new()),

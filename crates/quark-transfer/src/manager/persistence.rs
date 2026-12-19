@@ -107,7 +107,10 @@ pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
                 std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
             ) || matches!(e.raw_os_error(), Some(1 | 9 | 22 | 45 | 95 | 102));
             if !ignorable {
-                return Err(io_err(e));
+                let mut error = io_err(e);
+                error.code = "PERSIST_REPLACED_UNCERTAIN".into();
+                error.message = "任务记录已替换，但目录持久化状态未确认".into();
+                return Err(error);
             }
         }
         Ok(())
@@ -174,17 +177,24 @@ impl TransferManager {
             }
             let mut ready = Vec::new();
             let mut keep = Vec::new();
-            for (seq, id) in pending.drain(..) {
+            for (seq, id, finished_task) in pending.drain(..) {
                 if seq <= flushed_seq {
-                    ready.push(id);
+                    ready.push((id, finished_task));
                 } else {
-                    keep.push((seq, id));
+                    keep.push((seq, id, finished_task));
                 }
             }
             *pending = keep;
             ready
         };
-        for id in to_clean {
+        for (id, finished_task) in to_clean {
+            if let Some(task) = finished_task {
+                if task.kind == "download" && task.status == "done" {
+                    // Queue state is durable at this point. Removing the
+                    // task-owned hard-link name is now best-effort cleanup.
+                    let _ = crate::download::cleanup_download_sync(&task);
+                }
+            }
             self.remove_checkpoint_sidecar(&id);
         }
     }

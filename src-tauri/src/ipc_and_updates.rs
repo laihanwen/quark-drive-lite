@@ -236,6 +236,14 @@ async fn qk_call_inner(
         }
         return Ok(Value::Null);
     }
+    if method == "app.consumeCloseRequest" {
+        return Ok(state
+            .pending_close_request
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.take())
+            .unwrap_or(Value::Null));
+    }
     if method == "float.close" {
         let target = params["target"].as_str().unwrap_or("");
         let (label, setting_key) = match target {

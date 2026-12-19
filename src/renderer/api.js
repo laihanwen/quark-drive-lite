@@ -22,6 +22,8 @@
     'fs.move': 1, 'fs.copy': 1, 'fs.remove': 1, 'fs.taskStatus': 1,
     'transfer.list': 1, 'transfer.upload': 1, 'transfer.download': 1, 'transfer.pause': 1,
     'transfer.resume': 1, 'transfer.retry': 1, 'transfer.cancel': 1, 'transfer.clear': 1, 'transfer.onUpdate': 1,
+    'app.backgroundReleaseReady': 1,
+    'app.consumeCloseRequest': 1,
     'dialog.pickDirs': 1, 'dialog.pickFiles': 1, 'dialog.saveDir': 1, 'dialog.confirm': 1,
     'dialog.openPath': 1, 'dialog.showInFolder': 1,
     'settings.get': 1, 'settings.set': 1,
@@ -236,6 +238,8 @@
     app: {
       quit: expose('app', 'quit'),
       closeChoice: expose('app', 'closeChoice'),
+      backgroundReleaseReady: expose('app', 'backgroundReleaseReady'),
+      consumeCloseRequest: expose('app', 'consumeCloseRequest', { silent: true, fallback: null }),
       diagnostics: expose('app', 'diagnostics', { silent: true, fallback: null }),
       info: expose('app', 'info', { silent: true, fallback: null }),
       profileInfo: expose('app', 'profileInfo'),
@@ -1199,6 +1203,9 @@
 
       app: {
         quit: function () { return Promise.resolve(); },
+        backgroundReleaseReady: function () { return Promise.resolve(); },
+        consumeCloseRequest: function () { return Promise.resolve(null); },
+        onCloseRequested: function () { return function () {}; },
         info: function () { return Promise.resolve({ version: '1.0.0', runtime: 'Tauri 2 + Rust (演示)', platform: 'preview', arch: 'mock' }); }
       },
 

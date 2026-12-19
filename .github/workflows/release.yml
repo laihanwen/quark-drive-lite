@@ -159,6 +159,9 @@ jobs:
           $stageInner = Join-Path $portableStage "夸克网盘极简版-v$version-便携版"
           New-Item -ItemType Directory -Force -Path $stageInner | Out-Null
           Copy-Item $exePath (Join-Path $stageInner "夸克网盘极简版.exe") -Force
+          $licenseDir = Join-Path $stageInner "licenses\libquarkpan"
+          New-Item -ItemType Directory -Force -Path $licenseDir | Out-Null
+          Copy-Item "vendor/libquarkpan/LICENSE" (Join-Path $licenseDir "LICENSE") -Force
           @"
           夸克网盘 · 极简版 v$version（Windows x64 便携版）
           ==========================================
@@ -179,7 +182,7 @@ jobs:
           $zip = (Resolve-Path "dist-release/QuarkDriveLite-$version-Windows-x64-Portable.zip").Path
           $qa = Join-Path $env:RUNNER_TEMP 'qdl-official-windows-qa'
           New-Item -ItemType Directory $qa | Out-Null
-          python -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; names=z.infolist(); assert len(names)==2 and all(n.flag_bits & 0x800 for n in names); z.extractall(sys.argv[2])" $zip "$qa/便携测试"
+          python -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; names=z.infolist(); assert len(names)==3 and all(n.flag_bits & 0x800 for n in names) and any(n.filename.endswith('licenses/libquarkpan/LICENSE') for n in names); z.extractall(sys.argv[2])" $zip "$qa/便携测试"
           if ($LASTEXITCODE -ne 0) { throw 'Invalid portable ZIP' }
           $portable = @(Get-ChildItem "$qa/便携测试" -Filter '*.exe' -Recurse)
           if ($portable.Count -ne 1) { throw 'Expected one portable executable' }
@@ -525,6 +528,7 @@ jobs:
           asset="dist-release/QuarkDriveLite-$version-Linux-$ARCH-Web.tar.gz"
           work=$(mktemp -d)
           install -m 755 target/release/quark-web "$work/quark-web"
+          install -D -m 644 vendor/libquarkpan/LICENSE "$work/licenses/libquarkpan/LICENSE"
           case "$ARCH" in
             x64) readelf -h "$work/quark-web" | grep -q 'Advanced Micro Devices X86-64' ;;
             arm64) readelf -h "$work/quark-web" | grep -q 'AArch64' ;;
@@ -533,9 +537,10 @@ jobs:
           if grep -Ei 'webkit|libgtk|libX11|libwayland' "$work/ldd.txt"; then exit 1; fi
           printf '%s\n' './quark-web' 'http://127.0.0.1:8787/' \
             'See docs/PLATFORM_SUPPORT.md for SSH forwarding and Web access.' > "$work/README.txt"
-          tar -C "$work" -czf "$asset" quark-web README.txt
+          tar -C "$work" -czf "$asset" quark-web README.txt licenses
           unpacked=$(mktemp -d)
           tar -xzf "$asset" -C "$unpacked"
+          test -s "$unpacked/licenses/libquarkpan/LICENSE"
           if [ "$ARCH" = x64 ]; then
             web_browser=$(command -v google-chrome || command -v chromium-browser || command -v chromium || true)
             test -n "$web_browser" && test -x "$web_browser"

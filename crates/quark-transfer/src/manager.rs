@@ -743,7 +743,7 @@ pub(crate) struct Inner {
     checkpoint_dir: PathBuf,
     persist_seq: AtomicU64,
     persisted_seq: AtomicU64,
-    pending_sidecar_cleanups: Mutex<Vec<(u64, String)>>,
+    pending_sidecar_cleanups: Mutex<Vec<(u64, String, Option<Task>)>>,
     fresh_upload_dirs: Mutex<HashMap<(u64, String), HashSet<String>>>,
     next_prep_id: AtomicU64,
     upload_prep: Mutex<UploadPrepState>,
@@ -841,6 +841,11 @@ impl TransferManager {
             // when only the in-memory display needs clearing.
             t.speed = 0;
             t.eta = -1;
+            if t.kind == "download" && t.status == "done" {
+                // A previous process may have exited after persisting `done`
+                // but before removing the redundant hard-link name.
+                let _ = crate::download::cleanup_download_sync(t);
+            }
         }
         if let Ok(entries) = std::fs::read_dir(&checkpoint_dir) {
             for entry in entries.flatten() {
@@ -1126,21 +1131,26 @@ impl TransferManager {
         self.inner.network_epoch.load(Ordering::Acquire)
     }
     pub fn notify_network_changed(&self) {
-        self.inner.network_epoch.fetch_add(1, Ordering::AcqRel);
-        if let Ok(client) = crate::download::make_client(self.inner.core.is_no_proxy()) {
+        let download_client = crate::download::make_client(self.inner.core.is_no_proxy());
+        let upload_client = crate::upload::make_upload_client(self.inner.core.is_no_proxy());
+        if let Ok(client) = download_client {
             *self
                 .inner
                 .download_client
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = client;
         }
-        if let Ok(client) = crate::upload::make_upload_client(self.inner.core.is_no_proxy()) {
+        if let Ok(client) = upload_client {
             *self
                 .inner
                 .upload_client
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = client;
         }
+        // Wake consumers only after replacement clients are visible. A worker
+        // that snapshots a client after observing the new epoch can therefore
+        // never fall back to the pre-change connection pool.
+        self.inner.network_epoch.fetch_add(1, Ordering::AcqRel);
         self.inner.network_notify.notify_waiters();
         self.inner.wake.notify_one();
     }
@@ -1257,7 +1267,11 @@ impl TransferManager {
         speed: u64,
         eta: i64,
     ) {
-        if let Ok(mut progress) = self.inner.verification.lock() {
+        {
+            // Snapshot readers lock tasks before verification. Publish both the
+            // per-task revision and progress under that same lock order.
+            let mut tasks = self.inner.tasks.lock().unwrap();
+            let mut progress = self.inner.verification.lock().unwrap();
             progress.insert(
                 id.to_owned(),
                 VerificationProgress {
@@ -1267,12 +1281,26 @@ impl TransferManager {
                     eta,
                 },
             );
+            if let Some(task) = tasks.iter_mut().find(|task| task.id == id) {
+                task.view_revision = self.next_revision();
+            }
         }
         self.inner.changed.notify_waiters();
     }
     pub(crate) fn clear_verification_progress(&self, id: &str) {
-        if let Ok(mut progress) = self.inner.verification.lock() {
-            progress.remove(id);
+        let changed = {
+            let mut tasks = self.inner.tasks.lock().unwrap();
+            let mut progress = self.inner.verification.lock().unwrap();
+            let changed = progress.remove(id).is_some();
+            if changed {
+                if let Some(task) = tasks.iter_mut().find(|task| task.id == id) {
+                    task.view_revision = self.next_revision();
+                }
+            }
+            changed
+        };
+        if changed {
+            self.inner.changed.notify_waiters();
         }
     }
     pub(crate) fn note_download_retry(&self, id: &str) -> Result<()> {
@@ -1542,12 +1570,13 @@ impl TransferManager {
                     let terminal = matches!(outcome_opt, Some(("done", _)));
                     if let Ok(seq) = saved_seq {
                         if terminal {
+                            let finished_task = manager.task(&id).ok();
                             manager
                                 .inner
                                 .pending_sidecar_cleanups
                                 .lock()
                                 .unwrap()
-                                .push((seq, id.clone()));
+                                .push((seq, id.clone(), finished_task));
                         }
                         if has_more_work {
                             manager.inner.flush_notify.notify_one();
@@ -1749,6 +1778,7 @@ impl TransferManager {
                                 view_revision: 0,
                                 persistence_warning: false,
                                 cancel_cleanup_pending: false,
+                                removal_cleanup_pending: false,
                             }
                         };
 
@@ -1983,6 +2013,7 @@ impl TransferManager {
                             view_revision: 0,
                             persistence_warning: false,
                             cancel_cleanup_pending: false,
+                            removal_cleanup_pending: false,
                         });
                     }
                 }
@@ -2088,7 +2119,8 @@ impl TransferManager {
         }
     }
 
-    /// Commit queue removal before cleaning engine-owned partials or Web staging files.
+    /// Persist non-resumable removal intent before cleaning task-owned partials,
+    /// then commit queue removal only after the required cleanup succeeds.
     pub async fn remove_records(
         &self,
         params: &Value,
@@ -2127,9 +2159,62 @@ impl TransferManager {
         futures_util::future::join_all(stopping_ids.iter().map(|id| self.wait_stop(id))).await;
         let _control = self.inner.controls.lock().await;
 
-        // Clean task-owned partials before removing the durable record for a
-        // paused/failed download. If cleanup fails, the record stays visible
-        // and a later removal can retry instead of orphaning the partial file.
+        // Record removal intent durably before touching resumable bytes. A
+        // failed cleanup or queue write can then leave a visible task that can
+        // never be resumed, while a successful retry remains idempotent.
+        let cleanup_ids: HashSet<String> = {
+            let active = self.inner.active.lock().unwrap();
+            let tasks = self.inner.tasks.lock().unwrap();
+            tasks
+                .iter()
+                .filter(|task| {
+                    !active.contains_key(&task.id)
+                        && eligible_task(task, &requested, all_finished, include_paused)
+                        && task.kind == "download"
+                        && task.status != "done"
+                        && !task.removal_cleanup_pending
+                })
+                .map(|task| task.id.clone())
+                .collect()
+        };
+        if !cleanup_ids.is_empty() {
+            let manager = self.clone();
+            tokio::task::spawn_blocking(move || {
+                let _disk = manager.inner.disk.lock().unwrap();
+                let active = manager.inner.active.lock().unwrap();
+                let mut tasks = manager.inner.tasks.lock().unwrap();
+                let mut candidate = tasks.clone();
+                let mut changed = Vec::new();
+                for task in &mut candidate {
+                    if !active.contains_key(&task.id)
+                        && !task.removal_cleanup_pending
+                        && cleanup_ids.contains(&task.id)
+                    {
+                        task.removal_cleanup_pending = true;
+                        changed.push(task.id.clone());
+                    }
+                }
+                if changed.is_empty() {
+                    return Ok::<_, Error>(());
+                }
+                let seq = manager.mark_dirty();
+                atomic_json(&manager.inner.path, &candidate)?;
+                manager.mark_persisted(seq);
+                *tasks = candidate;
+                for task in tasks.iter_mut() {
+                    if changed.contains(&task.id) {
+                        task.view_revision = manager.next_revision();
+                    }
+                }
+                manager.inner.changed.notify_waiters();
+                Ok(())
+            })
+            .await
+            .map_err(|_| err("LOCAL_IO", "无法保存待移除任务状态"))??;
+        }
+
+        // Cleanup only tasks whose non-resumable intent is durable. If cleanup
+        // fails, the task and marker remain for a later removal attempt.
         let cleanup_candidates: Vec<Task> = {
             let active = self.inner.active.lock().unwrap();
             let tasks = self.inner.tasks.lock().unwrap();
@@ -2140,13 +2225,17 @@ impl TransferManager {
                         && eligible_task(task, &requested, all_finished, include_paused)
                         && task.kind == "download"
                         && task.status != "done"
+                        && task.removal_cleanup_pending
                 })
                 .cloned()
                 .collect()
         };
         let mut cleanup_blocked = HashSet::new();
+        let mut cleanup_succeeded = HashSet::new();
         for task in cleanup_candidates {
-            if cleanup_download_backend(&task).await.is_err() {
+            if cleanup_download_backend(&task).await.is_ok() {
+                cleanup_succeeded.insert(task.id);
+            } else {
                 cleanup_blocked.insert(task.id);
             }
         }
@@ -2154,6 +2243,7 @@ impl TransferManager {
         let manager = self.clone();
         let requested_count = requested.len();
         let cleanup_blocked_for_remove = cleanup_blocked.clone();
+        let cleanup_succeeded_for_remove = cleanup_succeeded.clone();
         let (removed, unreferenced_uploads) = tokio::task::spawn_blocking(move || {
             let _disk = manager.inner.disk.lock().unwrap();
             let active = manager.inner.active.lock().unwrap();
@@ -2162,6 +2252,10 @@ impl TransferManager {
                 !active.contains_key(&task.id)
                     && !cleanup_blocked_for_remove.contains(&task.id)
                     && eligible_task(task, &requested, all_finished, include_paused)
+                    && (task.kind != "download"
+                        || task.status == "done"
+                        || (task.removal_cleanup_pending
+                            && cleanup_succeeded_for_remove.contains(&task.id)))
             };
             let mut removed = Vec::new();
             let remaining: Vec<_> = tasks

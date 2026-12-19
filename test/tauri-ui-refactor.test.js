@@ -158,7 +158,9 @@ test('background WebView release, segmented downloads and lazy settings are wire
   assert.match(rendererModules, /function deferUnusedSettingsPanels/);
   assert.match(rendererModules, /function deferFeedbackView/);
   assert.match(rendererModules, /function closeActionDialog\(/);
-  assert.match(app, /API\.app\.onCloseRequested\(handleCloseRequested\)/);
+  assert.match(app, /typeof API\.app\.onCloseRequested === 'function'/);
+  assert.match(app, /API\.app\.onCloseRequested\(function \(payload\)/);
+  assert.match(app, /API\.app\.consumeCloseRequest\(\)/);
   assert.match(app, /API\.app\.closeChoice\(choice\)/);
   assert.match(app, /window\.__qdlPrepareBackground = prepareBackgroundRelease/);
   assert.match(nativeMain, /fn setup_tray\(/);

@@ -250,20 +250,25 @@ window.QDLSettingsCenter = {
       el.closeWarningText.textContent = '';
       return;
     }
-    var action = state.settings.closeAction || 'ask';
+    var savedAction = state.settings.closeAction || 'ask';
+    var trayAvailable = !state.appInfo || state.appInfo.trayAvailable !== false;
+    var action = !trayAvailable ? 'quit' : savedAction;
+    var savedLabel = savedAction === 'tray' ? '保留在托盘' : (savedAction === 'quit' ? '退出' : '每次询问');
     var summary = action === 'tray'
       ? '当前策略：点击 X 直接保留在系统托盘，不再询问。'
       : action === 'quit'
         ? '当前策略：点击 X 直接退出应用，不再询问。'
         : '当前策略：每次点击 X 都询问退出还是保留在托盘。';
+    if (!trayAvailable) {
+      summary += '（系统托盘不可用；已保存偏好：' + savedLabel + '）';
+    }
     el.closeSummary.textContent = summary;
     var warnings = [];
-    var trayAvailable = !state.appInfo || state.appInfo.trayAvailable !== false;
     var active = (state.transfers || []).filter(function (task) {
       return task && (task.status === 'running' || task.status === 'pending');
     }).length;
     if (!trayAvailable) {
-      warnings.push('系统托盘当前不可用；即使选择保留在托盘，点击 X 也会直接退出。');
+      warnings.push('系统托盘当前不可用；已保存的“' + savedLabel + '”偏好不会被改写，实际关闭行为为退出。');
     } else if (action === 'tray' && !state.settings.releaseWebViewInBackground) {
       warnings.push('保留在托盘不会释放 WebView 内存；如需释放，请同时开启“后台释放界面内存”。');
     }

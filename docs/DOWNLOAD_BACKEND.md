@@ -40,8 +40,11 @@ retries.
 The final name is sanitized with the shared Windows-safe filename rules.
 Collisions use `name (1).ext`, `name (2).ext` and so on. Publication never
 overwrites an existing file: every platform creates the destination with a
-same-directory hard link before removing the partial. The download directory
-is probed at startup and rejected if it cannot support that atomic no-clobber
+same-directory hard link as the commit point. Both names are retained until
+the completed queue state is durable, then the persistence worker removes the
+redundant task-owned name. Recovery can therefore prove ownership from the real
+file identity instead of guessing from a filename. The download directory is
+probed at startup and rejected if it cannot support that atomic no-clobber
 operation.
 
 The handoff and download client are shared by the transfer manager. File data
@@ -84,11 +87,14 @@ first reserves the host slot and then the global slot, so a saturated host
 cannot consume the full global budget while another host remains workable.
 The scheduler keeps a five-minute in-memory Range capability cache and
 per-host EWMA throughput samples for 1/2/4-way modes. Automatic mode requires
-at least two samples and a 15% gain over single-connection throughput. If a
-segmented mode receives at least two samples and remains more than 10% slower
-than a measured single connection, the host enters a ten-minute cooldown and
-new automatic/fixed tasks fall back to one connection. Signed URLs and Cookie
-values are never part of this cache.
+at least two single-connection samples and a 15% gain over that measured
+baseline. After the baseline exists, it runs a bounded number of 2-way and 4-way
+trial downloads to collect the samples needed for a real decision; once those
+samples exist it no longer probes indefinitely. If a segmented mode receives
+at least two samples and remains more than 10% slower than a measured single
+connection, the host enters a ten-minute cooldown and new automatic/fixed tasks
+fall back to one connection. Signed URLs and Cookie values are never part of
+this cache.
 
 Resumed single-connection downloads scan the already written prefix while the
 remaining bytes are downloaded. The scanner reports percentage, byte rate and

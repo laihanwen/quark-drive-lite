@@ -99,7 +99,9 @@
     check('Rust app info command', typeof appInfo?.version === 'string' && appInfo.version.length > 0);
     const uiReady = await window.qk.hub.uiReady();
     check('update readiness handshake', uiReady?.ok === true);
-    if (window.qk.platform === 'windows') check('Windows tray initialized', appInfo?.trayAvailable === true);
+    if (window.qk.platform === 'windows' || window.qk.platform === 'win32') {
+      check('Windows tray initialized', appInfo?.trayAvailable === true);
+    }
     const diagnostics = await window.qk.app.diagnostics();
     check('WebView process diagnostics contain aggregates only', diagnostics?.webviewMemory &&
       typeof diagnostics.webviewMemory.supported === 'boolean' &&

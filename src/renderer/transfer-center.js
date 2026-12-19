@@ -82,7 +82,11 @@ window.QDLTransferCenter = {
   }
 
   function transferRowSig(t) {
-    return [t.status, t.phase || '', t.transferred, t.size, t.speed, t.eta, t.resumedFrom || 0, t.error || '', t.errorCode || '', t.attempts || 0, t.name || '', t.localDir || '', !!t.persistenceWarning, t.webDownloadable !== false ? 1 : 0].join('|');
+    return [t.status, t.phase || '', t.transferred, t.size, t.speed, t.eta,
+      t.verifyTotal || 0, t.verifyDone || 0, t.verifyBps || 0,
+      t.verifyEta == null ? -1 : t.verifyEta, t.resumedFrom || 0,
+      t.error || '', t.errorCode || '', t.attempts || 0, t.name || '',
+      t.localDir || '', !!t.persistenceWarning, t.webDownloadable !== false ? 1 : 0].join('|');
   }
 
   function createTransferRow(t) {
@@ -658,8 +662,11 @@ window.QDLTransferCenter = {
       else if (act === 'retry') { await API.transfer.retry(id); toast('info', '已开始重试'); }
       else if (act === 'cancel') { await API.transfer.cancel(id); toast('info', '已取消'); }
       else if (act === 'clear') {
-        await API.transfer.clear([id]);
-        shareTaskOrigin.delete(String(id));
+        var cleared = await API.transfer.clear([id]);
+        if (cleared && Number(cleared.removed) > 0) shareTaskOrigin.delete(String(id));
+        else if (cleared && (Number(cleared.skipped) || Number(cleared.cleanupFailed))) {
+          toast('warn', '任务记录未移除，请稍后重试');
+        }
       } else if (act === 'saveShare') {
         var origin = shareTaskOrigin.get(String(id)) || (t && t.sharePwdId ? { url: 'https://pan.quark.cn/s/' + t.sharePwdId, passcode: '' } : null);
         if (!origin) {
@@ -725,17 +732,20 @@ window.QDLTransferCenter = {
         result.removed += response.removed;
         result.skipped += Number(response.skipped) || 0;
         result.cleanupFailed += Number(response.cleanupFailed) || 0;
-        batch.forEach(function (id) {
+      });
+      await refreshTransfers();
+      var liveIds = new Set((state.transfers || []).map(function (task) { return String(task.id); }));
+      ids.forEach(function (id) {
+        if (!liveIds.has(String(id))) {
           transferSelected.delete(id);
           shareTaskOrigin.delete(String(id));
-        });
+        }
       });
       renderTransfers(true);
       var notices = ['已移除 ' + result.removed + ' 个任务'];
       if (result.skipped) notices.push('跳过 ' + result.skipped + ' 个已变化的任务');
       if (result.cleanupFailed) notices.push(result.cleanupFailed + ' 个任务的临时文件未清理');
       toast(result.skipped || result.cleanupFailed ? 'warn' : 'ok', notices.join('，'));
-      refreshTransfers();
     } catch (err) {
       if (result.removed) toast('warn', '已移除 ' + result.removed + ' 个任务，其余可重试');
       reportError(err, '移除任务失败');
@@ -756,14 +766,24 @@ window.QDLTransferCenter = {
     });
     if (!ok) return;
     var cleared = 0;
+    var cleanupFailed = 0;
     try {
       await chunkedTransferIds(ids, async function (batch) {
-        await API.transfer.clear(batch);
-        cleared += batch.length;
-        batch.forEach(function (id) { shareTaskOrigin.delete(String(id)); });
+        var response = await API.transfer.clear(batch);
+        if (!response || !Number.isInteger(response.removed)) {
+          throw { code: 'UNAVAILABLE', message: '当前版本未返回任务清理结果' };
+        }
+        cleared += response.removed;
+        cleanupFailed += Number(response.cleanupFailed) || 0;
       });
-      toast('ok', '已清除 ' + cleared + ' 条记录');
-      refreshTransfers();
+      await refreshTransfers();
+      var liveIds = new Set((state.transfers || []).map(function (task) { return String(task.id); }));
+      ids.forEach(function (id) {
+        if (!liveIds.has(String(id))) shareTaskOrigin.delete(String(id));
+      });
+      toast(cleanupFailed ? 'warn' : 'ok', cleanupFailed
+        ? '已清除 ' + cleared + ' 条记录，' + cleanupFailed + ' 个任务的临时文件未清理'
+        : '已清除 ' + cleared + ' 条记录');
     } catch (err) {
       if (cleared) toast('warn', '已清除 ' + cleared + ' 条记录，其余可重试');
       reportError(err, '清除记录失败');

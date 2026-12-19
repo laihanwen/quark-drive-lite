@@ -57,11 +57,15 @@ fn show_first_tray_hint(app: &tauri::AppHandle) {
     if settings["trayHintShown"].as_bool() == Some(true) {
         return;
     }
+    #[cfg(target_os = "linux")]
+    let body = "下载、上传和账号会话会继续运行。右键系统托盘图标并选择“显示主窗口”可重新打开。";
+    #[cfg(not(target_os = "linux"))]
+    let body = "下载、上传和账号会话会继续运行。单击系统托盘图标可重新打开主窗口。";
     let sent = app
         .notification()
         .builder()
         .title("夸克网盘极简版仍在后台运行")
-        .body("下载、上传和账号会话会继续运行。单击系统托盘图标可重新打开主窗口。")
+        .body(body)
         .show()
         .is_ok();
     if sent {
@@ -97,16 +101,16 @@ pub(super) fn attach_main_window_handlers(window: &tauri::WebviewWindow, app: &t
                 CloseDisposition::Quit => close_app.exit(0),
                 CloseDisposition::Tray => hide_main_to_tray(&close_app, &resize_window),
                 CloseDisposition::Ask => {
-                    let _ = close_app.emit_to(
-                        "main",
-                        "qk:close-requested",
-                        json!({
-                            "trayAvailable": tray_available,
-                            "backgroundRelease": settings["releaseWebViewInBackground"]
-                                .as_bool()
-                                .unwrap_or(false)
-                        }),
-                    );
+                    let request = json!({
+                        "trayAvailable": tray_available,
+                        "backgroundRelease": settings["releaseWebViewInBackground"]
+                            .as_bool()
+                            .unwrap_or(false)
+                    });
+                    if let Ok(mut pending) = state.pending_close_request.lock() {
+                        *pending = Some(request.clone());
+                    }
+                    let _ = close_app.emit_to("main", "qk:close-requested", request);
                 }
             }
         }
@@ -186,23 +190,24 @@ pub(super) fn request_show_or_create_main(app: &tauri::AppHandle) {
         });
         return;
     };
+    // Mark intent before claiming the scheduler slot. A concurrent request can
+    // otherwise arrive between the CAS and this store and be lost.
+    state.window_restore_requested.store(true, Ordering::SeqCst);
     if state
         .window_restore_scheduled
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        state.window_restore_requested.store(true, Ordering::SeqCst);
         return;
     }
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        loop {
-            let _ = show_or_create_main(&handle).await;
-            let Some(state) = handle.try_state::<State>() else {
-                break;
-            };
-            if state.window_restore_requested.swap(false, Ordering::SeqCst) {
-                continue;
+        while let Some(state) = handle.try_state::<State>() {
+            while state.window_restore_requested.swap(false, Ordering::SeqCst) {
+                let _ = show_or_create_main(&handle).await;
+                if handle.try_state::<State>().is_none() {
+                    return;
+                }
             }
             state
                 .window_restore_scheduled

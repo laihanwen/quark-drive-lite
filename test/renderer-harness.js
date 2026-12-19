@@ -541,6 +541,14 @@ async function bootApp(opts = {}) {
       viewMode: 'list', sortBy: 'file_type:asc,updated_at:desc'
     }, opts.settings || {});
     qk.app = qk.app || {};
+    qk.app.backgroundReleaseReady = (...args) => {
+      calls.push({ ns: 'app', name: 'backgroundReleaseReady', args });
+      return Promise.resolve(null);
+    };
+    qk.app.consumeCloseRequest = (...args) => {
+      calls.push({ ns: 'app', name: 'consumeCloseRequest', args });
+      return Promise.resolve(null);
+    };
     qk.app.closeChoice = (...args) => {
       calls.push({ ns: 'app', name: 'closeChoice', args });
       if (args[0] && args[0].remember) settingsState.closeAction = args[0].action;

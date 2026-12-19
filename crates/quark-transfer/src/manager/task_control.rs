@@ -85,8 +85,15 @@ impl TransferManager {
             };
             let target = if cancel { "canceled" } else { "paused" };
             if t.status == "done"
-                || (!cancel && matches!(t.status.as_str(), "canceled" | "paused"))
+                || (!cancel && t.status == "canceled")
                 || (cancel && t.status == "canceled" && !t.cancel_cleanup_pending)
+            {
+                return Ok(());
+            }
+            if !cancel
+                && t.status == "paused"
+                && self.inner.persisted_seq.load(Ordering::Acquire)
+                    >= self.inner.persist_seq.load(Ordering::Acquire)
             {
                 return Ok(());
             }
@@ -185,6 +192,12 @@ impl TransferManager {
                     "分享下载任务已取消或凭证已清理，请重新导入分享链接",
                 ));
             }
+            if t.removal_cleanup_pending {
+                return Err(err(
+                    "REMOVAL_CLEANUP_PENDING",
+                    "任务正在移除，不能恢复；请再次从列表移除",
+                ));
+            }
             if t.status == "canceled" && t.cancel_cleanup_pending {
                 return Err(err(
                     "CANCEL_PENDING",
@@ -207,6 +220,12 @@ impl TransferManager {
                 return Err(err(
                     "SHARE_EXPIRED",
                     "分享下载任务已取消或凭证已清理，请重新导入分享链接",
+                ));
+            }
+            if latest.removal_cleanup_pending {
+                return Err(err(
+                    "REMOVAL_CLEANUP_PENDING",
+                    "任务正在移除，不能恢复；请再次从列表移除",
                 ));
             }
             if !can_resume(&latest) {
@@ -281,6 +300,7 @@ impl TransferManager {
                     t.status == from_status
                         && task_matches_account(t, account.as_deref(), account_uid.as_deref())
                         && !(t.was_share && t.share_context.is_none())
+                        && !t.removal_cleanup_pending
                 })
                 .filter_map(|t| {
                     active.get(&t.id).map(|worker| {

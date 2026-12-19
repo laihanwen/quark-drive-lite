@@ -1,5 +1,6 @@
 param(
-  [string]$Installer
+  [string]$Installer,
+  [switch]$DisposableEnvironment
 )
 
 $ErrorActionPreference = 'Stop'
@@ -8,6 +9,25 @@ $runId = [Guid]::NewGuid().ToString('N')
 $stage = Join-Path $root ".work\qdl-update-replacement-$runId"
 
 try {
+  if ($Installer -and -not $DisposableEnvironment) {
+    $registrations = @()
+    foreach ($registryRoot in @(
+      'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
+      'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
+      'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+    )) {
+      if (-not (Test-Path -LiteralPath $registryRoot)) { continue }
+      $registrations += @(Get-ChildItem -LiteralPath $registryRoot -ErrorAction SilentlyContinue |
+        Get-ItemProperty -ErrorAction SilentlyContinue |
+        Where-Object {
+          $_.DisplayName -eq '夸克网盘极简版' -or
+          $_.DisplayName -eq 'Quark Drive Lite'
+        })
+    }
+    if ($registrations.Count -gt 0) {
+      throw 'Existing product registration found. Run the installer probe only in a disposable Windows user or VM, or pass -DisposableEnvironment after verifying that isolation.'
+    }
+  }
   New-Item -ItemType Directory -Force -Path $stage | Out-Null
   $oldStage = $env:QDL_REPLACEMENT_STAGE
   $env:QDL_REPLACEMENT_STAGE = $stage

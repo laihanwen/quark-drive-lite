@@ -518,7 +518,7 @@
     restoredFromDirectorySnapshot = false;
   }
 
-  function saveDirectorySnapshot() {
+  function saveDirectorySnapshot(releaseGeneration) {
     try {
       if (!state.account || !state.account.loggedIn || state.mode !== 'browse') return false;
       var items = (state.items || []).slice(0, DIRECTORY_SNAPSHOT_MAX_ITEMS).map(function (item) {
@@ -538,7 +538,8 @@
         filter: state.filter,
         viewMode: state.viewMode,
         total: state.total,
-        hasMore: state.hasMore === true,
+        releaseGeneration: Math.max(0, Number(releaseGeneration) || 0),
+        hasMore: false,
         selected: Array.from(state.selected || []).map(String).slice(0, 500),
         scrollTop: el.listwrap ? Number(el.listwrap.scrollTop) || 0 : 0,
         items: items
@@ -548,9 +549,10 @@
     }
   }
 
-  function restoreDirectorySnapshot(fid) {
+  function restoreDirectorySnapshot(fid, releaseGeneration) {
     var saved = window.QDLSnapshotStore.find(localStorage, state.account, fid);
-    if (!saved) return false;
+    if (!saved || !Number.isFinite(Number(saved.releaseGeneration)) ||
+        Number(saved.releaseGeneration) !== Number(releaseGeneration)) return false;
     var items = (Array.isArray(saved.items) ? saved.items : [])
       .slice(0, DIRECTORY_SNAPSHOT_MAX_ITEMS)
       .filter(function (item) { return item && item.fid != null && typeof item.name === 'string'; })
@@ -572,7 +574,9 @@
     items.forEach(function (item) { state.itemMap[item.fid] = item; });
     state.page = 1;
     state.total = Number.isFinite(Number(saved.total)) ? Number(saved.total) : items.length;
-    state.hasMore = saved.hasMore === true;
+    // A capped preview is display-only. Until live page 1 succeeds, paginating
+    // from snapshot rows could skip or duplicate entries.
+    state.hasMore = false;
     state.loadedOnce = true;
     if (typeof saved.sortBy === 'string' && saved.sortBy) state.sortBy = saved.sortBy;
     if (typeof saved.filter === 'string') state.filter = saved.filter;
@@ -586,10 +590,11 @@
     return true;
   }
 
-  function saveBackgroundUiState(releaseGeneration) {
+  function saveBackgroundUiState(releaseGeneration, hasDirectorySnapshot) {
     try {
       localStorage.setItem(BACKGROUND_UI_KEY, JSON.stringify({
         releaseGeneration: Math.max(0, Number(releaseGeneration) || 0),
+        hasDirectorySnapshot: hasDirectorySnapshot === true,
         accountId: state.account && state.account.userId ? String(state.account.userId) : '',
         view: ['files', 'transfers', 'settings'].includes(state.view) ? state.view : 'files',
         fid: String(state.fid || ROOT_FID),
@@ -636,7 +641,9 @@
         state.filter = saved.filter;
       }
       if (saved.viewMode === 'grid' || saved.viewMode === 'list') state.viewMode = saved.viewMode;
-      restoreDirectorySnapshot(state.fid);
+      if (saved.hasDirectorySnapshot === true) {
+        restoreDirectorySnapshot(state.fid, saved.releaseGeneration);
+      }
       state.history = [];
       state.historyIndex = -1;
       pushHistoryEntry({ mode: 'browse', fid: state.fid, name: crumbs[crumbs.length - 1].name, crumbs: cloneCrumbs(state.crumbs) });
@@ -661,8 +668,8 @@
       trimInactiveCaches();
     } catch (_) {}
     try {
-      saveDirectorySnapshot();
-      prepared = saveBackgroundUiState(generation);
+      var snapshotSaved = saveDirectorySnapshot(generation);
+      prepared = saveBackgroundUiState(generation, snapshotSaved);
     } catch (_) {
       prepared = false;
     }
@@ -1673,6 +1680,9 @@
     if (!el.accountPopover) return;
     var a = state.account;
     var q = state.quota;
+    var active = document.activeElement;
+    var focusedAction = active && el.accountPopover.contains(active) &&
+      active.getAttribute ? active.getAttribute('data-account-action') : '';
     el.accountPopover.textContent = '';
     if (!a || !a.loggedIn) return;
     var head = h('div', 'account-pop-head');
@@ -1708,6 +1718,7 @@
     var actions = h('div', 'account-pop-actions');
     var manage = h('button', 'btn btn-sm btn-primary', '外观与账号');
     manage.type = 'button';
+    manage.dataset.accountAction = 'manage';
     manage.addEventListener('click', function () {
       closeAccountPopover();
       setView('settings');
@@ -1715,6 +1726,7 @@
     });
     var logout = h('button', 'btn btn-sm', '退出登录');
     logout.type = 'button';
+    logout.dataset.accountAction = 'logout';
     logout.addEventListener('click', function () {
       closeAccountPopover();
       doLogout();
@@ -1722,6 +1734,14 @@
     actions.appendChild(manage);
     actions.appendChild(logout);
     el.accountPopover.appendChild(actions);
+    if (focusedAction) {
+      var nextFocus = el.accountPopover.querySelector(
+        '[data-account-action="' + focusedAction + '"]'
+      );
+      if (nextFocus && typeof nextFocus.focus === 'function') {
+        nextFocus.focus({ preventScroll: true });
+      }
+    }
   }
 
   function toggleAccountPopover(trigger) {
@@ -2662,6 +2682,7 @@
       }
       updateSelectAll();
       loadOk = true;
+      clearBanner('directory-snapshot');
       return true;
     } catch (err) {
       if (seq !== listSeq) return false;
@@ -2715,7 +2736,7 @@
     if (!refresh || typeof refresh.then !== 'function') return refresh;
     return refresh.then(function (ok) {
       if (ok) clearBanner('directory-snapshot');
-      else if (findBanner('directory-snapshot')) {
+      else if (noticeMap.has('directory-snapshot')) {
         banner(
           'directory-snapshot',
           'warn',
@@ -7689,7 +7710,7 @@
     if (el.downSegments) {
       el.downSegments.addEventListener('input', updatePerfWarning);
       el.downSegments.addEventListener('change', function () {
-        var v = Math.max(1, Math.min(4, minInt(el.downSegments.value, 1, 1)));
+        var v = minInt(el.downSegments.value, 0, 4);
         el.downSegments.value = v;
         updatePerfWarning();
         saveSettings({ downloadSegments: v });
@@ -8433,7 +8454,19 @@
       });
     }
     bindEvents();
-    unsubs.push(API.app.onCloseRequested(handleCloseRequested));
+    if (API.app && typeof API.app.onCloseRequested === 'function') {
+      unsubs.push(API.app.onCloseRequested(function (payload) {
+        if (API.app && typeof API.app.consumeCloseRequest === 'function') {
+          API.app.consumeCloseRequest().catch(function () {});
+        }
+        handleCloseRequested(payload);
+      }));
+    }
+    if (API.app && typeof API.app.consumeCloseRequest === 'function') {
+      API.app.consumeCloseRequest().then(function (pending) {
+        if (pending) handleCloseRequested(pending);
+      }).catch(function () {});
+    }
     deferUnusedSettingsPanels('storage');
     deferFeedbackView();
     setupDragDrop();
@@ -8569,7 +8602,10 @@
           requestAnimationFrame(function () {
             el.listwrap.scrollTop = restoredSnapshotScroll;
             renderRows(listSeq, true);
+            silentRefreshFiles();
           });
+        } else {
+          silentRefreshFiles();
         }
         renderStatusBar();
         banner(
@@ -8577,7 +8613,6 @@
           'info',
           '正在显示上次目录快照，后台校验中；在完成前内容可能已过期。'
         );
-        silentRefreshFiles();
       } else {
         bootPhases.firstListOk = (await loadPage({ reset: true })) === true;
         bootPhases.firstListMs = Math.round(performance.now() - listStartedAt);

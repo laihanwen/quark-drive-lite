@@ -60,8 +60,14 @@ try {
     throw 'The bounded shutdown coordinator report was not created.'
   }
   $result = Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
-  if (-not $result.completed -or $result.elapsedMs -gt 3500) {
+  if (-not $result.coordinatorCompleted -or $result.elapsedMs -gt 3500) {
     throw 'The shutdown coordinator did not finish within its 3.5 second budget.'
+  }
+  if ($result.pauseStatus -ne 'ok') {
+    throw "Transfer pause did not complete during session end: $($result.pauseStatus)"
+  }
+  if ($result.flushStatus -ne 'ok') {
+    throw "Checkpoint flush did not complete during session end: $($result.flushStatus)"
   }
   "Windows session lifecycle: passed; elapsed=$($result.elapsedMs)ms"
 } finally {

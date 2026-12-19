@@ -97,6 +97,8 @@ pub(crate) struct Task {
     pub(crate) persistence_warning: bool,
     #[serde(default)]
     pub(crate) cancel_cleanup_pending: bool,
+    #[serde(default)]
+    pub(crate) removal_cleanup_pending: bool,
 }
 
 fn unknown_eta() -> i64 {
@@ -524,6 +526,15 @@ impl TransferManager {
         let original = std::mem::replace(&mut tasks[index], changed);
         let seq = self.mark_dirty();
         if let Err(error) = atomic_json(&self.inner.path, &*tasks) {
+            if error.code == "PERSIST_REPLACED_UNCERTAIN" {
+                // The rename already replaced the durable queue file. Keep the
+                // in-memory replacement and retry directory durability later
+                // instead of rolling memory back to stale contents.
+                tasks[index].persistence_warning = true;
+                tasks[index].view_revision = self.next_revision();
+                self.inner.changed.notify_waiters();
+                return Ok(());
+            }
             tasks[index] = original;
             return Err(error);
         }

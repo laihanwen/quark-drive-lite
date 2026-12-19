@@ -45,6 +45,14 @@ $manifest = [ordered]@{
   rustc = @($rustc)
   artifacts = $artifacts
 }
-New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Output) | Out-Null
-$manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $Output -Encoding UTF8
-"Windows release manifest: $Output"
+$outputPath = if ([IO.Path]::IsPathRooted($Output)) {
+  $Output
+} else {
+  Join-Path (Get-Location).Path $Output
+}
+$outputParent = Split-Path -Parent $outputPath
+if ($outputParent) {
+  New-Item -ItemType Directory -Force -Path $outputParent | Out-Null
+}
+$manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $outputPath -Encoding UTF8
+"Windows release manifest: $outputPath"

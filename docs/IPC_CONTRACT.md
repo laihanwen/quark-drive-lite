@@ -177,6 +177,8 @@ interface Settings {
 - 用户点击主窗口关闭按钮时，`closeAction` 决定动作：`ask` 向主窗口发送 `qk:close-requested`，`tray` 保留在系统托盘，`quit` 进入优雅退出。
 - `app.closeChoice({ action, remember })` 仅由受信任的主界面调用；`remember=true` 会把 `tray` 或 `quit` 持久化为下次关闭动作。
 - 关闭确认可以取消。选择保留托盘后，是否随后销毁 WebView 仍由 `releaseWebViewInBackground` 控制；托盘不可用时关闭操作安全退回退出流程。
+- `app.consumeCloseRequest()` 返回尚未被界面接收的关闭询问载荷（没有时返回 `null`），用于避免启动完成前到达的关闭请求丢失。
+- `app.backgroundReleaseReady({ generation, ok })` 由主界面在保存后台恢复状态后调用，确认指定代次的 WebView 是否可以安全释放。
 - `app.diagnostics()` 仅返回本机聚合的 WebView2 进程数、工作集/私有提交、最近释放/恢复耗时和失败计数，不包含进程命令行、窗口标题、路径或账号数据。
 
 ### 功能管理

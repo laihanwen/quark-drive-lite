@@ -17,6 +17,8 @@ public static class QdlSingleInstanceProbe {
   public static extern bool ShowWindow(IntPtr hWnd, int command);
   [DllImport("user32.dll")]
   public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")]
+  public static extern bool IsWindowVisible(IntPtr hWnd);
 }
 '@
 
@@ -45,10 +47,22 @@ try {
     throw 'The second instance did not exit after delegating to the first.'
   }
   Start-Sleep -Milliseconds 500
-  $first.Refresh()
-  if ($first.HasExited) { throw 'The second launch caused the first instance to exit.' }
-  if ([QdlSingleInstanceProbe]::IsIconic($first.MainWindowHandle)) {
-    throw 'The second launch did not restore the existing main window.'
+  $restoreDeadline = [DateTime]::UtcNow.AddSeconds(10)
+  do {
+    $first.Refresh()
+    if ($first.HasExited) { throw 'The second launch caused the first instance to exit.' }
+    $hwnd = $first.MainWindowHandle
+    if ($hwnd -ne [IntPtr]::Zero -and
+        [QdlSingleInstanceProbe]::IsWindowVisible($hwnd) -and
+        -not [QdlSingleInstanceProbe]::IsIconic($hwnd)) {
+      break
+    }
+    Start-Sleep -Milliseconds 200
+  } while ([DateTime]::UtcNow -lt $restoreDeadline)
+  if ($hwnd -eq [IntPtr]::Zero -or
+      -not [QdlSingleInstanceProbe]::IsWindowVisible($hwnd) -or
+      [QdlSingleInstanceProbe]::IsIconic($hwnd)) {
+    throw 'The second launch did not restore a visible, non-minimized main window.'
   }
   "Windows single instance: passed; secondExit=$($second.ExitCode)"
 } finally {

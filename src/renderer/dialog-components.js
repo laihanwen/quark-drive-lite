@@ -21,6 +21,21 @@ window.QDLDialogComponents = {
     setTimeout(function () { if (node.parentNode) node.parentNode.removeChild(node); }, 140);
   }
 
+  function focusDialogOrFallback(panel, fallback) {
+    var target = panel && (
+      panel.querySelector('[data-autofocus="1"]') ||
+      panel.querySelector('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])')
+    );
+    if (!target && panel) {
+      panel.tabIndex = -1;
+      target = panel;
+    }
+    if (!target) target = fallback;
+    if (target && typeof target.focus === 'function') {
+      try { target.focus({ preventScroll: true }); } catch (_) {}
+    }
+  }
+
   var overlayStack = [];
 
   function openOverlay(build, signal) {
@@ -47,9 +62,10 @@ window.QDLDialogComponents = {
       document.removeEventListener('keydown', onKey, true);
       if (signal) signal.removeEventListener('abort', abort);
       closeOverlay(wrap);
-      if (prevFocus && typeof prevFocus.focus === 'function') {
-        try { prevFocus.focus(); } catch (_) {}
-      }
+      var top = overlayStack[overlayStack.length - 1];
+      // Never restore focus behind another still-open modal.
+      if (top) focusDialogOrFallback(top.panel, null);
+      else focusDialogOrFallback(null, prevFocus);
       if (resolveFn) resolveFn(result);
     }
     function abort() { close(null); }

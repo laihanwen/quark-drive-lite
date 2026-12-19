@@ -51,7 +51,22 @@ async fn task_removal_retains_the_record_until_the_owned_partial_can_be_cleaned(
         .unwrap();
     assert_eq!(blocked["cleanupFailed"], 1);
     assert_eq!(blocked["removed"], 0);
-    assert!(manager.task(&id).is_ok());
+    let pending = manager.task(&id).unwrap();
+    assert!(pending.removal_cleanup_pending);
+    assert_eq!(
+        manager
+            .call("transfer.resume", json!({"id": id}))
+            .await
+            .unwrap_err()
+            .code,
+        "REMOVAL_CLEANUP_PENDING"
+    );
+    let persisted: Vec<Task> =
+        serde_json::from_slice(&std::fs::read(&manager.inner.path).unwrap()).unwrap();
+    assert!(persisted
+        .iter()
+        .find(|task| task.id == id)
+        .is_some_and(|task| task.removal_cleanup_pending));
 
     std::fs::remove_dir(&partial).unwrap();
     let removed = manager
@@ -61,6 +76,28 @@ async fn task_removal_retains_the_record_until_the_owned_partial_can_be_cleaned(
     assert_eq!(removed["cleanupFailed"], 0);
     assert_eq!(removed["removed"], 1);
     assert!(manager.task(&id).is_err());
+}
+
+#[tokio::test]
+async fn verification_progress_advances_the_incremental_task_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, id) = fixture(dir.path());
+    let before = manager.revision();
+
+    manager.set_verification_progress(&id, 100, 25, 50, 2);
+    let changed = manager.snapshot_since(Some(before));
+    assert_eq!(changed["full"], false);
+    assert_eq!(changed["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(changed["tasks"][0]["id"], id);
+    assert_eq!(changed["tasks"][0]["verifyDone"], 25);
+    assert_eq!(changed["tasks"][0]["verifyTotal"], 100);
+    let progress_revision = changed["revision"].as_u64().unwrap();
+
+    manager.clear_verification_progress(&id);
+    let cleared = manager.snapshot_since(Some(progress_revision));
+    assert_eq!(cleared["full"], false);
+    assert_eq!(cleared["tasks"].as_array().unwrap().len(), 1);
+    assert!(cleared["tasks"][0].get("verifyDone").is_none());
 }
 
 #[tokio::test]
@@ -416,6 +453,7 @@ async fn resumable_upload_discards_stale_or_conflicted_task_and_reuses_matching_
         view_revision: 0,
         persistence_warning: false,
         cancel_cleanup_pending: false,
+        removal_cleanup_pending: false,
     };
 
     // 1) Matching paused checkpoint is reused.
@@ -513,6 +551,7 @@ async fn batch_transfer_controls_and_change_notifications() {
         view_revision: 0,
         persistence_warning: false,
         cancel_cleanup_pending: false,
+        removal_cleanup_pending: false,
     };
 
     {
@@ -1056,7 +1095,7 @@ async fn coalesced_flush_and_new_upload_telemetry_fields_work() {
         .pending_sidecar_cleanups
         .lock()
         .unwrap()
-        .push((seq, id.clone()));
+        .push((seq, id.clone(), None));
     manager.flush_pending().await.unwrap();
     assert!(!sidecar.exists());
     let persisted: Vec<Task> =
@@ -1179,6 +1218,7 @@ async fn small_download_fast_lane_summary_and_batch_fid_lookup_work() {
         view_revision: 0,
         persistence_warning: false,
         cancel_cleanup_pending: false,
+        removal_cleanup_pending: false,
     };
 
     {
@@ -1266,6 +1306,7 @@ async fn storage_full_pauses_sibling_pending_downloads() {
         view_revision: 0,
         persistence_warning: false,
         cancel_cleanup_pending: false,
+        removal_cleanup_pending: false,
     };
     {
         let mut list = manager.inner.tasks.lock().unwrap();
@@ -1344,6 +1385,7 @@ async fn canceled_download_retry_resets_size_known_and_open_heals_legacy_zero_si
         view_revision: 0,
         persistence_warning: false,
         cancel_cleanup_pending: false,
+        removal_cleanup_pending: false,
     };
     let legacy_bad = Task {
         id: "dl-legacy-zero".into(),
@@ -1525,6 +1567,7 @@ async fn pause_all_returning_ids_and_resume_ids_and_fast_ramp_gating_work() {
         view_revision: 0,
         persistence_warning: false,
         cancel_cleanup_pending: false,
+        removal_cleanup_pending: false,
     });
     let paused = manager.pause_all_returning_ids().await.unwrap();
     assert_eq!(paused, vec!["q06-1".to_string()]);

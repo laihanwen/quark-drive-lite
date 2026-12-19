@@ -3,7 +3,7 @@
 //! Security & anti-brick invariants:
 //! 1. Only bundles authorized by an Ed25519-signed Hub manifest with verified SHA-256
 //!    may be installed.
-//! 2. Strict filename allowlist (7 static renderer assets only; zero path traversal,
+//! 2. Strict filename allowlist (static renderer assets only; zero path traversal,
 //!    zero executables, zero symlinks).
 //! 3. Every served asset is verified against its pinned SHA-256 before being returned.
 //! 4. Boot watchdog: before navigating to hot-UI, `pendingBootVersion` is persisted.
@@ -38,7 +38,13 @@ pub const ALLOWED_UI_FILES: &[&str] = &[
     "feature-library.js",
     "hls.light.min.js",
     "api.js",
+    "snapshot-store.js",
+    "dialog-components.js",
+    "transfer-center.js",
+    "settings-center.js",
+    "theme-init.js",
     "styles.css",
+    "ui-refactor.css",
     "virtual-list.js",
     "tauri-bridge.js",
     "startup.html",
@@ -46,6 +52,21 @@ pub const ALLOWED_UI_FILES: &[&str] = &[
     "float-ball.js",
     "float-unarchive.html",
     "float-unarchive.js",
+];
+
+const REQUIRED_ENTRY_ASSETS: &[&str] = &[
+    "index.html",
+    "theme-init.js",
+    "tauri-bridge.js",
+    "api.js",
+    "virtual-list.js",
+    "snapshot-store.js",
+    "dialog-components.js",
+    "transfer-center.js",
+    "settings-center.js",
+    "app.js",
+    "styles.css",
+    "ui-refactor.css",
 ];
 
 fn ui_handles_close_requests(app_js: &[u8]) -> bool {
@@ -226,6 +247,9 @@ pub fn verify_installed_bundle(
     if expected_files.is_empty()
         || !expected_files.contains_key("index.html")
         || !expected_files.contains_key("app.js")
+        || REQUIRED_ENTRY_ASSETS
+            .iter()
+            .any(|required| !expected_files.contains_key(*required))
     {
         return false;
     }
@@ -413,6 +437,15 @@ pub fn install_verified_bundle(
             "前端热更新未注册关闭请求处理，已拒绝安装",
         ));
     }
+    if let Some(missing) = REQUIRED_ENTRY_ASSETS
+        .iter()
+        .find(|required| !verified_files.contains_key(**required))
+    {
+        return Err(Error::new(
+            "INVALID_UI_CONTRACT",
+            format!("前端热更新缺少入口依赖文件：{missing}"),
+        ));
+    }
 
     let root = root_dir(profile_dir);
     std::fs::create_dir_all(&root).map_err(|_| Error::new("LOCAL_IO", "无法创建热更新根目录"))?;
@@ -517,7 +550,17 @@ mod tests {
             "maxBinaryVersion": "1.3.99",
             "files": {
                 "index.html": "<!doctype html><html><body>hot</body></html>",
-                "app.js": "API.app.onCloseRequested(handleCloseRequested);"
+                "theme-init.js": "",
+                "tauri-bridge.js": "",
+                "api.js": "",
+                "virtual-list.js": "",
+                "snapshot-store.js": "",
+                "dialog-components.js": "",
+                "transfer-center.js": "",
+                "settings-center.js": "",
+                "app.js": "API.app.onCloseRequested(handleCloseRequested);",
+                "styles.css": "",
+                "ui-refactor.css": ""
             }
         }))
         .unwrap();
@@ -618,5 +661,26 @@ mod tests {
             install_verified_bundle(dir.path(), "1.3.0", "1.3.0-ui.3", &sha, None, None, &bundle)
                 .unwrap_err();
         assert_eq!(error.code, "INVALID_UI_CONTRACT");
+    }
+
+    #[test]
+    fn rejects_hot_ui_bundle_missing_entry_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = serde_json::to_vec(&json!({
+            "version": "1.3.0-ui.4",
+            "minBinaryVersion": "1.3.0",
+            "maxBinaryVersion": "1.3.99",
+            "files": {
+                "index.html": "ok",
+                "app.js": "API.app.onCloseRequested(handleCloseRequested);"
+            }
+        }))
+        .unwrap();
+        let sha = hex::encode(Sha256::digest(&bundle));
+        let error =
+            install_verified_bundle(dir.path(), "1.3.0", "1.3.0-ui.4", &sha, None, None, &bundle)
+                .unwrap_err();
+        assert_eq!(error.code, "INVALID_UI_CONTRACT");
+        assert!(error.message.contains("入口依赖文件"));
     }
 }

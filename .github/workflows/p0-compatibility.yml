@@ -94,6 +94,9 @@ jobs:
           $stageInner = Join-Path $portableStage $folderName
           New-Item -ItemType Directory -Force -Path $stageInner | Out-Null
           Copy-Item $exePath (Join-Path $stageInner "夸克网盘极简版.exe") -Force
+          $licenseDir = Join-Path $stageInner "licenses\libquarkpan"
+          New-Item -ItemType Directory -Force -Path $licenseDir | Out-Null
+          Copy-Item "vendor/libquarkpan/LICENSE" (Join-Path $licenseDir "LICENSE") -Force
           @"
           夸克网盘 · 极简版 v$version（Windows x64 便携版）
           ==========================================

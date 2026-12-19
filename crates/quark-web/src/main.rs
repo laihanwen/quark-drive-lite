@@ -907,11 +907,7 @@ impl State {
                         Err(_) => result.cleanup_failed += 1,
                     }
                 }
-                Ok(if method == "transfer.remove" {
-                    result.report()
-                } else {
-                    Value::Null
-                })
+                Ok(result.report())
             }
             "hub.config" => Ok(self.hub.config_info(VERSION)),
             "hub.setOptIn" => self.hub.set_opt_in(

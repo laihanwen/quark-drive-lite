@@ -62,7 +62,9 @@ struct ResumeState {
 }
 
 enum Step {
-    Complete,
+    Complete {
+        retained_prefix: bool,
+    },
     Cancelled,
     Retry {
         error: quark_core::Error,
@@ -79,6 +81,7 @@ struct VerificationContext<'a> {
 
 struct PrefixScan {
     bytes: u64,
+    token: CancellationToken,
     handle: Option<tokio::task::JoinHandle<Result<Md5>>>,
 }
 
@@ -91,10 +94,13 @@ impl PrefixScan {
         bytes: u64,
         token: CancellationToken,
     ) -> Self {
+        let child = token.child_token();
+        let scan_token = child.clone();
         Self {
             bytes,
+            token: child,
             handle: Some(tokio::task::spawn_blocking(move || {
-                scan_prefix_md5_sync(manager, id, path, total, bytes, token)
+                scan_prefix_md5_sync(manager, id, path, total, bytes, scan_token)
             })),
         }
     }
@@ -113,6 +119,7 @@ impl PrefixScan {
 
 impl Drop for PrefixScan {
     fn drop(&mut self) {
+        self.token.cancel();
         if let Some(handle) = self.handle.take() {
             handle.abort();
         }
@@ -163,19 +170,33 @@ fn valid_owned_path(save_dir: &Path, task_id: &str, name: &str) -> Option<PathBu
     path.starts_with(save_dir).then_some(path)
 }
 
-/// Remove only the partial file owned by this task. In particular, a crafted
-/// checkpoint can never turn task deletion into deletion of an arbitrary path.
-pub(crate) async fn cleanup_download(task: &crate::manager::Task) -> Result<()> {
-    let Some(save_dir) = task
+fn owned_download_part(task: &crate::manager::Task) -> Option<PathBuf> {
+    let save_dir = task
         .local_dir
         .as_deref()
         .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-    else {
+        .filter(|path| path.is_absolute())?;
+    let name = part_file_for(&task.id);
+    valid_owned_path(&save_dir, &task.id, &name)
+}
+
+/// Synchronous cleanup used by the persistence worker after the completed task
+/// is durable. It applies the same deterministic ownership rule as cancel.
+pub(crate) fn cleanup_download_sync(task: &crate::manager::Task) -> Result<()> {
+    let Some(path) = owned_download_part(task) else {
         return Ok(());
     };
-    let name = part_file_for(&task.id);
-    let Some(path) = valid_owned_path(&save_dir, &task.id, &name) else {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_err(error)),
+    }
+}
+
+/// Remove only the partial file owned by this task. In particular, a crafted
+/// checkpoint can never turn task deletion into deletion of an arbitrary path.
+pub(crate) async fn cleanup_download(task: &crate::manager::Task) -> Result<()> {
+    let Some(path) = owned_download_part(task) else {
         return Ok(());
     };
     match tokio::fs::remove_file(&path).await {
@@ -584,7 +605,7 @@ fn if_range_value(state: &ResumeState) -> Option<&str> {
 }
 
 enum FetchResult {
-    Response(Response),
+    Response(Response, crate::host_scheduler::ConnectionLease),
     Retry(quark_core::Error),
     Cancelled,
 }
@@ -628,6 +649,7 @@ async fn flush_write_buffer(
 }
 
 async fn send_with_redirects(
+    manager: &TransferManager,
     client: &Client,
     handoff: &DownloadHandoff,
     headers: &[(HeaderName, HeaderValue)],
@@ -646,6 +668,12 @@ async fn send_with_redirects(
         _ => return FetchResult::Retry(err("DOWNLOAD_HANDSHAKE", "下载地址格式无效")),
     };
     for redirect in 0..=MAX_REDIRECTS {
+        let host = crate::host_scheduler::host_key(current.as_str());
+        let permit = match manager.inner.download_scheduler.acquire(&host, token).await {
+            Ok(permit) => permit,
+            Err(error) if error.code == "ABORTED" => return FetchResult::Cancelled,
+            Err(error) => return FetchResult::Retry(error),
+        };
         let request = match request_builder(client, handoff, &current, headers, range, if_range) {
             Ok(request) => request,
             Err(error) => return FetchResult::Retry(error),
@@ -663,7 +691,7 @@ async fn send_with_redirects(
             }
         };
         if !response.status().is_redirection() {
-            return FetchResult::Response(response);
+            return FetchResult::Response(response, permit);
         }
         if redirect == MAX_REDIRECTS {
             return FetchResult::Retry(err("DOWNLOAD_REDIRECT", "下载地址重定向次数过多"));
@@ -715,25 +743,22 @@ async fn stream_once(
         end: None,
     });
     let if_range = range.and_then(|_| if_range_value(state));
-    let host = crate::host_scheduler::host_key(&handoff.url);
-    let _permit = match manager
-        .inner
-        .download_scheduler
-        .acquire(&host, context.token)
-        .await
-    {
-        Ok(permit) => permit,
-        Err(error) if error.code == "ABORTED" => return Ok(Step::Cancelled),
-        Err(error) => return Err(error),
-    };
     let request_started = Instant::now();
-    let fetched =
-        send_with_redirects(client, handoff, &headers, range, if_range, context.token).await;
+    let fetched = send_with_redirects(
+        manager,
+        client,
+        handoff,
+        &headers,
+        range,
+        if_range,
+        context.token,
+    )
+    .await;
     context
         .tel
         .add_download_request_time(request_started.elapsed());
-    let response = match fetched {
-        FetchResult::Response(response) => response,
+    let (response, _permit) = match fetched {
+        FetchResult::Response(response, permit) => (response, permit),
         FetchResult::Retry(error) => {
             return Ok(Step::Retry {
                 error,
@@ -1081,7 +1106,9 @@ async fn stream_once(
         )?;
         manager.progress_with_telemetry(&task.id, written, written, Some(context.tel))?;
     }
-    Ok(Step::Complete)
+    Ok(Step::Complete {
+        retained_prefix: status == StatusCode::PARTIAL_CONTENT,
+    })
 }
 
 #[derive(Clone)]
@@ -1177,21 +1204,10 @@ async fn download_segment_once(
         update_segment_progress(&context.shared, index, segment.written, true);
         return Ok(SegmentStep::Complete);
     }
-    let host = crate::host_scheduler::host_key(&handoff.url);
-    let _permit = match context
-        .manager
-        .inner
-        .download_scheduler
-        .acquire(&host, token)
-        .await
-    {
-        Ok(permit) => permit,
-        Err(error) if error.code == "ABORTED" => return Ok(SegmentStep::Cancelled),
-        Err(error) => return Err(error),
-    };
     let headers = request_headers(&handoff.headers)?;
     let request_started = Instant::now();
     let fetched = send_with_redirects(
+        context.manager,
         context.client,
         handoff,
         &headers,
@@ -1206,8 +1222,8 @@ async fn download_segment_once(
     context
         .tel
         .add_download_request_time(request_started.elapsed());
-    let response = match fetched {
-        FetchResult::Response(response) => response,
+    let (response, _permit) = match fetched {
+        FetchResult::Response(response, permit) => (response, permit),
         FetchResult::Retry(error) => {
             return Ok(SegmentStep::Retry {
                 error,
@@ -1449,6 +1465,7 @@ enum RangeProbe {
         last_modified: Option<String>,
     },
     Unsupported,
+    NotEligible,
     VersionChanged,
     Retry {
         error: quark_core::Error,
@@ -1466,14 +1483,9 @@ async fn probe_segment_support(
     tel: &std::sync::Arc<RunTelemetry>,
 ) -> Result<RangeProbe> {
     let headers = request_headers(&handoff.headers)?;
-    let host = crate::host_scheduler::host_key(&handoff.url);
-    let _permit = match manager.inner.download_scheduler.acquire(&host, token).await {
-        Ok(permit) => permit,
-        Err(error) if error.code == "ABORTED" => return Ok(RangeProbe::Cancelled),
-        Err(error) => return Err(error),
-    };
     let started = Instant::now();
     let fetched = send_with_redirects(
+        manager,
         client,
         handoff,
         &headers,
@@ -1486,8 +1498,8 @@ async fn probe_segment_support(
     )
     .await;
     tel.add_download_request_time(started.elapsed());
-    let response = match fetched {
-        FetchResult::Response(response) => response,
+    let (response, _permit) = match fetched {
+        FetchResult::Response(response, permit) => (response, permit),
         FetchResult::Retry(error) => return Ok(RangeProbe::Retry { error }),
         FetchResult::Cancelled => return Ok(RangeProbe::Cancelled),
     };
@@ -1529,8 +1541,11 @@ async fn probe_segment_support(
     let Some(total) = total else {
         return Ok(RangeProbe::Unsupported);
     };
-    if start != 0 || end != 0 || total < MIN_SEGMENTED_SIZE {
+    if start != 0 || end != 0 {
         return Ok(RangeProbe::Unsupported);
+    }
+    if total < MIN_SEGMENTED_SIZE {
+        return Ok(RangeProbe::NotEligible);
     }
     let mut etag = None;
     let mut last_modified = None;
@@ -1603,6 +1618,7 @@ async fn request_handoff_with_retry<F, Fut>(
     tel: &std::sync::Arc<RunTelemetry>,
     provider: &mut F,
     retry_state: &mut (usize, Option<quark_core::Error>, Option<Duration>),
+    retry_epoch: &mut u64,
 ) -> Result<DownloadHandoff>
 where
     F: FnMut() -> Fut,
@@ -1621,11 +1637,14 @@ where
         }
         if *attempts > 0 {
             let delay = retry_delay(*attempts, retry_after.take());
-            let epoch = manager.network_epoch();
-            if !manager.wait_for_network_retry(epoch, delay, token).await {
+            if !manager
+                .wait_for_network_retry(*retry_epoch, delay, token)
+                .await
+            {
                 return Err(err("ABORTED", "下载已暂停"));
             }
         }
+        *retry_epoch = manager.network_epoch();
         match request_handoff(provider, token, tel).await {
             Ok(Some(handoff)) => return Ok(handoff),
             Ok(None) => return Err(err("ABORTED", "下载已暂停")),
@@ -1675,7 +1694,6 @@ where
     let wire_bytes_start = tel
         .transferred_bytes
         .load(std::sync::atomic::Ordering::Relaxed);
-    let client = manager.download_client_snapshot();
     let has_segment_progress = state
         .segments
         .iter()
@@ -1694,7 +1712,7 @@ where
                 .iter()
                 .all(|segment| segment.done && segment.written == segment.end - segment.start + 1)
     });
-    if let Some(total) = completed_total {
+    if completed_total.is_some() {
         if let Some(md5) = state.md5.clone() {
             manager.set_download_phase(id, "verifying")?;
             if !verify_partial_md5(manager, id, tel, part.to_path_buf(), md5, token.clone()).await?
@@ -1703,20 +1721,21 @@ where
                 return Ok(false);
             } else {
                 manager.check_session()?;
-                publish_completed(manager, task, state, save_dir, part, total, tel).await?;
+                publish_completed(manager, task, token, state, save_dir, part, tel).await?;
                 return Ok(true);
             }
         } else {
             manager.check_session()?;
-            publish_completed(manager, task, state, save_dir, part, total, tel).await?;
+            publish_completed(manager, task, token, state, save_dir, part, tel).await?;
             return Ok(true);
         }
     }
     manager.set_download_phase(id, "fetching")?;
-    if state.segments.is_empty() && configured_segments <= 1 {
+    if state.segments.is_empty() && configured_segments == 1 {
         return Ok(false);
     }
     let mut retry_state = (0usize, None, None);
+    let mut retry_epoch = manager.network_epoch();
     let mut initial_handoff = request_handoff_with_retry(
         manager,
         id,
@@ -1724,6 +1743,7 @@ where
         tel,
         &mut handoff_provider,
         &mut retry_state,
+        &mut retry_epoch,
     )
     .await?;
     let mut host = crate::host_scheduler::host_key(&initial_handoff.url);
@@ -1733,9 +1753,11 @@ where
         return Ok(false);
     }
     let probe = loop {
+        let probe_epoch = manager.network_epoch();
+        let probe_client = manager.download_client_snapshot();
         match probe_segment_support(
             manager,
-            &client,
+            &probe_client,
             &initial_handoff,
             state.etag.as_deref(),
             state.last_modified.as_deref(),
@@ -1757,6 +1779,7 @@ where
                 tel.inc_retry();
                 manager.note_download_retry(id)?;
                 manager.set_download_phase(id, "fetching")?;
+                retry_epoch = probe_epoch;
                 initial_handoff = request_handoff_with_retry(
                     manager,
                     id,
@@ -1764,6 +1787,7 @@ where
                     tel,
                     &mut handoff_provider,
                     &mut retry_state,
+                    &mut retry_epoch,
                 )
                 .await?;
                 host = crate::host_scheduler::host_key(&initial_handoff.url);
@@ -1791,6 +1815,7 @@ where
                 "下载服务器不再支持 Range 分片",
             ))
         }
+        RangeProbe::NotEligible => return Ok(false),
         RangeProbe::VersionChanged => {
             discard_partial_and_reset(manager, task, state, part).await?;
             return Ok(false);
@@ -1799,11 +1824,20 @@ where
         RangeProbe::Retry { error } => return Err(error),
     };
     let selected_segments = if state.segments.is_empty() {
-        manager.inner.download_scheduler.recommended_segments(
+        let recommended = manager.inner.download_scheduler.recommended_segments(
             &host,
             configured_segments,
             Some(total),
-        )
+        );
+        if configured_segments == 0 && recommended <= 1 {
+            manager
+                .inner
+                .download_scheduler
+                .automatic_trial_segments(&host, Some(total))
+                .unwrap_or(1)
+        } else {
+            recommended
+        }
     } else {
         state.segments.len()
     };
@@ -1905,7 +1939,6 @@ where
     )));
 
     'segmented_attempts: loop {
-        let attempt_network_epoch = manager.network_epoch();
         loop {
             if token.is_cancelled() {
                 return Err(err("ABORTED", "下载已暂停"));
@@ -1928,7 +1961,7 @@ where
             if attempts > 0 {
                 let delay = retry_delay(attempts, retry_after.take());
                 if !manager
-                    .wait_for_network_retry(attempt_network_epoch, delay, token)
+                    .wait_for_network_retry(retry_epoch, delay, token)
                     .await
                 {
                     return Err(err("ABORTED", "下载已暂停"));
@@ -1939,6 +1972,7 @@ where
             let mut handoff_failure = None;
             let mut handoff_source_changed = false;
             let mut round_md5 = state.md5.clone();
+            let handoff_round_epoch = manager.network_epoch();
             for index in incomplete {
                 let handoff = if let Some(handoff) = initial_handoff.take() {
                     handoff
@@ -1982,6 +2016,7 @@ where
                     return Err(error);
                 }
                 last_error = Some(error);
+                retry_epoch = handoff_round_epoch;
                 attempts += 1;
                 tel.inc_retry();
                 manager.note_download_retry(id)?;
@@ -2001,6 +2036,8 @@ where
             });
             let expected_etag = state.etag.clone();
             let expected_last_modified = state.last_modified.clone();
+            let segment_round_epoch = manager.network_epoch();
+            let client = manager.download_client_snapshot();
             let context = SegmentWorkerContext {
                 manager,
                 client: &client,
@@ -2089,6 +2126,7 @@ where
                 }
                 last_error = Some(error);
                 retry_after = round_retry_after;
+                retry_epoch = segment_round_epoch;
                 manager.note_download_retry(id)?;
                 continue;
             }
@@ -2147,7 +2185,7 @@ where
         .inner
         .download_scheduler
         .record_bandwidth(&host, selected_segments, bps);
-    publish_completed(manager, task, state, save_dir, part, total, tel).await?;
+    publish_completed(manager, task, token, state, save_dir, part, tel).await?;
     Ok(true)
 }
 
@@ -2158,14 +2196,10 @@ enum PublishResult {
 
 fn publish_exact_noclobber(part: &Path, final_path: &Path) -> Result<PublishResult> {
     match std::fs::hard_link(part, final_path) {
-        Ok(()) => {
-            if let Err(error) = std::fs::remove_file(part) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    return Err(io_err(error));
-                }
-            }
-            Ok(PublishResult::Published)
-        }
+        // Creating the hard link is the no-clobber commit point. Removing the
+        // partial is cleanup; a transient failure must never turn a published
+        // user file back into a failed task.
+        Ok(()) => Ok(PublishResult::Published),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             Ok(PublishResult::Collision)
         }
@@ -2230,15 +2264,26 @@ async fn finish_download(
 async fn publish_completed(
     manager: &TransferManager,
     task: &crate::manager::Task,
+    token: &CancellationToken,
     state: &mut ResumeState,
     save_dir: &Path,
     part: &Path,
-    total: u64,
     tel: &std::sync::Arc<RunTelemetry>,
 ) -> Result<PathBuf> {
+    let total = state
+        .total
+        .ok_or_else(|| err("DOWNLOAD_RESPONSE", "下载文件总大小未知，无法发布"))?;
     let _control = manager.inner.controls.lock().await;
-    if manager.task(&task.id)?.status == "canceled" {
-        return Err(err("ABORTED", "下载已取消"));
+    let status = manager.task(&task.id)?.status;
+    if status != "running" || token.is_cancelled() {
+        return Err(err(
+            "ABORTED",
+            if status == "canceled" {
+                "下载已取消"
+            } else {
+                "下载已暂停"
+            },
+        ));
     }
     manager.check_session()?;
     manager.set_download_phase(&task.id, "publishing")?;
@@ -2333,9 +2378,25 @@ where
         Some(mut state) => {
             let final_path = save_dir.join(&state.final_file);
             if final_path.exists() {
-                // A publishing marker records intent, not ownership. Keep both
-                // files and publish the task-owned partial under a fresh name;
-                // if the partial disappeared with the move, download it again.
+                if state.publishing && same_file::is_same_file(&final_path, &part).unwrap_or(false)
+                {
+                    // A crash after the no-clobber hard-link commit can leave
+                    // both names pointing at the same inode. That is positive
+                    // proof of ownership; finish from the committed file. The
+                    // durability worker removes the redundant name only after
+                    // the completed queue record is persisted.
+                    let total = state.total.unwrap_or_else(|| {
+                        std::fs::metadata(&final_path)
+                            .map(|metadata| metadata.len())
+                            .unwrap_or_default()
+                    });
+                    manager.check_session()?;
+                    finish_download(manager, &task, &mut state, &final_path, total, tel).await?;
+                    return Ok(());
+                }
+                // A publishing marker alone records intent, not ownership.
+                // Keep both files and publish the task-owned partial under a
+                // fresh name if the real file identities do not match.
                 state.final_file = choose_final_file(&save_dir, &task.name)?;
                 state.publishing = false;
             }
@@ -2392,7 +2453,6 @@ where
         }
     }
 
-    let client = manager.download_client_snapshot();
     let mut limiter = RateLimiter::new(task.rate_limit_bps);
     let mut prefix_scan: Option<PrefixScan> = None;
     let verification_context = VerificationContext {
@@ -2403,6 +2463,7 @@ where
     let mut attempts = 0usize;
     let mut last_error = None;
     let mut retry_after = None;
+    let mut retry_epoch = manager.network_epoch();
     let mut hasher = None;
     let mut hashed_bytes = 0u64;
     if part_size(&part).await.unwrap_or(0) > 0 {
@@ -2410,7 +2471,6 @@ where
     }
 
     loop {
-        let attempt_network_epoch = manager.network_epoch();
         if token.is_cancelled() {
             return Err(err("ABORTED", "下载已暂停"));
         }
@@ -2464,7 +2524,7 @@ where
                 persist_state(manager, &task, &state)?;
                 continue;
             }
-            publish_completed(manager, &task, &mut state, &save_dir, &part, total, tel).await?;
+            publish_completed(manager, &task, token, &mut state, &save_dir, &part, tel).await?;
             return Ok(());
         }
         if attempts >= MAX_TRANSFER_ATTEMPTS {
@@ -2474,7 +2534,7 @@ where
         if attempts > 0 {
             let delay = retry_delay(attempts, retry_after.take());
             if !manager
-                .wait_for_network_retry(attempt_network_epoch, delay, token)
+                .wait_for_network_retry(retry_epoch, delay, token)
                 .await
             {
                 return Err(err("ABORTED", "下载已暂停"));
@@ -2484,6 +2544,7 @@ where
         manager.check_session()?;
         manager.set_download_phase(&task.id, "fetching")?;
         let handoff_started = Instant::now();
+        let handoff_epoch = manager.network_epoch();
         let handoff_result = tokio::select! {
             biased;
             _ = token.cancelled() => return Err(err("ABORTED", "下载已暂停")),
@@ -2495,6 +2556,7 @@ where
             Err(error) if attempts + 1 < MAX_TRANSFER_ATTEMPTS && handoff_retryable(&error) => {
                 last_error = Some(error);
                 retry_after = None;
+                retry_epoch = handoff_epoch;
                 attempts += 1;
                 tel.inc_retry();
                 manager.note_download_retry(&task.id)?;
@@ -2588,13 +2650,21 @@ where
         let wire_bytes_start = tel
             .transferred_bytes
             .load(std::sync::atomic::Ordering::Relaxed);
+        let stream_epoch = manager.network_epoch();
+        let client = manager.download_client_snapshot();
         match stream_once(manager, &client, &task, &mut state, &handoff, &mut context).await? {
-            Step::Complete => {
-                if let Some(scan) = prefix_scan.take() {
-                    if let Some((prefix_hasher, prefix_bytes)) = scan.finish(token).await? {
-                        hasher = Some(prefix_hasher);
-                        hashed_bytes = prefix_bytes;
+            Step::Complete { retained_prefix } => {
+                if retained_prefix {
+                    if let Some(scan) = prefix_scan.take() {
+                        if let Some((prefix_hasher, prefix_bytes)) = scan.finish(token).await? {
+                            hasher = Some(prefix_hasher);
+                            hashed_bytes = prefix_bytes;
+                        }
                     }
+                } else {
+                    // A 200 fallback replaced the saved prefix. Stop the old
+                    // scanner and keep the digest computed from the new body.
+                    drop(prefix_scan.take());
                 }
                 manager.check_session()?;
                 let elapsed_ms = transfer_started.elapsed().as_millis().max(1);
@@ -2651,7 +2721,7 @@ where
                     persist_state(manager, &task, &state)?;
                     continue;
                 }
-                publish_completed(manager, &task, &mut state, &save_dir, &part, total, tel).await?;
+                publish_completed(manager, &task, token, &mut state, &save_dir, &part, tel).await?;
                 return Ok(());
             }
             Step::Cancelled => return Err(err("ABORTED", "下载已暂停")),
@@ -2660,6 +2730,7 @@ where
                 reset_partial,
                 retry_after: next_retry_after,
             } => {
+                retry_epoch = stream_epoch;
                 let representation_changed = error.code == "DOWNLOAD_SIZE_MISMATCH";
                 last_error = Some(error);
                 retry_after = next_retry_after;

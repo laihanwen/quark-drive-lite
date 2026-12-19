@@ -172,6 +172,32 @@ impl HostScheduler {
         best
     }
 
+    /// Select a bounded exploratory trial after the single-stream baseline is
+    /// established. This lets automatic mode collect enough segmented samples
+    /// to make a measured decision without probing forever after samples exist.
+    pub(crate) fn automatic_trial_segments(&self, host: &str, total: Option<u64>) -> Option<usize> {
+        let total = total.filter(|total| *total >= MIN_SEGMENT_BYTES)?;
+        let _ = total;
+        if self.range_support(host) != Some(true) {
+            return None;
+        }
+        let slot = self.slot(host);
+        let policy = slot
+            .policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if policy
+            .segment_cooldown_until
+            .is_some_and(|until| Instant::now() < until)
+            || policy.samples[1] < MIN_SAMPLES
+        {
+            return None;
+        }
+        [2usize, 4]
+            .into_iter()
+            .find(|candidate| policy.samples[*candidate] < MIN_SAMPLES)
+    }
+
     pub(crate) fn record_bandwidth(&self, host: &str, segments: usize, bps: u64) {
         if bps == 0 || segments == 0 || segments > 4 {
             return;
@@ -271,6 +297,38 @@ mod tests {
             1
         );
         assert_eq!(scheduler.downgrade_count(), 1);
+    }
+
+    #[test]
+    fn automatic_mode_runs_bounded_trials_after_single_baseline() {
+        let scheduler = HostScheduler::default();
+        scheduler.record_range("cdn.example.test", true);
+        scheduler.record_bandwidth("cdn.example.test", 1, 10_000_000);
+        assert_eq!(
+            scheduler.automatic_trial_segments("cdn.example.test", Some(32 * 1024 * 1024)),
+            None
+        );
+        scheduler.record_bandwidth("cdn.example.test", 1, 10_000_000);
+        assert_eq!(
+            scheduler.automatic_trial_segments("cdn.example.test", Some(32 * 1024 * 1024)),
+            Some(2)
+        );
+        scheduler.record_bandwidth("cdn.example.test", 2, 10_500_000);
+        assert_eq!(
+            scheduler.automatic_trial_segments("cdn.example.test", Some(32 * 1024 * 1024)),
+            Some(2)
+        );
+        scheduler.record_bandwidth("cdn.example.test", 2, 10_500_000);
+        assert_eq!(
+            scheduler.automatic_trial_segments("cdn.example.test", Some(32 * 1024 * 1024)),
+            Some(4)
+        );
+        scheduler.record_bandwidth("cdn.example.test", 4, 10_000_000);
+        scheduler.record_bandwidth("cdn.example.test", 4, 10_000_000);
+        assert_eq!(
+            scheduler.automatic_trial_segments("cdn.example.test", Some(32 * 1024 * 1024)),
+            None
+        );
     }
 
     #[tokio::test]

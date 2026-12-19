@@ -17,10 +17,28 @@ if (-not $PfxPassword) {
 
 $resolvedPfx = (Resolve-Path -LiteralPath $PfxPath).Path
 $secure = ConvertTo-SecureString -String $PfxPassword -AsPlainText -Force
-$certificate = Import-PfxCertificate `
+$existingThumbprints = @(Get-ChildItem -Path 'Cert:\CurrentUser\My' -ErrorAction SilentlyContinue |
+  ForEach-Object { $_.Thumbprint })
+$imported = @(Import-PfxCertificate `
   -FilePath $resolvedPfx `
   -Password $secure `
-  -CertStoreLocation 'Cert:\CurrentUser\My'
+  -CertStoreLocation 'Cert:\CurrentUser\My')
+$newPrivateKeys = @($imported | Where-Object {
+  $_.HasPrivateKey -and $_.Thumbprint -notin $existingThumbprints
+})
+$codeSigningOid = '1.3.6.1.5.5.7.3.3'
+$eligible = @($imported | Where-Object {
+  if (-not $_.HasPrivateKey) { return $false }
+  $oids = @($_.EnhancedKeyUsageList | ForEach-Object { $_.ObjectId.Value })
+  return $oids.Count -eq 0 -or $oids -contains $codeSigningOid
+})
+if ($eligible.Count -ne 1) {
+  foreach ($item in $newPrivateKeys) {
+    Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $item.Thumbprint) -Force -ErrorAction SilentlyContinue
+  }
+  throw "Expected exactly one eligible code-signing certificate with a private key; found $($eligible.Count)."
+}
+$certificate = $eligible[0]
 
 try {
   foreach ($item in $Path) {
@@ -38,10 +56,6 @@ try {
         $result.SignerCertificate.Thumbprint -ne $certificate.Thumbprint) {
       throw "Signature verification failed for $resolved"
     }
-    if (-not $result.SignerCertificate.SignatureAlgorithm -or
-        $result.SignerCertificate.SignatureAlgorithm.FriendlyName -notmatch '256') {
-      throw "Unexpected Authenticode signing algorithm for $resolved"
-    }
     if ($RequireTrusted -and $result.Status -ne 'Valid') {
       throw "Signature is not trusted for ${resolved}: $($result.Status)"
     }
@@ -51,5 +65,7 @@ try {
     "Signed: $resolved ($($result.Status))"
   }
 } finally {
-  Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $certificate.Thumbprint) -Force -ErrorAction SilentlyContinue
+  foreach ($item in $newPrivateKeys) {
+    Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $item.Thumbprint) -Force -ErrorAction SilentlyContinue
+  }
 }

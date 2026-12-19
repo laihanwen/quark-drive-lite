@@ -92,16 +92,22 @@ unsafe extern "system" fn subclass_proc(
             }
         }
         SessionMessage::EndAccepted => {
+            let mut coordinator_completed = false;
             if let Some(state) = hook.app.try_state::<State>() {
                 state.shutdown.begin(&hook.app, true);
-                let _ = state
+                coordinator_completed = state
                     .shutdown
                     .wait_for(std::time::Duration::from_millis(3_500));
+                if let Some(path) = std::env::var_os("QDL_TEST_SESSION_SHUTDOWN_REPORT") {
+                    state
+                        .shutdown
+                        .write_session_report(&path, coordinator_completed);
+                }
             }
             // Windows has already committed to ending the session. Do not rely
             // on tao's `WM_ENDSESSION` branch to return control after our
             // subclass; exit only after the bounded checkpoint coordinator ran.
-            std::process::exit(0);
+            std::process::exit(if coordinator_completed { 0 } else { 1 });
         }
         SessionMessage::WindowDestroyed => {
             // SAFETY: the subclass is still installed while this callback is
