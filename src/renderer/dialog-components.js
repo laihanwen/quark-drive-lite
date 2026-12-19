@@ -21,8 +21,13 @@ window.QDLDialogComponents = {
     setTimeout(function () { if (node.parentNode) node.parentNode.removeChild(node); }, 140);
   }
 
-  function focusDialogOrFallback(panel, fallback) {
+  function focusDialogOrFallback(panel, fallback, opener) {
+    var active = document.activeElement;
+    if (panel && active && panel.contains(active)) return;
+    var preferred = opener && (!panel || panel.contains(opener)) && !opener.disabled && !opener.hidden
+      ? opener : null;
     var target = panel && (
+      preferred ||
       panel.querySelector('[data-autofocus="1"]') ||
       panel.querySelector('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])')
     );
@@ -52,19 +57,24 @@ window.QDLDialogComponents = {
     requestAnimationFrame(function () { wrap.classList.add('overlay-in'); });
     var closed = false;
     var resolveFn = null;
-    var api = { wrap: wrap, panel: panel, close: close, setResolve: function (fn) { resolveFn = fn; } };
+    var api = { wrap: wrap, panel: panel, close: close, lastFocus: null, setResolve: function (fn) { resolveFn = fn; } };
+    function rememberPanelFocus(event) {
+      if (event.target && panel.contains(event.target)) api.lastFocus = event.target;
+    }
     overlayStack.push(api);
+    document.addEventListener('focusin', rememberPanelFocus, true);
     function close(result) {
       if (closed) return;
       closed = true;
       var sIdx = overlayStack.indexOf(api);
       if (sIdx >= 0) overlayStack.splice(sIdx, 1);
       document.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('focusin', rememberPanelFocus, true);
       if (signal) signal.removeEventListener('abort', abort);
       closeOverlay(wrap);
       var top = overlayStack[overlayStack.length - 1];
       // Never restore focus behind another still-open modal.
-      if (top) focusDialogOrFallback(top.panel, null);
+      if (top) focusDialogOrFallback(top.panel, null, top.lastFocus || prevFocus);
       else focusDialogOrFallback(null, prevFocus);
       if (resolveFn) resolveFn(result);
     }

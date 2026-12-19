@@ -1154,9 +1154,15 @@
         },
         cancel: function (id) { setStatus(id, 'canceled'); return Promise.resolve(); },
         clear: function (ids) {
-          transfers = transfers.filter(function (t) { return (ids || []).indexOf(t.id) < 0; });
+          var requested = new Set(ids || []);
+          var removed = 0;
+          transfers = transfers.filter(function (task) {
+            if (!requested.has(task.id)) return true;
+            removed += 1;
+            return false;
+          });
           emitTransfers();
-          return Promise.resolve();
+          return Promise.resolve({ removed: removed, skipped: requested.size - removed, cleanupFailed: 0 });
         },
         remove: function (ids) {
           var requested = new Set(ids || []);

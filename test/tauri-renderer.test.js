@@ -668,7 +668,16 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
             fixture.tasks.find(task=>task.id===p.id).status=({'transfer.pause':'paused','transfer.resume':'running','transfer.retry':'running','transfer.cancel':'canceled'})[request.method];
             emitTasks();return null;
           }
-          case 'transfer.clear': fixture.tasks=fixture.tasks.filter(task=>!p.ids.includes(task.id));emitTasks();return null;
+          case 'transfer.clear': {
+            const requested = new Set(p.ids);
+            let removed = 0;
+            fixture.tasks = fixture.tasks.filter(task => {
+              if (!requested.has(task.id)) return true;
+              removed++; return false;
+            });
+            emitTasks();
+            return {removed, skipped:requested.size-removed, cleanupFailed:0};
+          }
           case 'transfer.remove': {
             const requested = new Set(p.ids);
             let removed = 0;
@@ -1038,6 +1047,32 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await until('__fixtureCalls.filter(c=>c.method==="app.closeChoice").at(-1)?.params.action==="quit"', 'quit choice reaches native app');
     assert.equal(await evaluate('__fixtureCalls.filter(c=>c.method==="app.closeChoice").at(-1).params.remember'), false);
     assert.equal(await evaluate('__fixture.settings.closeAction'), 'ask');
+  });
+
+  await t.test('closing a background QR dialog preserves focus in the top close dialog', async () => {
+    await evaluate('__fixture.qrPollStatus="waiting";QKUI.setView("settings")');
+    await click('#settings-tab-appearance');
+    await click('#btn-qr-login-2');
+    await until('!!document.querySelector(".dlg-qr")', 'QR login dialog opens');
+    await evaluate('window.__fixtureEmit("qk:close-requested",{trayAvailable:true,backgroundRelease:false})');
+    await until('!!document.querySelector(".dlg-close-choice")', 'close choice opens above QR dialog');
+    await until('document.activeElement?.id==="close-choice-tray"', 'close choice receives its initial focus');
+    await evaluate('document.getElementById("close-choice-quit").focus()');
+    assert.equal(await evaluate('document.activeElement?.id'), 'close-choice-quit');
+    await evaluate('document.querySelector(".dlg-qr .dlg-foot .btn:last-child").click()');
+    await until(
+      '!document.querySelector(".dlg-qr") && !!document.querySelector(".dlg-close-choice")',
+      'background QR dialog closes without removing the close choice'
+    );
+    assert.equal(
+      await evaluate('document.activeElement?.id'),
+      'close-choice-quit',
+      'background dialog cleanup does not steal focus in the top modal'
+    );
+    await click('#close-choice-cancel');
+    await until('!document.querySelector(".dlg-close-choice")', 'close choice dialog cleans up');
+    await evaluate('QKUI.setView("files")');
+    await until('QKUI.state.view==="files" && !QKUI.state.loading', 'file view restored after dialog test');
   });
 
   await t.test('tray restore uses a bounded metadata snapshot without credentials', async () => {
