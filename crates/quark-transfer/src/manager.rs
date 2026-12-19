@@ -1630,6 +1630,10 @@ impl TransferManager {
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
         self.start_scheduler();
         match method {
+            "transfer.flush" => {
+                self.flush_pending().await?;
+                Ok(json!({ "ok": true }))
+            }
             "transfer.list" => Ok(self.snapshot()),
             "transfer.sync" => Ok(self.snapshot_since(params["after"].as_u64())),
             "transfer.activity" => Ok(self.activity()),
@@ -2322,8 +2326,8 @@ fn checkpoint_u128(v: &Value) -> Option<u128> {
         .map(u128::from)
         .or_else(|| serde_json::from_value::<u128>(v.clone()).ok())
 }
-pub(crate) fn current_file_stamp(path: &str) -> Option<(u64, u128, Option<String>)> {
-    let metadata = std::fs::metadata(path).ok()?;
+pub(crate) fn file_stamp_from_file(file: &std::fs::File) -> Option<(u64, u128, Option<String>)> {
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() {
         return None;
     }
@@ -2338,9 +2342,17 @@ pub(crate) fn current_file_stamp(path: &str) -> Option<(u64, u128, Option<String
         use std::os::unix::fs::MetadataExt;
         Some(format!("{}:{}", metadata.dev(), metadata.ino()))
     };
+    #[cfg(windows)]
+    let identity = winapi_util::file::information(file)
+        .ok()
+        .map(|info| format!("win:{}:{}", info.volume_serial_number(), info.file_index()));
     #[cfg(not(unix))]
+    #[cfg(not(windows))]
     let identity = None;
     Some((metadata.len(), modified, identity))
+}
+pub(crate) fn current_file_stamp(path: &str) -> Option<(u64, u128, Option<String>)> {
+    file_stamp_from_file(&std::fs::File::open(path).ok()?)
 }
 pub(crate) fn is_upload_checkpoint_fresh(
     task: &Task,

@@ -5,7 +5,7 @@
 //! `libquarkpan` preflight, rapid-upload and resumable multipart protocol.
 
 use crate::manager::{
-    current_file_stamp, err, is_upload_checkpoint_fresh, Result, RunTelemetry, TransferManager,
+    err, file_stamp_from_file, is_upload_checkpoint_fresh, Result, RunTelemetry, TransferManager,
 };
 use crate::rate_limiter::RateLimiter;
 use futures_util::stream::{self, StreamExt};
@@ -61,9 +61,7 @@ fn map_upload_error(error: QuarkPanError) -> quark_core::Error {
     err(code, message)
 }
 
-fn hash_file_sync(path: &str, token: CancellationToken) -> Result<FileHashes> {
-    let mut file =
-        File::open(path).map_err(|error| err("LOCAL_IO", format!("无法打开上传文件：{error}")))?;
+fn hash_open_file_sync(mut file: File, token: CancellationToken) -> Result<(FileHashes, File)> {
     let mut md5 = Md5::new();
     let mut sha1 = Sha1::new();
     let mut buffer = vec![0_u8; 1024 * 1024];
@@ -82,15 +80,25 @@ fn hash_file_sync(path: &str, token: CancellationToken) -> Result<FileHashes> {
         md5.update(&buffer[..read]);
         sha1.update(&buffer[..read]);
     }
-    Ok(FileHashes {
-        size,
-        md5: hex::encode(md5.finalize()),
-        sha1: hex::encode(sha1.finalize()),
-    })
+    Ok((
+        FileHashes {
+            size,
+            md5: hex::encode(md5.finalize()),
+            sha1: hex::encode(sha1.finalize()),
+        },
+        file,
+    ))
 }
 
-async fn hash_file(path: String, token: CancellationToken) -> Result<FileHashes> {
-    tokio::task::spawn_blocking(move || hash_file_sync(&path, token))
+#[cfg(test)]
+fn hash_file_sync(path: &str, token: CancellationToken) -> Result<FileHashes> {
+    let file =
+        File::open(path).map_err(|error| err("LOCAL_IO", format!("无法打开上传文件：{error}")))?;
+    hash_open_file_sync(file, token).map(|(hashes, _)| hashes)
+}
+
+async fn hash_open_file(file: File, token: CancellationToken) -> Result<(FileHashes, File)> {
+    tokio::task::spawn_blocking(move || hash_open_file_sync(file, token))
         .await
         .map_err(|_| err("LOCAL_IO", "上传文件校验线程异常"))?
 }
@@ -235,8 +243,10 @@ async fn run_upload_with_base(
     }
     manager.check_session()?;
 
-    let stamp_before = current_file_stamp(local_path)
-        .ok_or_else(|| err("LOCAL_IO", "无法读取本地上传文件信息"))?;
+    let mut source_file = File::open(source_path)
+        .map_err(|error| err("LOCAL_IO", format!("无法打开上传文件：{error}")))?;
+    let stamp_before = file_stamp_from_file(&source_file)
+        .ok_or_else(|| err("LOCAL_IO", "本地上传路径不是普通文件"))?;
     if stamp_before.0 != task.size {
         return Err(err("SOURCE_CHANGED", "上传文件大小已变化，请重新提交"));
     }
@@ -296,12 +306,13 @@ async fn run_upload_with_base(
             .map_err(|error| err("LOCAL_IO", format!("保存上传断点失败：{error}")))?;
         (session, state, checkpoint, part_size, size)
     } else {
-        let hashes = hash_file(local_path.to_owned(), token.clone()).await?;
+        let (hashes, hashed_file) = hash_open_file(source_file, token.clone()).await?;
+        source_file = hashed_file;
         if hashes.size != stamp_before.0 {
             return Err(err("SOURCE_CHANGED", "上传文件在读取期间发生变化"));
         }
-        let stamp_after = current_file_stamp(local_path)
-            .ok_or_else(|| err("LOCAL_IO", "无法重新读取上传文件信息"))?;
+        let stamp_after = file_stamp_from_file(&source_file)
+            .ok_or_else(|| err("LOCAL_IO", "本地上传路径不是普通文件"))?;
         if stamp_after != stamp_before {
             return Err(err("SOURCE_CHANGED", "上传文件已发生变化"));
         }
@@ -351,9 +362,7 @@ async fn run_upload_with_base(
     manager.checkpoint(id, checkpoint.clone())?;
     manager.progress_with_telemetry(id, offset, size, Some(tel))?;
 
-    let mut file = tokio::fs::File::open(&source_path)
-        .await
-        .map_err(|error| err("LOCAL_IO", format!("无法打开上传文件：{error}")))?;
+    let mut file = tokio::fs::File::from_std(source_file);
     file.seek(std::io::SeekFrom::Start(offset))
         .await
         .map_err(|error| err("LOCAL_IO", format!("无法定位上传断点：{error}")))?;
@@ -472,6 +481,23 @@ mod tests {
         assert_eq!(hashes.size, 3);
         assert_eq!(hashes.md5, "900150983cd24fb0d6963f7d28e17f72");
         assert_eq!(hashes.sha1, "a9993e364706816aba3e25717850c26c9cd0d89d");
+    }
+
+    #[test]
+    fn upload_hash_stays_bound_to_the_open_file_handle() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("source.bin");
+        std::fs::write(&path, b"original").unwrap();
+        let opened = File::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+
+        let (hashes, _opened) = hash_open_file_sync(opened, CancellationToken::new()).unwrap();
+
+        assert_eq!(hashes.size, 8);
+        let mut expected = Md5::new();
+        expected.update(b"original");
+        assert_eq!(hashes.md5, hex::encode(expected.finalize()));
     }
 
     #[test]

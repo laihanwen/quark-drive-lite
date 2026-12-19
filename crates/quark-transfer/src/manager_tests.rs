@@ -145,6 +145,57 @@ async fn repeated_cancel_retries_cleanup_and_blocks_retry_until_it_succeeds() {
 }
 
 #[tokio::test]
+async fn requeue_rechecks_cancel_cleanup_after_waiting_for_the_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, id) = fixture(dir.path());
+    manager
+        .update(
+            &id,
+            |task| task.account_key = manager.inner.core.account_key(),
+            true,
+        )
+        .unwrap();
+    let token = CancellationToken::new();
+    let done = Arc::new(Notify::new());
+    manager.inner.active.lock().unwrap().insert(
+        id.clone(),
+        Active {
+            token: token.clone(),
+            done: done.clone(),
+            kind: "download".into(),
+            is_large_upload: false,
+            is_large_download: false,
+            tel: RunTelemetry::new(1, 2, false),
+        },
+    );
+    let requeue = {
+        let manager = manager.clone();
+        let id = id.clone();
+        tokio::spawn(async move { manager.requeue_task(&id, false, None).await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), token.cancelled())
+        .await
+        .unwrap();
+    manager
+        .update(
+            &id,
+            |task| {
+                task.status = "canceled".into();
+                task.cancel_cleanup_pending = true;
+            },
+            true,
+        )
+        .unwrap();
+    manager.inner.active.lock().unwrap().remove(&id);
+    done.notify_waiters();
+    let error = requeue.await.unwrap().unwrap_err();
+    assert_eq!(error.code, "CANCEL_PENDING");
+    let task = manager.task(&id).unwrap();
+    assert_eq!(task.status, "canceled");
+    assert!(task.cancel_cleanup_pending);
+}
+
+#[tokio::test]
 async fn paused_bulk_removal_is_durable_skips_active_and_preserves_upload_source() {
     let dir = tempfile::tempdir().unwrap();
     let (manager, paused) = fixture(dir.path());
@@ -775,20 +826,7 @@ async fn sidecar_checkpoint_persists_across_reopen_and_compacts_preserving_attri
     let (manager, id) = fixture(dir.path());
     let src = dir.path().join("photo.jpg");
     std::fs::write(&src, b"hello-world").unwrap();
-    let meta = std::fs::metadata(&src).unwrap();
-    let modified = meta
-        .modified()
-        .unwrap()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    #[cfg(unix)]
-    let identity = {
-        use std::os::unix::fs::MetadataExt;
-        Some(format!("{}:{}", meta.dev(), meta.ino()))
-    };
-    #[cfg(not(unix))]
-    let identity: Option<String> = None;
+    let (_, modified, identity) = current_file_stamp(src.to_string_lossy().as_ref()).unwrap();
 
     let account_key = manager.inner.core.account_key();
     manager

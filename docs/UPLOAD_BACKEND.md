@@ -39,6 +39,24 @@ still match the current file and the saved part state is internally consistent.
 Changing the source file causes a fresh preflight instead of uploading mismatched
 parts.
 
+The source identity is taken from the open file handle. Unix uses the device and
+inode; Windows uses the volume serial number and file index through
+`winapi-util`. New uploads keep one open handle for hashing, preflight and every
+subsequent part read, so replacing the path after validation cannot redirect the
+transfer. A restarted process opens and stamps the path again before accepting a
+saved multipart session; a different identity or size causes a fresh preflight.
+
+## Host-file authorization
+
+Desktop uploads receive paths from the native file picker. The public Web host
+does not accept arbitrary host paths: `transfer.upload` validates every path
+against the service-owned staging root, requires a UUID batch directory and a
+regular non-symlink file, and rejects canonical paths that leave that root.
+
+Agent tools may delete their staged copy only after all upload tasks are
+successfully complete and `transfer.flush` confirms that completion state is
+durable. A failed flush preserves the copy so a retry still has its source.
+
 ## Cancellation and progress
 
 Cancellation is applied while hashing, while waiting for upload preflight and

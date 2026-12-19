@@ -831,7 +831,12 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     try {
       for (const width of [320, 390, 550, 760, 1021, 1200, 1340]) {
         await cdp('Emulation.setDeviceMetricsOverride', {width, height:800, deviceScaleFactor:1, mobile:false});
-        await until('innerWidth === '+width+' && QKUI.state.view === "files"', 'applied viewport '+width);
+        const expectedSidebarWidth = width <= 740 ? 60 : width <= 1020 ? 184 : width <= 1180 ? 210 : 232;
+        await until(
+          'innerWidth === ' + width + ' && QKUI.state.view === "files" && ' +
+          'Math.abs(document.querySelector(".sidebar").getBoundingClientRect().width - ' + expectedSidebarWidth + ') < 1',
+          'applied responsive layout '+width
+        );
         const layout = await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {' +
           'const path = document.getElementById("crumbs").getBoundingClientRect();' +
           'resolve({width:innerWidth,scroll:document.body.scrollWidth,scrollX:window.scrollX,path:path.width,right:path.right,left:path.left});' +

@@ -208,6 +208,13 @@ impl ToolShared {
                         )
                         .await;
                     if let Ok(tasks_val) = res {
+                        if deps
+                            .transfer_call("transfer.flush", &json!({}))
+                            .await
+                            .is_err()
+                        {
+                            continue;
+                        }
                         if let Some(arr) = tasks_val.as_array() {
                             let status_by_id: HashMap<&str, &str> = arr
                                 .iter()
@@ -2543,12 +2550,18 @@ impl QuarkTools {
                 && tasks
                     .iter()
                     .all(|t| t.get("status").and_then(|v| v.as_str()) == Some("done"));
-            if all_done {
+            let durable = all_done
+                && env
+                    .deps
+                    .transfer_call("transfer.flush", &json!({}))
+                    .await
+                    .is_ok();
+            if durable {
                 env.remember_uploaded(&target, &desired).await;
             }
             // A07：只有全部任务都成功完成后才立刻清理暂存副本；失败/取消/超时保留以便重试。
             let mut cleaned = false;
-            if all_done {
+            if durable {
                 if let Some(st) = &staged {
                     if let Some(dir) = st.parent() {
                         let ok = dir
@@ -2688,7 +2701,13 @@ impl QuarkTools {
             && tasks
                 .iter()
                 .all(|t| t.get("status").and_then(|v| v.as_str()) == Some("done"));
-        if !all_done {
+        let durable = all_done
+            && env
+                .deps
+                .transfer_call("transfer.flush", &json!({}))
+                .await
+                .is_ok();
+        if !durable {
             out["wait"] = waited;
             out["staged_cleaned"] = json!(false);
             if !task_ids.is_empty() {
@@ -4258,6 +4277,7 @@ mod fake_tests {
                     "transfer.pause" | "transfer.resume" | "transfer.retry" | "transfer.cancel" => {
                         Ok(json!({"done": true}))
                     }
+                    "transfer.flush" => Ok(json!({"ok": true})),
                     _ => Err(AgentToolError::new(
                         AgentError::InvalidArg,
                         format!("fake 未实现 {method}"),

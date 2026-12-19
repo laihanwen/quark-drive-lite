@@ -228,6 +228,12 @@ impl TransferManager {
                     "任务正在移除，不能恢复；请再次从列表移除",
                 ));
             }
+            if latest.status == "canceled" && latest.cancel_cleanup_pending {
+                return Err(err(
+                    "CANCEL_PENDING",
+                    "上次取消的临时文件尚未清理，请先再次取消任务",
+                ));
+            }
             if !can_resume(&latest) {
                 return Ok(());
             }

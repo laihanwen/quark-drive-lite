@@ -183,6 +183,7 @@ mod fake {
                         self.uploads.lock().unwrap().push(params.clone());
                         Ok(json!(["task-up"]))
                     }
+                    "transfer.flush" => Ok(json!({"ok": true})),
                     _ => Err(AgentToolError::new(
                         AgentError::InvalidArg,
                         format!("fake 未实现 {method}"),

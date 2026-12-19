@@ -842,8 +842,12 @@ impl State {
                 }
                 Ok(saved)
             }
-            "transfer.upload"
-            | "transfer.download"
+            "transfer.upload" => {
+                let _guard = self.account.read().await;
+                let params = validate_staged_upload_paths(&self.uploads, params).await?;
+                quark_app::transfer_call(&self.core, &self.transfers, method, params).await
+            }
+            "transfer.download"
             | "transfer.resume"
             | "transfer.retry"
             | "transfer.resumeAll"
@@ -854,6 +858,10 @@ impl State {
             "transfer.list" | "transfer.sync" | "transfer.activity" | "transfer.pause"
             | "transfer.pauseAll" | "transfer.cancel" => {
                 quark_app::transfer_call(&self.core, &self.transfers, method, params).await
+            }
+            "transfer.flush" => {
+                self.transfers.flush_pending().await?;
+                Ok(json!({ "ok": true }))
             }
             "transfer.clear" | "transfer.remove" => {
                 let _guard = self.account.write().await;
@@ -1155,6 +1163,70 @@ async fn upload_mkdir(
     Ok((target, root_dir))
 }
 
+async fn validate_staged_upload_paths(
+    upload_root: &Path,
+    params: Value,
+) -> quark_core::Result<Value> {
+    let paths = params
+        .get("localPaths")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error::new("INVALID_ARG", "缺少本地上传文件列表"))?;
+    let canonical_root = tokio::fs::canonicalize(upload_root)
+        .await
+        .map_err(|_| Error::new("INVALID_ARG", "Web 上传暂存目录不可用"))?;
+    for raw in paths {
+        let text = raw
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| Error::new("INVALID_ARG", "本地上传文件路径无效"))?;
+        let path = Path::new(text);
+        if !path.is_absolute() {
+            return Err(Error::new(
+                "UPLOAD_PATH_NOT_ALLOWED",
+                "Web 上传只能读取本服务创建的暂存文件",
+            ));
+        }
+        let relative = path.strip_prefix(upload_root).map_err(|_| {
+            Error::new(
+                "UPLOAD_PATH_NOT_ALLOWED",
+                "Web 上传只能读取本服务创建的暂存文件",
+            )
+        })?;
+        let mut components = relative.components();
+        let Some(std::path::Component::Normal(batch)) = components.next() else {
+            return Err(Error::new("UPLOAD_PATH_NOT_ALLOWED", "Web 上传批次无效"));
+        };
+        if uuid::Uuid::parse_str(&batch.to_string_lossy()).is_err()
+            || components.clone().next().is_none()
+            || !components.all(|component| matches!(component, std::path::Component::Normal(_)))
+        {
+            return Err(Error::new(
+                "UPLOAD_PATH_NOT_ALLOWED",
+                "Web 上传只能读取本服务创建的暂存文件",
+            ));
+        }
+        let metadata = tokio::fs::symlink_metadata(path)
+            .await
+            .map_err(|_| Error::new("NOT_FOUND", "Web 上传暂存文件不存在"))?;
+        if !metadata.file_type().is_file() {
+            return Err(Error::new(
+                "UPLOAD_PATH_NOT_ALLOWED",
+                "Web 上传暂存项不是普通文件",
+            ));
+        }
+        let canonical = tokio::fs::canonicalize(path)
+            .await
+            .map_err(|_| Error::new("NOT_FOUND", "Web 上传暂存文件不存在"))?;
+        if !canonical.starts_with(&canonical_root) {
+            return Err(Error::new(
+                "UPLOAD_PATH_NOT_ALLOWED",
+                "Web 上传暂存文件越出授权目录",
+            ));
+        }
+    }
+    Ok(params)
+}
+
 async fn download(state: &State, query: &str, head_only: bool) -> Reply {
     let not_found = || failure(StatusCode::NOT_FOUND, "NOT_FOUND", "下载文件不可用");
     let Some(id) = query
@@ -1294,6 +1366,35 @@ mod tests {
         let state = test_state(dir.path());
         let err = state.call("auth.qrPoll", json!({})).await.unwrap_err();
         assert_eq!(err.code, "INVALID_ARG");
+    }
+
+    #[tokio::test]
+    async fn web_upload_rpc_only_accepts_files_staged_by_the_service() {
+        let dir = TempDir::new();
+        let uploads = dir.path().join("uploads");
+        let batch = uuid::Uuid::new_v4().to_string();
+        let nested = uploads.join(&batch).join("folder");
+        std::fs::create_dir_all(&nested).unwrap();
+        let staged = nested.join("staged.bin");
+        std::fs::write(&staged, b"staged").unwrap();
+
+        let accepted = validate_staged_upload_paths(
+            &uploads,
+            json!({ "localPaths": [staged.to_string_lossy()] }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(accepted["localPaths"][0], staged.to_string_lossy().as_ref());
+
+        let outside = dir.path().join("outside.bin");
+        std::fs::write(&outside, b"outside").unwrap();
+        let error = validate_staged_upload_paths(
+            &uploads,
+            json!({ "localPaths": [outside.to_string_lossy()] }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "UPLOAD_PATH_NOT_ALLOWED");
     }
 
     #[tokio::test]
