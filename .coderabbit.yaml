@@ -1,0 +1,107 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: zh-CN
+tone_instructions: >-
+  优先指出会导致构建失败、数据损坏、凭据泄露、跨平台回归、许可证边界破坏或测试失效的问题；
+  只提出可以验证且与本次改动相关的高价值意见，避免纯风格偏好。
+early_access: false
+enable_free_tier: true
+inheritance: false
+
+reviews:
+  profile: chill
+  high_level_summary: true
+  high_level_summary_in_walkthrough: false
+  review_status: true
+  review_details: false
+  collapse_walkthrough: true
+  changed_files_summary: true
+  sequence_diagrams: false
+  estimate_code_review_effort: true
+  assess_linked_issues: true
+  poem: false
+  in_progress_fortune: false
+  enable_prompt_for_ai_agents: true
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    auto_pause_after_reviewed_commits: 0
+    drafts: true
+    base_branches:
+      - ".*"
+  path_filters:
+    - "!**/node_modules/**"
+    - "!**/target/**"
+    - "!**/.work/**"
+    - "!Cargo.lock"
+    - "!package-lock.json"
+    - "!THIRD_PARTY_LICENSES.md"
+    - "!docs/assets/**"
+  path_instructions:
+    - path: "crates/quark-core/**/*.rs"
+      instructions: |
+        重点检查 Cookie、会话令牌、二维码登录、隐私空间和账号身份的隔离。
+        任何凭据或设备标识进入日志、错误、前端状态、缓存，或以明文、不受保护、越权方式持久化，都属于阻塞问题；
+        已有的 QCK2 AES-256-GCM 加密会话存储不在此列。
+        同时检查请求域名与重定向限制、账号切换后的迟到响应、会话轮换以及离线测试是否仍不需要真实账号。
+    - path: "src-tauri/**/*.rs"
+      instructions: |
+        重点检查 Windows、macOS 和 Linux 的系统行为差异，尤其是资料目录迁移、文件锁、
+        符号链接/重解析点、长路径、Unicode 路径、Named Pipe、WebView IPC 白名单和优雅退出。
+        检查写入是否原子、失败后是否可以恢复，以及是否会让前端获得超出最小权限的能力。
+    - path: "crates/quark-transfer/**/*.rs"
+      instructions: |
+        这是公开调度壳与私有引擎的边界。不得建议绕过 proprietary-engine feature 或
+        QDL_REQUIRE_PROPRIETARY_ENGINE 防静默回退检查。重点检查任务状态转换、持久化顺序、
+        重启恢复、取消竞态、路径清洗、分片检查点和账号切换隔离，并要求补充确定性测试。
+    - path: "crates/quark-agent/**/*.rs"
+      instructions: |
+        重点检查 MCP/Agent 的默认关闭行为、授权目录边界、只读与写入权限升级、删除确认、
+        命令注入、路径穿越、日志脱敏以及并发取消。新增工具必须失败关闭并覆盖未授权路径。
+    - path: "scripts/**"
+      instructions: |
+        检查引号、空格和 Unicode 路径、命令行注入及 PowerShell 5.1/7 兼容性。
+        不要接受未经验证的递归删除、系统级权限要求或会修改真实用户账号和资料的默认行为。
+    - path: ".github/workflows/**"
+      instructions: |
+        检查 GitHub Actions 是否固定到完整提交 SHA、权限是否最小化、并发是否取消旧任务，
+        pull_request 是否避免接触机密，以及 Windows、Linux、macOS 逻辑是否有平台条件错误。
+        提醒同步 npm/Cargo 锁文件和许可证清单，但不要把生成文件中的重复内容当作代码缺陷。
+    - path: "reference/**"
+      instructions: |
+        重点检查许可证边界和证据表述。第三方参考材料不得被建议成为运行依赖或复制进产品源码；
+        每个协议结论都应有可复现证据，并区分静态观察、真实账号验证和未经确认的推断。
+    - path: "docs/**/*.md"
+      instructions: |
+        核对版本号、功能开关、平台名称、测试数量和验证命令是否与当前代码一致。
+        文档不得包含真实 Cookie、Token、账号路径、设备标识或未脱敏抓包。
+
+  tools:
+    actionlint:
+      enabled: true
+    clippy:
+      enabled: true
+    gitleaks:
+      enabled: true
+    psscriptanalyzer:
+      enabled: true
+    semgrep:
+      enabled: true
+    shellcheck:
+      enabled: true
+    yamllint:
+      enabled: true
+
+chat:
+  auto_reply: true
+  art: false
+
+knowledge_base:
+  web_search:
+    enabled: false
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "CONTRIBUTING.md"
+      - "LICENSING.md"
+      - "docs/TAURI_ARCHITECTURE.md"
+      - "docs/WINDOWS_QA_CHECKLIST.md"

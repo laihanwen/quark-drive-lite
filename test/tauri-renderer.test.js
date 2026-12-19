@@ -780,6 +780,8 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       for (const width of [320, 390, 550, 760, 1021, 1200, 1340]) {
         await cdp('Emulation.setDeviceMetricsOverride', {width, height:800, deviceScaleFactor:1, mobile:false});
         await until('innerWidth === '+width+' && QKUI.state.view === "files"', 'applied viewport '+width);
+        // Device metrics can update before headless Chrome repaints its media-query layout.
+        await cdp('Page.captureScreenshot', {clip:{x:0,y:0,width:1,height:1,scale:1}});
         const layout = await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {' +
           'const path = document.getElementById("crumbs").getBoundingClientRect();' +
           'resolve({width:innerWidth,scroll:document.body.scrollWidth,path:path.width,right:path.right,left:path.left});' +
