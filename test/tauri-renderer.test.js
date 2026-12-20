@@ -848,6 +848,8 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
           'Math.abs(document.querySelector(".sidebar").getBoundingClientRect().width - ' + expectedSidebarWidth + ') < 1',
           'applied responsive layout '+width
         );
+        // Device metrics can update before headless Chrome repaints its media-query layout.
+        await cdp('Page.captureScreenshot', {clip:{x:0,y:0,width:1,height:1,scale:1}});
         const layout = await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {' +
           'const path = document.getElementById("crumbs").getBoundingClientRect();' +
           'resolve({width:innerWidth,scroll:document.body.scrollWidth,scrollX:window.scrollX,path:path.width,right:path.right,left:path.left});' +
