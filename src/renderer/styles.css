@@ -706,11 +706,6 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
 [data-theme="dark"] .archive-row-ic.dir { color: #f6c453; }
 [data-theme="dark"] .brand-mark { background: linear-gradient(135deg, #4b7cf7, #6d9bff); box-shadow: 0 4px 14px rgba(75, 124, 247, .32); }
 .row, .trow { contain: layout style; }
-.qq-group-pill {
-  display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
-  border-radius: 99px; font-size: 12px; font-weight: 600; font-family: var(--mono);
-  background: var(--primary-soft); color: var(--primary); border: 1px solid rgba(51, 109, 244, .28);
-}
 .announce-popup-body {
   font-size: 13.5px; line-height: 1.65; color: var(--text-2);
   white-space: pre-wrap; word-break: break-word;
@@ -2034,12 +2029,6 @@ select.input { padding-right: 6px; }
   position:sticky; top:0; z-index:4; background:var(--bg); padding:9px 0; margin-bottom:6px;
 }
 #view-settings .section-head { margin-top:-6px; }
-.settings-jumps { display:flex; flex-wrap:wrap; align-items:center; gap:4px; margin-right:auto; }
-.settings-jumps button {
-  border-radius:7px; padding:7px 10px; border:0; background:transparent; cursor:pointer;
-  font-weight:500; color:var(--text-2); font-size:13px;
-}
-.settings-jumps button:hover, .settings-jumps button:focus-visible { background:var(--primary-soft); color:var(--primary); }
 .settings-block { scroll-margin-top:58px; }
 .settings-block h3 { margin:0; font-size:14px; padding:16px 18px 5px; color:var(--text); }
 .settings-block h3:focus { color:var(--primary); outline:none; }
@@ -2066,13 +2055,11 @@ select.input { padding-right: 6px; }
 .diag-wrap th { position:sticky; top:0; background:var(--panel-2); color:var(--text-2); font-weight:500; }
 .diag-wrap :is(th,td):first-child { text-align:left; }
 .diag-events summary { cursor:pointer; padding:7px 0; color:var(--primary); font-size:13px; }
-:where(.nav-item,.pill,.seg,.btn,.row button,.settings-jumps button):focus-visible { outline:2px solid var(--primary); outline-offset:2px; }
+:where(.nav-item,.pill,.seg,.btn,.row button):focus-visible { outline:2px solid var(--primary); outline-offset:2px; }
 @media (max-width:840px) {
   .view-heading span { display:none; }
   #view-settings .section-head { position:static; }
   .settings-block { scroll-margin-top:8px; }
-  .settings-jumps { gap:1px; }
-  .settings-jumps button { padding-inline:7px; }
   .module-search.transfer-search { max-width:none; flex-basis:100%; }
 }
 @media (max-width:560px) {

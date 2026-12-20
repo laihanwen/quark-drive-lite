@@ -22,6 +22,9 @@
     'fs.move': 1, 'fs.copy': 1, 'fs.remove': 1, 'fs.taskStatus': 1,
     'transfer.list': 1, 'transfer.upload': 1, 'transfer.download': 1, 'transfer.pause': 1,
     'transfer.resume': 1, 'transfer.retry': 1, 'transfer.cancel': 1, 'transfer.clear': 1, 'transfer.onUpdate': 1,
+    'app.backgroundReleaseReady': 1,
+    'app.rendererReady': 1,
+    'app.consumeCloseRequest': 1,
     'dialog.pickDirs': 1, 'dialog.pickFiles': 1, 'dialog.saveDir': 1, 'dialog.confirm': 1,
     'dialog.openPath': 1, 'dialog.showInFolder': 1,
     'settings.get': 1, 'settings.set': 1,
@@ -235,6 +238,11 @@
 
     app: {
       quit: expose('app', 'quit'),
+      closeChoice: expose('app', 'closeChoice'),
+      backgroundReleaseReady: expose('app', 'backgroundReleaseReady'),
+      rendererReady: expose('app', 'rendererReady', { silent: true, fallback: null }),
+      consumeCloseRequest: expose('app', 'consumeCloseRequest', { silent: true, fallback: null }),
+      diagnostics: expose('app', 'diagnostics', { silent: true, fallback: null }),
       info: expose('app', 'info', { silent: true, fallback: null }),
       profileInfo: expose('app', 'profileInfo'),
       scheduleProfileMove: expose('app', 'scheduleProfileMove'),
@@ -243,6 +251,9 @@
       unarchiveProgress: expose('app', 'unarchiveProgress', { silent: true, fallback: null }),
       onOpenView: function (cb) {
         return subscribe([['app', 'onOpenView'], ['on', 'qk:open-view']], cb);
+      },
+      onCloseRequested: function (cb) {
+        return subscribe([['app', 'onCloseRequested'], ['on', 'qk:close-requested']], cb);
       },
       onSettingsSync: function (cb) {
         return subscribe([['app', 'onSettingsSync'], ['on', 'qk:settings-sync']], cb);
@@ -695,10 +706,11 @@
       askDownloadDir: false,
       uploadConcurrency: 2,
       downloadConcurrency: 2,
-      downloadParallel: 16,
-      downloadStrategy: 'auto',
+      downloadSegments: 1,
+      releaseWebViewInBackground: false,
+      closeAction: 'ask',
       uploadPartConcurrency: 3,
-      theme: 'light',
+      theme: 'system',
       aiBetaEnabled: false,
       serverOptIn: false,
       serverPrompted: true,
@@ -1144,9 +1156,15 @@
         },
         cancel: function (id) { setStatus(id, 'canceled'); return Promise.resolve(); },
         clear: function (ids) {
-          transfers = transfers.filter(function (t) { return (ids || []).indexOf(t.id) < 0; });
+          var requested = new Set(ids || []);
+          var removed = 0;
+          transfers = transfers.filter(function (task) {
+            if (!requested.has(task.id)) return true;
+            removed += 1;
+            return false;
+          });
           emitTransfers();
-          return Promise.resolve();
+          return Promise.resolve({ removed: removed, skipped: requested.size - removed, cleanupFailed: 0 });
         },
         remove: function (ids) {
           var requested = new Set(ids || []);
@@ -1193,6 +1211,10 @@
 
       app: {
         quit: function () { return Promise.resolve(); },
+        backgroundReleaseReady: function () { return Promise.resolve(); },
+        rendererReady: function () { return Promise.resolve(null); },
+        consumeCloseRequest: function () { return Promise.resolve(null); },
+        onCloseRequested: function () { return function () {}; },
         info: function () { return Promise.resolve({ version: '1.0.0', runtime: 'Tauri 2 + Rust (演示)', platform: 'preview', arch: 'mock' }); }
       },
 

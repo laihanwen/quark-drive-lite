@@ -547,12 +547,16 @@ window.QDLFeatureFactories.ai = function (context, signal) {
   }
 
   /** 首次进入设置页时懒加载；未加载或上次失败时重新拉取。 */
-  function ensureAgent() {
+  async function ensureAgent() {
     if (!agentBridgeReady()) return;
     var ag = agentOf();
-    if ((!ag.status && !ag.loading) || (!!ag.statusError && !ag.loading)) loadAgentStatus();
-    if (!ag.loaded || ag.journalError) loadAgentJournal();
-    if (!ag.mcpText || ag.mcpError) loadAgentMcp();
+    var pending = [];
+    if ((!ag.status && !ag.loading) || (!!ag.statusError && !ag.loading)) {
+      pending.push(loadAgentStatus());
+    }
+    if (!ag.loaded || ag.journalError) pending.push(loadAgentJournal());
+    if (!ag.mcpText || ag.mcpError) pending.push(loadAgentMcp());
+    await Promise.all(pending);
   }
 
   /* ------------------------------ 操作 ------------------------------ */

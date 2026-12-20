@@ -59,7 +59,8 @@ interface TransferTask {
   status: TransferStatus;
   error?: string;         // 人类可读错误
   errorCode?: string;     // 原始错误码，便于判断是否需重新登录
-  attempts: number;       // 已重试次数
+  attempts: number;       // 当前任务累计尝试次数，包含内部续传重试
+  phase?: string;         // 下载阶段：fetching/connecting/downloading/retrying/verifying/publishing
   createdAt: number;
   updatedAt: number;
   // upload
@@ -68,6 +69,7 @@ interface TransferTask {
   // download
   fid?: string;
   localDir?: string;
+  resumedFrom?: number;   // 当前尝试实际从哪个字节开始断点续传
   // 实时指标（由主进程计算）
   speed: number;          // 字节/秒，0 表示无
   eta: number;            // 秒，-1 表示未知
@@ -82,20 +84,25 @@ interface AccountState {
   memberLabel?: string;   // 如 "普通用户" / "SVIP"
   userId?: string;
   sessionGeneration: number; // 进程内会话代数，替换账号或登出时改变
-  fastSelected: boolean;      // 本账号主动选择快传优先
-  fastCredReady: boolean;     // 兼容旧界面，仅表示本地网盘会话可用
-  fastReauthRequired: false;  // 旧字段，始终为 false
 }
 
 interface QuotaInfo { total: number; used: number; free: number }
-interface Settings { downloadChannel: 'standard' | 'fast'; downloadDir: string; uploadConcurrency: number; downloadConcurrency: number; downloadParallel: number; uploadPartConcurrency: number; theme: 'light' | 'dark' }
+interface Settings {
+  downloadDir: string;
+  uploadConcurrency: number;
+  downloadConcurrency: number;
+  downloadSegments: 0 | 1 | 2 | 3 | 4; // 0 = 仅在实测收益稳定后自动分片
+  releaseWebViewInBackground: boolean;
+  closeAction: 'ask' | 'tray' | 'quit';
+  trayHintShown: boolean;
+  uploadPartConcurrency: number;
+  theme: 'light' | 'dark' | 'system';
+}
 ```
 
 ## 2. `window.qk.auth`
 
-扫码为默认入口，网页登录可作备用。取消或更换二维码后，旧轮询结果不得替换当前会话。快传复用网盘会话，启动时清除旧版的独立授权数据。只使用与请求域和路径匹配、且与网盘身份一致的 Cookie。快传能力由服务端逐次判断。
-
-快传或单次下载凭证被拒绝（包括 HTTP 401 和业务码 31004）时，本次任务回退普通下载。拒绝响应不能更改网盘 Cookie、标记网盘过期或触发扫码。普通网盘请求确认失效时才提示登录。
+扫码为默认入口，网页登录可作备用。取消或更换二维码后，旧轮询结果不得替换当前会话。只使用与请求域和路径匹配、且与网盘身份一致的 Cookie。请求确认会话失效时才提示登录。
 
 | 方法 | 签名 | 说明 |
 |---|---|---|
@@ -133,25 +140,26 @@ interface Settings { downloadChannel: 'standard' | 'fast'; downloadDir: string; 
 |---|---|---|
 | `list()` | `() => Promise<TransferTask[]>` | 当前全部传输任务快照 |
 | `upload(p)` | `({ localPaths: string[], pdirFid: string, _expectedSessionGeneration?: number }) => Promise<string[]>` | 入队上传，返回任务 id 数组 |
-| `download(p)` | `({ fids: string[], localDir: string, _expectedSessionGeneration?: number, sendToSelf?: boolean, names?: string[], sizes?: number[], relDirs?: (string \| string[])[], share?: { pwdId: string, stoken: string, passcode?: string }, fidTokens?: string[] }) => Promise<string[]>` | 入队下载（支持直连分享外链免转存下载；`share_context` 仅存于后端队列且完成/取消即清除），返回任务 id 数组 |
+| `download(p)` | `({ fids: string[], localDir: string, _expectedSessionGeneration?: number, names?: string[], sizes?: number[], relDirs?: (string \| string[])[], share?: {...} \| null }) => Promise<string[]>` | 入队个人网盘下载并交给内置 Rust 引擎；`share` 为对象时在功能开关和字段校验前统一以 `SHARE_DIRECT_UNSUPPORTED` 拒绝，`share: null` 等同省略 |
 | `pause(id)` | `(id: string) => Promise<void>` | 暂停并等待旧执行器退出 |
 | `resume(id)` | `(id: string) => Promise<void>` | 当前进程内继续，下载续用临时文件、上传续用已完成分片 |
 | `retry(id)` | `(id: string) => Promise<void>` | 失败重试 |
 | `cancel(id)` | `(id: string) => Promise<void>` | 取消并清理临时文件 |
-| `clear(ids)` | `(ids: string[]) => Promise<void>` | 从列表移除已结束任务 |
+| `clear(ids)` | `(ids: string[]) => Promise<{ removed: number, skipped: number, cleanupFailed: number }>` | 从列表移除已结束任务；临时文件清理失败时保留任务记录并报告数量 |
 | `onUpdate(cb)` | `(cb: (tasks: TransferTask[]) => void) => () => void` | 全量推送（节流 ≤ 4 次/秒） |
 | `on('qk:chat-event')` | 对话进度事件（round/assistant_note/tool_start/tool_end/done/error） | Agent 内置对话（0.3.0-alpha，见下方新章节） |
 
 **行为要求**
 - 上传和下载通过 `_expectedSessionGeneration` 传入发起操作时的会话代数。会话过期的请求以 `ABORTED` 结束。兼容旧调用时，后端会在入口固定当前代数。
-- 默认 `standard`。在功能管理或设置中切换通道时，传入 `downloadChannel` 和 `channelGeneration`。开关与当前账号绑定，切换账号后默认普通下载。
-- 仅用户为当前账号开启快传、请求明确指定 `sendToSelf: true` 且为个人网盘文件时，才能尝试发给自己。分享直下不发送。快传不可用时记录回退原因。
-- 每个任务只发起一次自发请求。发送前持久化待确认状态，恢复时沿用已确认的回执。结果不明时使用普通下载。回执和下载凭证不进入前端任务数据或遥测。
+- 分享直下已移除。无论分享功能是否启用，只要 `share` 是对象就以 `SHARE_DIRECT_UNSUPPORTED` 拒绝，不先返回字段缺失或功能关闭错误。
+- 个人网盘下载由内置 Rust 引擎执行，签名地址和请求头只保存在内存中；上传由基于 `libquarkpan` 的原生 Rust 后端执行。详见 `docs/DOWNLOAD_BACKEND.md` 和 `docs/UPLOAD_BACKEND.md`。
 - 上传/下载均在主进程异步执行，`upload()`/`download()` 立即返回，**不得阻塞 UI**。
-- 下载须支持 HTTP Range 断点续传：临时文件 `<name>.qkdownloading` + 同名 `.cfg` 记录进度。
-- 下载瞬时错误最多重试 3 次，链接失效重取；上传在分片级重试，整次预登记不自动重放。未登录、容量不足和无效参数不自动重试。
+- 下载断点、Range 续传和任务自有临时文件由内置引擎管理；上传断点由 `libquarkpan` 会话与项目 checkpoint 管理。
+- 下载瞬时错误和链接失效使用有界重试并重新取链；上传在分片级重试，整次预登记不自动重放。未登录、容量不足和无效参数不自动重试。
 - 上传支持绑定前缀哈希的受控并行 PUT，并在协议不支持时按顺序回退。任务队列持久保存，重启后暂停；须显式恢复。
 - 并发数由设置控制，默认下载 2、上传 2。
+- 桌面端可由原生文件选择器提交用户授权的本地路径；公开 Web 服务不授予任意宿主文件读取权，`transfer.upload` 仅接受服务暂存根目录 `web-uploads/<UUID>/` 下的普通文件，并拒绝符号链接、目录和越界路径。
+- `transfer.flush` 是供 Agent 与生命周期集成使用的内部持久化屏障：它等待待写入的任务状态真正落盘后才成功，不能作为任务完成信号被伪造或跳过。
 
 ## 5. `window.qk.dialog` / `window.qk.settings`
 
@@ -165,6 +173,15 @@ interface Settings { downloadChannel: 'standard' | 'fast'; downloadDir: string; 
 | `dialog.showInFolder(p)` | `(path: string) => Promise<void>` | 在资源管理器中定位 |
 | `settings.get()` | `() => Promise<Settings>` | 读取设置 |
 | `settings.set(patch)` | `(patch: Partial<Settings>) => Promise<Settings>` | 写入设置 |
+
+### 主窗口关闭
+
+- 用户点击主窗口关闭按钮时，`closeAction` 决定动作：`ask` 向主窗口发送 `qk:close-requested`，`tray` 保留在系统托盘，`quit` 进入优雅退出。
+- `app.closeChoice({ action, remember })` 仅由受信任的主界面调用；`remember=true` 会把 `tray` 或 `quit` 持久化为下次关闭动作。
+- 关闭确认可以取消。选择保留托盘后，是否随后销毁 WebView 仍由 `releaseWebViewInBackground` 控制；托盘不可用时关闭操作安全退回退出流程。
+- `app.consumeCloseRequest()` 返回尚未被界面接收的关闭询问载荷（没有时返回 `null`），用于避免启动完成前到达的关闭请求丢失。
+- `app.backgroundReleaseReady({ generation, ok })` 由主界面在保存后台恢复状态后调用，确认指定代次的 WebView 是否可以安全释放。
+- `app.diagnostics()` 仅返回本机聚合的 WebView2 进程数、工作集/私有提交、最近释放/恢复耗时和失败计数，不包含进程命令行、窗口标题、路径或账号数据。
 
 ### 功能管理
 

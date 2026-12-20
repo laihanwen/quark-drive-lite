@@ -3,7 +3,7 @@
 /**
  * 1-command L2 Signed Frontend UI Hotfix Publisher.
  *
- * Packs the 7 allowlisted static assets under src/renderer/, verifies JS syntax,
+ * Packs the allowlisted static assets under src/renderer/, verifies JS syntax,
  * and publishes them to qdl-hub (/api/admin/runtime/ui-hotfix), where the server
  * writes the deterministic JSON bundle to /downloads/ and signs it with Ed25519
  * inside /api/v1/updates/latest.
@@ -40,11 +40,17 @@ const ALLOWED_UI_FILES = [
   'feature-archive.js',
   'feature-author.js',
   'feature-share.js',
-    'feature-preview.js',
-    'feature-library.js',
-    'hls.light.min.js',
+  'feature-preview.js',
+  'feature-library.js',
+  'hls.light.min.js',
   'api.js',
+  'snapshot-store.js',
+  'dialog-components.js',
+  'transfer-center.js',
+  'settings-center.js',
+  'theme-init.js',
   'styles.css',
+  'ui-refactor.css',
   'virtual-list.js',
   'tauri-bridge.js',
   'startup.html',
@@ -52,6 +58,20 @@ const ALLOWED_UI_FILES = [
   'float-ball.js',
   'float-unarchive.html',
   'float-unarchive.js',
+];
+const REQUIRED_ENTRY_ASSETS = [
+  'index.html',
+  'theme-init.js',
+  'tauri-bridge.js',
+  'api.js',
+  'virtual-list.js',
+  'snapshot-store.js',
+  'dialog-components.js',
+  'transfer-center.js',
+  'settings-center.js',
+  'app.js',
+  'styles.css',
+  'ui-refactor.css',
 ];
 
 function parseArgs(argv) {
@@ -120,6 +140,10 @@ async function main() {
   }
   if (!files['index.html'] || !files['app.js']) {
     throw new Error('Missing core renderer files (index.html / app.js)');
+  }
+  const missing = REQUIRED_ENTRY_ASSETS.filter((name) => !Object.hasOwn(files, name));
+  if (missing.length) {
+    throw new Error(`Missing entry renderer dependencies: ${missing.join(', ')}`);
   }
 
   const payload = {

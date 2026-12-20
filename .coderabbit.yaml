@@ -29,9 +29,12 @@ reviews:
     base_branches:
       - ".*"
   path_filters:
+    - "!**/*.md"
     - "!**/node_modules/**"
     - "!**/target/**"
     - "!**/.work/**"
+    # Third-party GPL snapshot; project-owned adapters remain reviewed.
+    - "!vendor/**"
     - "!Cargo.lock"
     - "!package-lock.json"
     - "!THIRD_PARTY_LICENSES.md"

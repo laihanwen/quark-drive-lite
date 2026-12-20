@@ -128,65 +128,45 @@ jobs:
         with:
           toolchain: '1.98.1'
       - run: npm ci --ignore-scripts
-      - name: Verify required official release inputs
+      - name: Verify and stage official Hub overlay
         env:
-          ENGINE_REPO: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
-          ENGINE_SSH_KEY: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
-          ENGINE_REF: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
-          OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
-          OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
-        run: node scripts/stage-official-engine.mjs --preflight
-      - name: Fetch proprietary core engine from private repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          repository: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
-          ref: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
-          ssh-key: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
-          path: _qdl_private_engine_stage
-          fetch-depth: 1
-          persist-credentials: false
-      - name: Verify and stage proprietary engine and official Hub overlay
-        env:
-          ENGINE_REF: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
           OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
           OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
           BUILD_RECEIPT: dist-release/build-inputs-windows-x64.sha256
-        run: node scripts/stage-official-engine.mjs
+        run: node scripts/stage-official-hub.mjs
       - run: npm run check:js
       - name: Run full official Rust test suite
-        env:
-          QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
-        run: cargo test --workspace --locked --features quark-transfer/proprietary-engine -- --test-threads=1
+        run: cargo test --workspace --locked -- --test-threads=1
       - name: Build Windows NSIS Setup & Portable ZIP
         shell: pwsh
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
-          QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
         run: |
           $ErrorActionPreference = 'Stop'
-          npm run build -- --bundles nsis -- --locked --features proprietary-engine
+          npm run build -- --target x86_64-pc-windows-msvc --bundles nsis -- --locked
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $outDir = Join-Path $PWD "dist-release"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-          $nsisFiles = Get-ChildItem -Path "target/release/bundle/nsis" -Filter "*-setup.exe"
+          $nsisFiles = Get-ChildItem -Path "target/x86_64-pc-windows-msvc/release/bundle/nsis" -Filter "*-setup.exe"
           if ($nsisFiles.Count -ne 1) { throw "Expected 1 NSIS setup exe, found $($nsisFiles.Count)" }
           $setupDest = Join-Path $outDir "QuarkDriveLite-$version-Windows-x64-Setup.exe"
           Copy-Item $nsisFiles[0].FullName $setupDest -Force
 
-          $exePath = Join-Path $PWD "target/release/quark-drive-lite-tauri.exe"
+          $exePath = Join-Path $PWD "target/x86_64-pc-windows-msvc/release/quark-drive-lite-tauri.exe"
           $portableStage = Join-Path $env:TEMP "qdl-portable-$version"
           if (Test-Path $portableStage) { Remove-Item $portableStage -Recurse -Force }
           $stageInner = Join-Path $portableStage "夸克网盘极简版-v$version-便携版"
           New-Item -ItemType Directory -Force -Path $stageInner | Out-Null
           Copy-Item $exePath (Join-Path $stageInner "夸克网盘极简版.exe") -Force
+          node scripts/copy-release-licenses.mjs $stageInner
           @"
           夸克网盘 · 极简版 v$version（Windows x64 便携版）
           ==========================================
           1. 双击「夸克网盘极简版.exe」即可运行，无需安装。
           2. 需要 Windows 10/11 系统自带的 Microsoft Edge WebView2 运行时。
           3. 如需开启在线更新与轻量前端热更新，可在设置中手动开启「连接作者服务器」。
-          4. 本官方完整版遵循官方使用许可，公开主体代码采用 AGPL-3.0-only，详见项目仓库 LICENSING.md。
+          4. 本构建由当前分支源码生成，项目代码采用 AGPL-3.0-only，并包含 GPL-3.0-only 的修改版 libquarkpan；详见项目仓库 LICENSING.md。
           "@ | Set-Content -Path (Join-Path $stageInner "使用说明.txt") -Encoding UTF8
 
           $zipDest = Join-Path $outDir "QuarkDriveLite-$version-Windows-x64-Portable.zip"
@@ -200,7 +180,7 @@ jobs:
           $zip = (Resolve-Path "dist-release/QuarkDriveLite-$version-Windows-x64-Portable.zip").Path
           $qa = Join-Path $env:RUNNER_TEMP 'qdl-official-windows-qa'
           New-Item -ItemType Directory $qa | Out-Null
-          python -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; names=z.infolist(); assert len(names)==2 and all(n.flag_bits & 0x800 for n in names); z.extractall(sys.argv[2])" $zip "$qa/便携测试"
+          python -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; names=z.infolist(); required=['licenses/AGPL-3.0-only.txt','licenses/LICENSING.md','licenses/THIRD_PARTY_LICENSES.md','licenses/libquarkpan/LICENSE']; assert len(names)==6 and all(n.flag_bits & 0x800 for n in names) and all(any(n.filename.endswith(p) for n in names) for p in required); z.extractall(sys.argv[2])" $zip "$qa/便携测试"
           if ($LASTEXITCODE -ne 0) { throw 'Invalid portable ZIP' }
           $portable = @(Get-ChildItem "$qa/便携测试" -Filter '*.exe' -Recurse)
           if ($portable.Count -ne 1) { throw 'Expected one portable executable' }
@@ -210,6 +190,12 @@ jobs:
           $binary = Join-Path $install 'quark-drive-lite-tauri.exe'
           python scripts/verify-windows-package.py "$($portable[0].FullName)" "$binary"
           if ($LASTEXITCODE -ne 0) { throw 'Unexpected Windows package payload difference' }
+          foreach ($license in @('licenses\AGPL-3.0-only.txt', 'licenses\LICENSING.md', 'licenses\THIRD_PARTY_LICENSES.md', 'licenses\libquarkpan\LICENSE')) {
+            $path = Join-Path $install $license
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -le 0) {
+              throw "NSIS package is missing license resource: $license"
+            }
+          }
           # Keep the packaged app's smoke-test diagnostics on the runner.
           $env:HTTP_PROXY = $env:QDL_SMOKE_PROXY
           $env:HTTPS_PROXY = $env:QDL_SMOKE_PROXY
@@ -301,11 +287,10 @@ jobs:
           $uninstall = Start-Process -FilePath (Join-Path $install 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
           for ($i = 0; $i -lt 15 -and (Test-Path $binary); $i++) { Start-Sleep -Seconds 1 }
           if ($uninstall.ExitCode -ne 0 -or (Test-Path $binary)) { throw 'Silent uninstall failed' }
-      - name: Scrub private source tree from runner workspace
+      - name: Restore public Hub module after release build
         if: always()
         shell: pwsh
         run: |
-          Remove-Item -Path "_qdl_private_engine_stage", "crates/quark-transfer/src/engine_private" -Recurse -Force -ErrorAction SilentlyContinue
           git checkout -- crates/quark-core/src/hub.rs 2>$null | Out-Null
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -334,42 +319,21 @@ jobs:
           sudo apt-get update
           DEBIAN_FRONTEND=noninteractive sudo -E apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25 install -y --no-install-recommends libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libfuse2 librsvg2-dev libayatana-appindicator3-dev xvfb dbus-x11 openbox xdotool wmctrl imagemagick desktop-file-utils fonts-noto-cjk
       - run: npm ci --ignore-scripts
-      - name: Verify required official release inputs
+      - name: Verify and stage official Hub overlay
         env:
-          ENGINE_REPO: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
-          ENGINE_SSH_KEY: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
-          ENGINE_REF: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
-          OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
-          OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
-        run: node scripts/stage-official-engine.mjs --preflight
-      - name: Fetch proprietary core engine from private repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          repository: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
-          ref: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
-          ssh-key: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
-          path: _qdl_private_engine_stage
-          fetch-depth: 1
-          persist-credentials: false
-      - name: Verify and stage proprietary engine and official Hub overlay
-        env:
-          ENGINE_REF: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
           OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
           OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
           BUILD_RECEIPT: dist-release/build-inputs-linux-x64.sha256
-        run: node scripts/stage-official-engine.mjs
+        run: node scripts/stage-official-hub.mjs
       - run: npm run check:js
       - name: Run full official Rust test suite
-        env:
-          QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
-        run: cargo test --workspace --locked --features quark-transfer/proprietary-engine -- --test-threads=1
+        run: cargo test --workspace --locked -- --test-threads=1
       - name: Build Linux DEB & AppImage
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           APPIMAGE_EXTRACT_AND_RUN: '1'
-          QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
         run: |
-          npm run build -- -- --locked --features proprietary-engine
+          npm run build -- -- --locked
           mkdir -p dist-release
           version=$(node -p "require('./package.json').version")
           deb=(target/release/bundle/deb/*.deb)
@@ -390,17 +354,33 @@ jobs:
           sudo apt-get install -y "$deb"
           desktop=$(dpkg -L "$package" | awk '/[.]desktop$/')
           desktop-file-validate "$desktop"
+          for license in \
+            licenses/AGPL-3.0-only.txt \
+            licenses/LICENSING.md \
+            licenses/THIRD_PARTY_LICENSES.md \
+            licenses/libquarkpan/LICENSE; do
+            dpkg -L "$package" | grep -F "/$license" >/dev/null
+          done
           smoke_env=(HTTP_PROXY="$QDL_SMOKE_PROXY" HTTPS_PROXY="$QDL_SMOKE_PROXY"
             ALL_PROXY="$QDL_SMOKE_PROXY" NO_PROXY="$QDL_SMOKE_NO_PROXY")
           env "${smoke_env[@]}" dbus-run-session -- xvfb-run -a bash scripts/linux-package-smoke.sh /usr/bin/quark-drive-lite-tauri "$RUNNER_TEMP/official-deb.png"
           sudo apt-get remove -y "$package"
           test ! -e /usr/bin/quark-drive-lite-tauri
           test ! -e "$desktop"
+          appimage_qa=$(mktemp -d)
+          (cd "$appimage_qa" && "$image" --appimage-extract >/dev/null)
+          for license in \
+            licenses/AGPL-3.0-only.txt \
+            licenses/LICENSING.md \
+            licenses/THIRD_PARTY_LICENSES.md \
+            licenses/libquarkpan/LICENSE; do
+            test -n "$(find "$appimage_qa/squashfs-root" -type f -path "*/$license" -size +0c -print -quit)"
+          done
+          rm -rf "$appimage_qa"
           env "${smoke_env[@]}" dbus-run-session -- xvfb-run -a bash scripts/linux-package-smoke.sh "$image" "$RUNNER_TEMP/official-appimage.png"
-      - name: Scrub private source tree from runner workspace
+      - name: Restore public Hub module after release build
         if: always()
         run: |
-          rm -rf _qdl_private_engine_stage crates/quark-transfer/src/engine_private
           git checkout -- crates/quark-core/src/hub.rs || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -437,42 +417,21 @@ jobs:
         with:
           toolchain: '1.98.1'
       - run: npm ci --ignore-scripts
-      - name: Verify required official release inputs
+      - name: Verify and stage official Hub overlay
         env:
-          ENGINE_REPO: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
-          ENGINE_SSH_KEY: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
-          ENGINE_REF: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
-          OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
-          OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
-        run: node scripts/stage-official-engine.mjs --preflight
-      - name: Fetch proprietary core engine from private repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          repository: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
-          ref: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
-          ssh-key: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
-          path: _qdl_private_engine_stage
-          fetch-depth: 1
-          persist-credentials: false
-      - name: Verify and stage proprietary engine and official Hub overlay
-        env:
-          ENGINE_REF: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
           OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
           OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
           BUILD_RECEIPT: dist-release/build-inputs-${{ matrix.arch }}-macos.sha256
-        run: node scripts/stage-official-engine.mjs
+        run: node scripts/stage-official-hub.mjs
       - run: npm run check:js
       - name: Run full official Rust test suite
-        env:
-          QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
-        run: cargo test --workspace --locked --features quark-transfer/proprietary-engine -- --test-threads=1
+        run: cargo test --workspace --locked -- --test-threads=1
       - name: Build macOS packages (${{ matrix.arch }})
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           MAC_BUNDLES: ${{ matrix.bundles }}
-          QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
         run: |
-          npm run build -- --bundles app -- --locked --features proprietary-engine
+          npm run build -- --bundles app -- --locked
           mkdir -p dist-release
           version=$(node -p "require('./package.json').version")
           source_app=$(node -p "require('./src-tauri/tauri.conf.json').productName + '.app'")
@@ -506,6 +465,13 @@ jobs:
           verify_app() {
             local app="$1" profile="$2" executable binary
             codesign --verify --deep --strict "$app"
+            for license in \
+              licenses/AGPL-3.0-only.txt \
+              licenses/LICENSING.md \
+              licenses/THIRD_PARTY_LICENSES.md \
+              licenses/libquarkpan/LICENSE; do
+              test -s "$app/Contents/Resources/$license"
+            done
             executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Contents/Info.plist")
             test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$version"
             binary="$app/Contents/MacOS/$executable"
@@ -543,10 +509,9 @@ jobs:
             test "${#apps[@]}" -eq 1
             verify_app "${apps[0]}" "$qa/dmg-profile"
           fi
-      - name: Scrub private source tree from runner workspace
+      - name: Restore public Hub module after release build
         if: always()
         run: |
-          rm -rf _qdl_private_engine_stage crates/quark-transfer/src/engine_private
           git checkout -- crates/quark-core/src/hub.rs || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -575,40 +540,26 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: '1.98.1'
-      - name: Verify required official release inputs
+      - name: Verify and stage official Hub overlay
         env:
-          ENGINE_REPO: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
-          ENGINE_SSH_KEY: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
-          ENGINE_REF: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
-          OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
-          OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
-        run: node scripts/stage-official-engine.mjs --preflight
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          repository: ${{ secrets.QDL_PRIVATE_ENGINE_REPO }}
-          ref: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
-          ssh-key: ${{ secrets.QDL_PRIVATE_ENGINE_SSH_KEY }}
-          path: _qdl_private_engine_stage
-          fetch-depth: 1
-          persist-credentials: false
-      - name: Verify and stage proprietary engine and official Hub overlay
-        env:
-          ENGINE_REF: ${{ secrets.QDL_PRIVATE_ENGINE_REF }}
           OVERLAY_SHA256: ${{ secrets.QDL_PRIVATE_OVERLAY_SHA256 }}
           OVERLAY_B64: ${{ secrets.QDL_PRIVATE_OVERLAY_B64 }}
           BUILD_RECEIPT: dist-release/build-inputs-web-${{ matrix.arch }}.sha256
-        run: node scripts/stage-official-engine.mjs
+        run: node scripts/stage-official-hub.mjs
       - name: Build and test the headless release archive
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
-          QDL_REQUIRE_PROPRIETARY_ENGINE: '1'
           ARCH: ${{ matrix.arch }}
         run: |
-          node scripts/tauri.js build-web --features proprietary-engine
+          node scripts/tauri.js build-web
           version=$(node -p "require('./package.json').version")
           asset="dist-release/QuarkDriveLite-$version-Linux-$ARCH-Web.tar.gz"
           work=$(mktemp -d)
           install -m 755 target/release/quark-web "$work/quark-web"
+          install -D -m 644 LICENSE "$work/licenses/AGPL-3.0-only.txt"
+          install -D -m 644 LICENSING.md "$work/licenses/LICENSING.md"
+          install -D -m 644 THIRD_PARTY_LICENSES.md "$work/licenses/THIRD_PARTY_LICENSES.md"
+          install -D -m 644 vendor/libquarkpan/LICENSE "$work/licenses/libquarkpan/LICENSE"
           case "$ARCH" in
             x64) readelf -h "$work/quark-web" | grep -q 'Advanced Micro Devices X86-64' ;;
             arm64) readelf -h "$work/quark-web" | grep -q 'AArch64' ;;
@@ -617,9 +568,16 @@ jobs:
           if grep -Ei 'webkit|libgtk|libX11|libwayland' "$work/ldd.txt"; then exit 1; fi
           printf '%s\n' './quark-web' 'http://127.0.0.1:8787/' \
             'See docs/PLATFORM_SUPPORT.md for SSH forwarding and Web access.' > "$work/README.txt"
-          tar -C "$work" -czf "$asset" quark-web README.txt
+          tar -C "$work" -czf "$asset" quark-web README.txt licenses
           unpacked=$(mktemp -d)
           tar -xzf "$asset" -C "$unpacked"
+          for license in \
+            licenses/AGPL-3.0-only.txt \
+            licenses/LICENSING.md \
+            licenses/THIRD_PARTY_LICENSES.md \
+            licenses/libquarkpan/LICENSE; do
+            test -s "$unpacked/$license"
+          done
           if [ "$ARCH" = x64 ]; then
             web_browser=$(command -v google-chrome || command -v chromium-browser || command -v chromium || true)
             test -n "$web_browser" && test -x "$web_browser"
@@ -632,10 +590,9 @@ jobs:
               ALL_PROXY="$QDL_SMOKE_PROXY" NO_PROXY="$QDL_SMOKE_NO_PROXY" \
               QDL_WEB_BIN="$unpacked/quark-web" node --test test/web-headless.test.js
           fi
-      - name: Scrub private source tree from runner workspace
+      - name: Restore public Hub module after release build
         if: always()
         run: |
-          rm -rf _qdl_private_engine_stage crates/quark-transfer/src/engine_private
           git checkout -- crates/quark-core/src/hub.rs || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -770,17 +727,17 @@ jobs:
             '### 🧭 升级提示与实用指引',
             '',
             isBeta
-              ? '- **升级提示**　请先完全退出旧版本。默认使用普通下载，需要快传时请在「功能管理」中开启「快传优先」。新建个人网盘下载会在「发给自己」留下记录。'
+              ? '- **升级提示**　请先完全退出旧版本。下载由内置 Rust 后端执行，上传基于仓库内的 libquarkpan；不再需要 Motrix、Aria2 或快传通道。'
               : '- **应用内无感升级**：`v1.3.7+` 已启用更新服务的桌面用户可直接在应用内通过 **Ed25519 验签**一键升级重启（覆盖旧版前如提示文件占用，请先从托盘 / `⌘Q` 完全退出旧进程）。',
             '- **Linux 无桌面 Web**　解压对应架构的 `-Web.tar.gz`，运行 `./quark-web`，按启动提示在浏览器打开。',
-            '- **交流与反馈（自愿加入）**：QQ 群 **`1054152586`**（夸克网盘项目交流群），也可直接在应用内「反馈」页或 GitHub Issues 留言。',
+            '- **交流与反馈**：可直接在应用内「反馈」页或 GitHub Issues 留言。',
             '- **macOS 首次启动**　安装包未经 Apple 公证。请核对下载来源和校验值，再按照系统提示操作。',
             '',
             '<details>',
             '<summary>🔐 完整性校验、开源授权与隐私说明（点击展开）</summary>',
             '',
             `- **SHA-256 校验**：全部发行包随附 \`SHA256SUMS.txt\`（可执行 \`sha256sum -c SHA256SUMS.txt\` 核对）。`,
-            `- **授权边界**：官方预编译完整发行版包含 AGPL-3.0-only 公开主体、专有高速传输引擎与可选官方在线组件，遵循 [\`docs/OFFICIAL_RELEASE_EULA.md\`](https://github.com/xiaodianshiuwu/quark-drive-lite/blob/main/docs/OFFICIAL_RELEASE_EULA.md)（非纯开源软件）；源码开源范围与核心引擎申请见 [\`LICENSING.md\`](https://github.com/xiaodianshiuwu/quark-drive-lite/blob/main/LICENSING.md)。`,
+            `- **授权边界**：项目自有代码采用 AGPL-3.0-only；修改版 \`vendor/libquarkpan\` 保留 GPL-3.0-only 许可证与对应源码。完整说明见 [\`LICENSING.md\`](https://github.com/laihanwen/quark-drive-lite/blob/main/LICENSING.md)。`,
             telemetryLine,
             '',
             '</details>',

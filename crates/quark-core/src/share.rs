@@ -40,7 +40,9 @@ fn trim_to_char_boundary(s: &str, max_bytes: usize) -> &str {
 
 fn find_url_passcode(tail: &str) -> String {
     let query_area = tail
-        .split(['\n', '\r', ' ', '\t', '"', '\'', ')', ']', '>', '，', '。', '！'])
+        .split([
+            '\n', '\r', ' ', '\t', '"', '\'', ')', ']', '>', '，', '。', '！',
+        ])
         .next()
         .unwrap_or("");
     let lower = query_area.to_ascii_lowercase();
@@ -68,7 +70,8 @@ fn find_keyword_passcode(text: &str) -> String {
         while let Some(pos) = text[offset..].find(kw) {
             let after_kw = offset + pos + kw.len();
             let rest = text[after_kw..].trim_start_matches(|c: char| {
-                c.is_whitespace() || matches!(c, ':' | '：' | '=' | '为' | '是' | '【' | '[' | '(' | '（')
+                c.is_whitespace()
+                    || matches!(c, ':' | '：' | '=' | '为' | '是' | '【' | '[' | '(' | '（')
             });
             let code_bytes = rest.as_bytes();
             if code_bytes.len() >= 4
@@ -87,7 +90,8 @@ fn find_keyword_passcode(text: &str) -> String {
         let after_kw = offset + pos + 3;
         if after_kw <= bytes.len() && text.is_char_boundary(after_kw) {
             let rest = text[after_kw..].trim_start_matches(|c: char| {
-                c.is_whitespace() || matches!(c, ':' | '：' | '=' | '为' | '是' | '【' | '[' | '(' | '（')
+                c.is_whitespace()
+                    || matches!(c, ':' | '：' | '=' | '为' | '是' | '【' | '[' | '(' | '（')
             });
             let code_bytes = rest.as_bytes();
             if code_bytes.len() >= 4
@@ -133,12 +137,10 @@ pub(crate) fn parse_share_text(raw: &str) -> Vec<Value> {
     }
 
     let mut out: Vec<Value> = Vec::new();
-    let mut index_by_id: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut index_by_id: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     for (idx, (start, id_end, pwd_id, url_pwd)) in hits.iter().enumerate() {
-        let next_start = hits
-            .get(idx + 1)
-            .map(|h| h.0)
-            .unwrap_or(capped.len());
+        let next_start = hits.get(idx + 1).map(|h| h.0).unwrap_or(capped.len());
         let after_slice = trim_to_char_boundary(&capped[*id_end..next_start], 160);
         let mut passcode = if !url_pwd.is_empty() {
             url_pwd.clone()
@@ -204,7 +206,12 @@ impl Core {
                             .map(str::to_owned)
                     })
                     .filter(|id| valid_pwd_id(id))
-                    .ok_or_else(|| Error::new("INVALID_ARG", "请输入有效的夸克分享链接（pan.quark.cn/s/...）"))?;
+                    .ok_or_else(|| {
+                        Error::new(
+                            "INVALID_ARG",
+                            "请输入有效的夸克分享链接（pan.quark.cn/s/...）",
+                        )
+                    })?;
                 let raw_passcode = params["passcode"]
                     .as_str()
                     .map(str::trim)
@@ -271,7 +278,8 @@ impl Core {
                 .max(0);
                 let expired_type = files::number(&data["expired_type"], 0);
                 let expired_at = files::number(&data["expired_at"], 0);
-                let is_owner = files::truth(&data["is_owner"]) || files::truth(&data["share"]["is_owner"]);
+                let is_owner =
+                    files::truth(&data["is_owner"]) || files::truth(&data["share"]["is_owner"]);
                 Ok(json!({
                     "pwdId": pwd_id,
                     "url": format!("https://pan.quark.cn/s/{pwd_id}"),
@@ -453,7 +461,10 @@ impl Core {
                     if fid_token_list.len() != fid_list.len()
                         || fid_token_list.iter().any(|t| t.is_empty())
                     {
-                        return Err(Error::new("INVALID_ARG", "分享文件凭证不完整，请刷新列表后重试"));
+                        return Err(Error::new(
+                            "INVALID_ARG",
+                            "分享文件凭证不完整，请刷新列表后重试",
+                        ));
                     }
                     let mut uniq = HashSet::with_capacity(fid_list.len());
                     for f in &fid_list {
@@ -517,7 +528,9 @@ mod tests {
         assert!(no_pwd.is_empty());
 
         // NEW-01: Non-ASCII immediately following pan.quark.cn/s/ must never panic
-        let utf8_edge = parse_share_text("https://pan.quark.cn/s/中文链接 与 pan.quark.cn/s/ab12CD34ef56 PWD【Q9z1】");
+        let utf8_edge = parse_share_text(
+            "https://pan.quark.cn/s/中文链接 与 pan.quark.cn/s/ab12CD34ef56 PWD【Q9z1】",
+        );
         assert_eq!(utf8_edge.len(), 1);
         assert_eq!(utf8_edge[0]["pwdId"], "ab12CD34ef56");
         assert_eq!(utf8_edge[0]["passcode"], "Q9z1");
@@ -536,8 +549,11 @@ mod tests {
             (41060, "SHARE_DIRECT_FORBIDDEN"),
             (45058, "SHARE_READER_LIMIT"),
         ] {
-            let err = envelope_error(200, &json!({ "status": 400, "code": biz, "message": "raw" }))
-                .expect("mapped share error");
+            let err = envelope_error(
+                200,
+                &json!({ "status": 400, "code": biz, "message": "raw" }),
+            )
+            .expect("mapped share error");
             assert_eq!(err.code, expected, "biz={biz}");
             assert_eq!(err.biz_code, Some(biz));
         }

@@ -4,3 +4,4 @@ tools/*.py linguist-documentation
 docs/** linguist-documentation
 Cargo.lock linguist-generated
 package-lock.json linguist-generated
+*.sh text eol=lf

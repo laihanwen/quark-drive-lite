@@ -34,6 +34,18 @@ async fn fresh_profile_has_no_optional_runtime_and_switches_presets() {
         "FEATURE_DISABLED"
     );
     assert_eq!(
+        quark_app::transfer_call(
+            &core,
+            &transfers,
+            "transfer.download",
+            json!({"fids": [], "share": {}}),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "SHARE_DIRECT_UNSUPPORTED"
+    );
+    assert_eq!(
         core.call("archive.preview", json!({"fid":"example"}))
             .await
             .unwrap_err()
@@ -66,9 +78,18 @@ async fn fresh_profile_has_no_optional_runtime_and_switches_presets() {
         .await
         .unwrap();
     assert!(Feature::Clipboard.enabled(&enabled));
-    let changed=features.apply("settings.set",json!({"downloadConcurrency":9,"featurePreset":"minimal","featureRevision":999})).await.unwrap();
-    assert_eq!(changed["featurePreset"],"custom");
-    assert_eq!(changed["featureRevision"],enabled["featureRevision"].as_u64().unwrap()+1);
+    let changed = features
+        .apply(
+            "settings.set",
+            json!({"downloadConcurrency":9,"featurePreset":"minimal","featureRevision":999}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed["featurePreset"], "custom");
+    assert_eq!(
+        changed["featureRevision"],
+        enabled["featureRevision"].as_u64().unwrap() + 1
+    );
     let reopened = Core::open(profile.path()).unwrap();
     assert_eq!(reopened.settings(), core.settings());
 }
@@ -111,7 +132,7 @@ async fn ai_stops_connections_and_rolls_back_failed_restart() {
     let mut before = core.settings();
     assert!(enable().await.is_err());
     assert!(core.feature_revision() > before["featureRevision"].as_u64().unwrap());
-    before["featureRevision"]=json!(core.feature_revision());
+    before["featureRevision"] = json!(core.feature_revision());
     assert_eq!(core.settings(), before);
     assert_eq!(std::fs::read(&endpoint).unwrap(), b"occupied");
     assert!(!profile.path().join("agent/bridge.json").exists());

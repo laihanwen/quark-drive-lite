@@ -44,6 +44,7 @@ struct State {
     key: String,
     session: String,
     uploads: PathBuf,
+    downloads: PathBuf,
     events: Mutex<(u64, VecDeque<(u64, Value)>)>,
     account: tokio::sync::RwLock<()>,
     _lock: std::fs::File,
@@ -88,7 +89,9 @@ fn ensure_private_dir_all(base: &Path, parts: &[String]) -> quark_core::Result<P
                 use std::os::unix::fs::DirBuilderExt;
                 builder.mode(0o700);
             }
-            builder.create(&cur).map_err(|e| Error::new("LOCAL_IO", e.to_string()))?;
+            builder
+                .create(&cur)
+                .map_err(|e| Error::new("LOCAL_IO", e.to_string()))?;
             enforce_dir_0700(&cur).map_err(|e| Error::new("LOCAL_IO", e.to_string()))?;
         }
     }
@@ -271,6 +274,24 @@ async fn main() -> HostResult<()> {
     }
     #[cfg(not(unix))]
     std::fs::create_dir_all(&uploads)?;
+    let downloads = profile.join("web-downloads");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        if let Ok(meta) = std::fs::symlink_metadata(&downloads) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("下载目录路径无效".into());
+            }
+        } else {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&downloads)?;
+        }
+        enforce_dir_0700(&downloads)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&downloads)?;
     let lock = private_options()
         .read(true)
         .write(true)
@@ -284,7 +305,9 @@ async fn main() -> HostResult<()> {
     let core = Core::open(&profile)?;
     let transfers = TransferManager::open(core.clone())?;
     let hub = HubClient::new_for_surface(
-        core.clone(), HubConfig::from_env_or_default(), quark_core::diagnostics::Surface::Web,
+        core.clone(),
+        HubConfig::from_env_or_default(),
+        quark_core::diagnostics::Surface::Web,
     )?;
     let observer = hub.clone();
     transfers.set_observer(Arc::new(move |sample| {
@@ -292,14 +315,12 @@ async fn main() -> HostResult<()> {
     }));
     tokio::spawn(hub.clone().run_telemetry_flusher_loop(VERSION));
     transfers.call("transfer.list", Value::Null).await?;
-    {
-        let uploads_gc = uploads.clone();
-        let referenced = transfers.referenced_upload_paths();
-        let _ = tokio::task::spawn_blocking(move || {
-            cleanup_orphan_web_uploads_sync(&uploads_gc, &referenced, Duration::from_secs(0));
+    let uploads_gc = uploads.clone();
+    let _ = transfers
+        .with_confirmed_upload_references(move |referenced| {
+            cleanup_orphan_web_uploads_sync(&uploads_gc, referenced, Duration::from_secs(0));
         })
         .await;
-    }
     {
         let uploads_gc = uploads.clone();
         let transfers_gc = transfers.clone();
@@ -310,26 +331,36 @@ async fn main() -> HostResult<()> {
             loop {
                 interval.tick().await;
                 let dir = uploads_gc.clone();
-                let referenced = transfers_gc.referenced_upload_paths();
-                let _ = tokio::task::spawn_blocking(move || {
-                    cleanup_orphan_web_uploads_sync(&dir, &referenced, Duration::from_secs(6 * 3600));
-                })
-                .await;
+                let _ = transfers_gc
+                    .with_confirmed_upload_references(move |referenced| {
+                        cleanup_orphan_web_uploads_sync(
+                            &dir,
+                            referenced,
+                            Duration::from_secs(6 * 3600),
+                        );
+                    })
+                    .await;
             }
         });
     }
     let agent = AgentModule::new(core.clone(), transfers.clone());
-    let features = FeatureSettings::new(core.clone(), agent.clone(), quark_core::diagnostics::Surface::Web);
+    let features = FeatureSettings::new(
+        core.clone(),
+        agent.clone(),
+        quark_core::diagnostics::Surface::Web,
+    );
     features.restore().await;
     let _ = agent.restore().await;
     let state = Arc::new(State {
         core,
         transfers,
         hub,
-        agent, features,
+        agent,
+        features,
         key,
         session: new_secret()?,
         uploads,
+        downloads,
         events: Mutex::new((0, VecDeque::new())),
         account: tokio::sync::RwLock::new(()),
         _lock: lock,
@@ -337,9 +368,16 @@ async fn main() -> HostResult<()> {
     let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let addr = socket.local_addr()?;
     let init_ms = begun.elapsed().as_millis() as u64;
-    state.hub.record_event_rich(if init_ms >= 4000 { "warn" } else { "info" },
-        "startup", Some("NATIVE_INIT"), "", None, None, Some(init_ms),
-        Some(json!({"surface":"web","nativeInitMs":init_ms})));
+    state.hub.record_event_rich(
+        if init_ms >= 4000 { "warn" } else { "info" },
+        "startup",
+        Some("NATIVE_INIT"),
+        "",
+        None,
+        None,
+        Some(init_ms),
+        Some(json!({"surface":"web","nativeInitMs":init_ms})),
+    );
     println!("Quark Drive Lite Web http://{addr}/");
     println!("访问密钥文件 {}", key_path.display());
     let stop = async {
@@ -380,7 +418,11 @@ async fn main() -> HostResult<()> {
         )
         .await;
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), async { state.features.shutdown().await; state.agent.stop().await; }).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        state.features.shutdown().await;
+        state.agent.stop().await;
+    })
+    .await;
     Ok(())
 }
 
@@ -425,7 +467,10 @@ async fn input(request: Request<Incoming>, max_bytes: usize) -> Result<Value, St
         .collect()
         .await
         .map_err(|err| {
-            if err.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+            if err
+                .downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some()
+            {
                 StatusCode::PAYLOAD_TOO_LARGE
             } else {
                 StatusCode::BAD_REQUEST
@@ -485,6 +530,14 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
                 "text/css; charset=utf-8",
                 include_str!("../../../src/renderer/styles.css"),
             )),
+            "/ui-refactor.css" => Some((
+                "text/css; charset=utf-8",
+                include_str!("../../../src/renderer/ui-refactor.css"),
+            )),
+            "/theme-init.js" => Some((
+                "text/javascript; charset=utf-8",
+                include_str!("../../../src/renderer/theme-init.js"),
+            )),
             "/web-bridge.js" => Some((
                 "text/javascript; charset=utf-8",
                 include_str!("../../../src/renderer/web-bridge.js"),
@@ -500,6 +553,22 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
             "/virtual-list.js" => Some((
                 "text/javascript; charset=utf-8",
                 include_str!("../../../src/renderer/virtual-list.js"),
+            )),
+            "/snapshot-store.js" => Some((
+                "text/javascript; charset=utf-8",
+                include_str!("../../../src/renderer/snapshot-store.js"),
+            )),
+            "/dialog-components.js" => Some((
+                "text/javascript; charset=utf-8",
+                include_str!("../../../src/renderer/dialog-components.js"),
+            )),
+            "/transfer-center.js" => Some((
+                "text/javascript; charset=utf-8",
+                include_str!("../../../src/renderer/transfer-center.js"),
+            )),
+            "/settings-center.js" => Some((
+                "text/javascript; charset=utf-8",
+                include_str!("../../../src/renderer/settings-center.js"),
             )),
             "/feature-ai.js" => Some(("text/javascript; charset=utf-8", include_str!("../../../src/renderer/feature-ai.js"))),
             "/feature-archive.js" => Some(("text/javascript; charset=utf-8", include_str!("../../../src/renderer/feature-archive.js"))),
@@ -543,7 +612,7 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
                 state.session
             )
             .parse()
-            .unwrap_or_else(|_| HeaderValue::from_static(""))
+            .unwrap_or_else(|_| HeaderValue::from_static("")),
         );
         return reply;
     }
@@ -556,13 +625,25 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
     }
     if method == Method::GET || method == Method::HEAD {
         if let Some(id) = path.strip_prefix("/api/preview/") {
-            let range = request.headers().get(header::RANGE).and_then(|h| h.to_str().ok());
-            let part = state.core.preview_part(id, range, method == Method::HEAD).await;
-            let mut reply = response(StatusCode::from_u16(part.status).unwrap_or(StatusCode::BAD_REQUEST),part.mime,bytes(part.bytes));
+            let range = request
+                .headers()
+                .get(header::RANGE)
+                .and_then(|h| h.to_str().ok());
+            let part = state
+                .core
+                .preview_part(id, range, method == Method::HEAD)
+                .await;
+            let mut reply = response(
+                StatusCode::from_u16(part.status).unwrap_or(StatusCode::BAD_REQUEST),
+                part.mime,
+                bytes(part.bytes),
+            );
             let headers = reply.headers_mut();
             headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
             headers.insert(header::CONTENT_LENGTH, part.length.into());
-            if let Some(v)=part.content_range.and_then(|r|r.parse().ok()) { headers.insert(header::CONTENT_RANGE,v); }
+            if let Some(v) = part.content_range.and_then(|r| r.parse().ok()) {
+                headers.insert(header::CONTENT_RANGE, v);
+            }
             return reply;
         }
     }
@@ -571,7 +652,11 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
             let body = match input(request, 4 * 1024 * 1024).await {
                 Ok(v) => v,
                 Err(StatusCode::PAYLOAD_TOO_LARGE) => {
-                    return failure(StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE", "请求体超出上限");
+                    return failure(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "PAYLOAD_TOO_LARGE",
+                        "请求体超出上限",
+                    );
                 }
                 Err(_) => return failure(StatusCode::BAD_REQUEST, "INVALID_ARG", "请求格式无效"),
             };
@@ -593,7 +678,9 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
             Err(error) => reply(StatusCode::BAD_REQUEST, json!({"error":error})),
         },
         (&Method::POST, "/api/upload/mkdir") => match upload_mkdir(&state, request).await {
-            Ok((path, root_dir)) => reply(StatusCode::OK, json!({ "path": path, "rootDir": root_dir })),
+            Ok((path, root_dir)) => {
+                reply(StatusCode::OK, json!({ "path": path, "rootDir": root_dir }))
+            }
             Err(error) => reply(StatusCode::BAD_REQUEST, json!({ "error": error })),
         },
         (&Method::POST, "/api/upload/abort") => {
@@ -614,25 +701,40 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
                 .await
                 .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
             {
-                let referenced = state.transfers.referenced_upload_paths();
-                if !referenced.iter().any(|p| p.starts_with(&batch_dir)) {
-                    removed = tokio::fs::remove_dir_all(&batch_dir).await.is_ok();
-                }
+                let target = batch_dir.clone();
+                removed = state
+                    .transfers
+                    .with_confirmed_upload_references(move |referenced| {
+                        if referenced.iter().any(|path| path.starts_with(&target)) {
+                            return false;
+                        }
+                        std::fs::remove_dir_all(&target).is_ok()
+                    })
+                    .await
+                    .unwrap_or(false);
             }
             reply(StatusCode::OK, json!({ "ok": true, "removed": removed }))
         }
         (&Method::GET, "/api/events") => {
             let query = request.uri().query().unwrap_or("");
             let is_init = query.split('&').any(|part| part == "init=1");
-            let after_opt = query.split('&').find_map(|part| part.strip_prefix("after="))
+            let after_opt = query
+                .split('&')
+                .find_map(|part| part.strip_prefix("after="))
                 .and_then(|value| value.parse::<u64>().ok());
             let mut result = {
-                let events = state.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let events = state
+                    .events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let chat = if is_init || after_opt.is_none() {
                     Vec::new()
                 } else {
                     let after = after_opt.unwrap_or(0);
-                    events.1.iter().filter(|(index, _)| *index > after)
+                    events
+                        .1
+                        .iter()
+                        .filter(|(index, _)| *index > after)
                         .map(|(_, event)| event.clone())
                         .collect::<Vec<_>>()
                 };
@@ -656,7 +758,12 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
                 .get("sec-fetch-site")
                 .is_none_or(|value| value == "same-origin") =>
         {
-            download(&state, request.uri().query().unwrap_or(""), *method == Method::HEAD).await
+            download(
+                &state,
+                request.uri().query().unwrap_or(""),
+                *method == Method::HEAD,
+            )
+            .await
         }
         _ => failure(StatusCode::NOT_FOUND, "NOT_FOUND", "没有这个页面"),
     }
@@ -664,7 +771,10 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
 
 impl State {
     fn clear_chat_events(&self) {
-        let mut events = self.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut events = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         events.1.clear();
     }
 
@@ -672,7 +782,13 @@ impl State {
         let started = std::time::Instant::now();
         let background = params["background"] == true;
         let result = self.clone().call_inner(method, params).await;
-        quark_core::diagnostics::record_rpc(&self.hub, method, background, started.elapsed(), &result);
+        quark_core::diagnostics::record_rpc(
+            &self.hub,
+            method,
+            background,
+            started.elapsed(),
+            &result,
+        );
         result
     }
 
@@ -699,6 +815,10 @@ impl State {
                     "pending": Value::Null,
                     "warning": Value::Null,
                 }))
+            }
+            "dialog.saveDir" => {
+                validate_download_root(&self.downloads).await?;
+                Ok(json!(self.downloads.to_string_lossy()))
             }
             "auth.qrPoll" => {
                 let result = self.core.call(method, params).await?;
@@ -746,24 +866,46 @@ impl State {
             "settings.set" | "features.applyPreset" => {
                 let saved = self.features.apply(method, params).await?;
                 self.transfers.notify_scheduler();
-                if saved["aiBetaEnabled"] != true { self.clear_chat_events(); }
+                if saved["aiBetaEnabled"] != true {
+                    self.clear_chat_events();
+                }
                 Ok(saved)
             }
-            "transfer.upload"
-            | "transfer.download"
-            | "transfer.resume"
+            "transfer.upload" => {
+                let _guard = self.account.read().await;
+                let params = validate_staged_upload_paths(&self.uploads, params).await?;
+                quark_app::transfer_call(&self.core, &self.transfers, method, params).await
+            }
+            "transfer.download" => {
+                let _guard = self.account.read().await;
+                validate_download_local_dir(&self.downloads, &params).await?;
+                quark_app::transfer_call(&self.core, &self.transfers, method, params).await
+            }
+            "transfer.resume"
             | "transfer.retry"
             | "transfer.resumeAll"
             | "transfer.retryFailed" => {
                 let _guard = self.account.read().await;
+                validate_requeue_upload_paths(&self.transfers, &self.uploads, method, &params)
+                    .await?;
+                validate_requeue_download_paths(&self.transfers, &self.downloads, method, &params)
+                    .await?;
                 quark_app::transfer_call(&self.core, &self.transfers, method, params).await
             }
-            "transfer.list" | "transfer.sync" | "transfer.activity" | "transfer.pause" | "transfer.pauseAll" | "transfer.cancel" => {
+            "transfer.list" | "transfer.sync" | "transfer.activity" | "transfer.pause"
+            | "transfer.pauseAll" | "transfer.cancel" => {
                 quark_app::transfer_call(&self.core, &self.transfers, method, params).await
+            }
+            "transfer.flush" => {
+                self.transfers.flush_pending().await?;
+                Ok(json!({ "ok": true }))
             }
             "transfer.clear" | "transfer.remove" => {
                 let _guard = self.account.write().await;
-                let mut result = self.transfers.remove_records(&params, method == "transfer.remove").await?;
+                let mut result = self
+                    .transfers
+                    .remove_records(&params, method == "transfer.remove")
+                    .await?;
                 for source in std::mem::take(&mut result.unreferenced_uploads) {
                     let path = Path::new(&source);
                     let Ok(rel) = path.strip_prefix(&self.uploads) else {
@@ -776,7 +918,8 @@ impl State {
                     let Some(batch_name) = batch_os.to_str() else {
                         continue;
                     };
-                    if uuid::Uuid::parse_str(batch_name).is_err() || comps.clone().next().is_none() {
+                    if uuid::Uuid::parse_str(batch_name).is_err() || comps.clone().next().is_none()
+                    {
                         continue;
                     }
                     if !comps.all(|c| matches!(c, std::path::Component::Normal(_))) {
@@ -809,16 +952,14 @@ impl State {
                         Err(_) => result.cleanup_failed += 1,
                     }
                 }
-                Ok(if method == "transfer.remove" { result.report() } else { Value::Null })
+                Ok(result.report())
             }
             "hub.config" => Ok(self.hub.config_info(VERSION)),
-            "hub.setOptIn" => self
-                .hub
-                .set_opt_in(
-                    params["optIn"].as_bool().unwrap_or(false),
-                    params["includeTelemetry"] == true,
-                    VERSION,
-                ),
+            "hub.setOptIn" => self.hub.set_opt_in(
+                params["optIn"].as_bool().unwrap_or(false),
+                params["includeTelemetry"] == true,
+                VERSION,
+            ),
             "hub.checkUpdate" => {
                 let mut result = self.hub.check_update(VERSION).await?;
                 result["recommendedAsset"] = Value::Null;
@@ -845,19 +986,29 @@ impl State {
             "hub.logPreview" => {
                 let active = collect_active_transfer_hints(&self.transfers);
                 let slice = (!active.is_empty()).then_some(active.as_slice());
-                Ok(json!({ "logs": self.hub.feedback_log_preview(slice), "calls": self.hub.call_summary() }))
+                Ok(
+                    json!({ "logs": self.hub.feedback_log_preview(slice), "calls": self.hub.call_summary() }),
+                )
             }
             "hub.recordEvent" => {
                 quark_core::diagnostics::record_renderer_event(&self.hub, &params);
                 Ok(json!({"ok":true}))
             }
             _ if method.starts_with("agent.") || method.starts_with("chat.") => {
-                if method == "agent.enable" && self.core.settings()["aiBetaEnabled"].as_bool() != Some(true) {
-                    return Err(Error::new("FORBIDDEN", "请先在设置中开启「AI 实验室（Beta）」"));
+                if method == "agent.enable"
+                    && self.core.settings()["aiBetaEnabled"].as_bool() != Some(true)
+                {
+                    return Err(Error::new(
+                        "FORBIDDEN",
+                        "请先在设置中开启「AI 实验室（Beta）」",
+                    ));
                 }
                 let state = self.clone();
                 let record = Arc::new(move |event| {
-                    let mut events = state.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut events = state
+                        .events
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     events.0 += 1;
                     let index = events.0;
                     events.1.push_back((index, event));
@@ -873,7 +1024,9 @@ impl State {
             }
             _ if matches!(
                 method,
-                "preview.open" | "preview.close" | "auth.status"
+                "preview.open"
+                    | "preview.close"
+                    | "auth.status"
                     | "auth.verify"
                     | "auth.quota"
                     | "auth.getUserInfo"
@@ -889,10 +1042,21 @@ impl State {
                 || method.starts_with("share.") =>
             {
                 let _guard = self.account.read().await;
-                let res = self.core.call(method, params).await?;
+                let mut res = self.core.call(method, params).await?;
+                if method == "settings.get" {
+                    // The browser cannot safely choose an arbitrary host path.
+                    // Present the service-owned directory on every load so old
+                    // settings from an earlier Web build cannot keep routing a
+                    // download at a rejected location.
+                    res["downloadDir"] = json!(self.downloads.to_string_lossy());
+                }
                 if method == "coupon.consume" && res["effective"] == true {
-                    let ratio = res["accelRatio"].as_f64().filter(|r| *r > 0.0).unwrap_or(2.0);
-                    self.transfers.mark_active_downloads_coupon(res["taskId"].as_str(), ratio);
+                    let ratio = res["accelRatio"]
+                        .as_f64()
+                        .filter(|r| *r > 0.0)
+                        .unwrap_or(2.0);
+                    self.transfers
+                        .mark_active_downloads_coupon(res["taskId"].as_str(), ratio);
                 }
                 Ok(res)
             }
@@ -1006,7 +1170,10 @@ async fn upload(
     Ok((path, root_dir))
 }
 
-async fn upload_mkdir(state: &State, request: Request<Incoming>) -> quark_core::Result<(PathBuf, PathBuf)> {
+async fn upload_mkdir(
+    state: &State,
+    request: Request<Incoming>,
+) -> quark_core::Result<(PathBuf, PathBuf)> {
     let batch_id = match request.headers().get("x-qdl-batch") {
         Some(raw) => raw
             .to_str()
@@ -1040,6 +1207,254 @@ async fn upload_mkdir(state: &State, request: Request<Incoming>) -> quark_core::
     Ok((target, root_dir))
 }
 
+async fn validate_staged_upload_paths(
+    upload_root: &Path,
+    params: Value,
+) -> quark_core::Result<Value> {
+    let paths = params
+        .get("localPaths")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error::new("INVALID_ARG", "缺少本地上传文件列表"))?;
+    let canonical_root = tokio::fs::canonicalize(upload_root)
+        .await
+        .map_err(|_| Error::new("INVALID_ARG", "Web 上传暂存目录不可用"))?;
+    for raw in paths {
+        let text = raw
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| Error::new("INVALID_ARG", "本地上传文件路径无效"))?;
+        let path = Path::new(text);
+        if !path.is_absolute() {
+            return Err(Error::new(
+                "UPLOAD_PATH_NOT_ALLOWED",
+                "Web 上传只能读取本服务创建的暂存文件",
+            ));
+        }
+        let relative = path.strip_prefix(upload_root).map_err(|_| {
+            Error::new(
+                "UPLOAD_PATH_NOT_ALLOWED",
+                "Web 上传只能读取本服务创建的暂存文件",
+            )
+        })?;
+        let mut components = relative.components();
+        let Some(std::path::Component::Normal(batch)) = components.next() else {
+            return Err(Error::new("UPLOAD_PATH_NOT_ALLOWED", "Web 上传批次无效"));
+        };
+        if uuid::Uuid::parse_str(&batch.to_string_lossy()).is_err()
+            || components.clone().next().is_none()
+            || !components.all(|component| matches!(component, std::path::Component::Normal(_)))
+        {
+            return Err(Error::new(
+                "UPLOAD_PATH_NOT_ALLOWED",
+                "Web 上传只能读取本服务创建的暂存文件",
+            ));
+        }
+        validate_staged_upload_entry(path, &canonical_root).await?;
+    }
+    Ok(params)
+}
+
+async fn validate_download_root(download_root: &Path) -> quark_core::Result<()> {
+    if !download_root.is_absolute() {
+        return Err(Error::new(
+            "DOWNLOAD_PATH_NOT_ALLOWED",
+            "Web 下载目录不可用",
+        ));
+    }
+    let metadata = tokio::fs::symlink_metadata(download_root)
+        .await
+        .map_err(|_| Error::new("DOWNLOAD_PATH_NOT_ALLOWED", "Web 下载目录不可用"))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(Error::new(
+            "DOWNLOAD_PATH_NOT_ALLOWED",
+            "Web 下载目录不可用",
+        ));
+    }
+    Ok(())
+}
+
+async fn validate_download_local_dir(
+    download_root: &Path,
+    params: &Value,
+) -> quark_core::Result<()> {
+    validate_download_root(download_root).await?;
+    let raw = params
+        .get("localDir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| Error::new("INVALID_ARG", "缺少下载目录"))?;
+    let requested = Path::new(raw);
+    if !requested.is_absolute() || requested != download_root {
+        return Err(Error::new(
+            "DOWNLOAD_PATH_NOT_ALLOWED",
+            "Web 下载只能写入本服务创建的专用目录",
+        ));
+    }
+    Ok(())
+}
+
+async fn validate_requeue_upload_paths(
+    transfers: &TransferManager,
+    upload_root: &Path,
+    method: &str,
+    params: &Value,
+) -> quark_core::Result<()> {
+    let requested_id = params
+        .as_str()
+        .or_else(|| params.get("id").and_then(Value::as_str));
+    let snapshot = transfers.snapshot();
+    let Some(tasks) = snapshot.as_array() else {
+        return Ok(());
+    };
+    for task in tasks {
+        if task["kind"] != "upload" || task["accountMatch"] != true {
+            continue;
+        }
+        let status = task["status"].as_str().unwrap_or_default();
+        let targeted = if matches!(method, "transfer.resumeAll" | "transfer.retryFailed") {
+            match method {
+                "transfer.resumeAll" => status == "paused",
+                "transfer.retryFailed" => status == "error",
+                _ => false,
+            }
+        } else if requested_id.is_some_and(|id| task["id"].as_str() == Some(id)) {
+            match method {
+                "transfer.resume" => matches!(status, "pending" | "paused"),
+                "transfer.retry" => {
+                    matches!(status, "pending" | "paused" | "error" | "canceled")
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if !targeted {
+            continue;
+        }
+        let raw = task
+            .get("localPath")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                Error::new(
+                    "UPLOAD_PATH_NOT_ALLOWED",
+                    "Web 模式检测到无法授权读取的旧上传任务，请先从任务列表移除",
+                )
+            })?;
+        validate_staged_upload_paths(upload_root, json!({ "localPaths": [raw] }))
+            .await
+            .map_err(|_| {
+                Error::new(
+                    "UPLOAD_PATH_NOT_ALLOWED",
+                    "Web 模式检测到无法授权读取的旧上传任务，请先从任务列表移除",
+                )
+            })?;
+    }
+    Ok(())
+}
+
+async fn validate_requeue_download_paths(
+    transfers: &TransferManager,
+    download_root: &Path,
+    method: &str,
+    params: &Value,
+) -> quark_core::Result<()> {
+    let requested_id = params
+        .as_str()
+        .or_else(|| params.get("id").and_then(Value::as_str));
+    let snapshot = transfers.snapshot();
+    let Some(tasks) = snapshot.as_array() else {
+        return Ok(());
+    };
+    for task in tasks {
+        if task["kind"] != "download" {
+            continue;
+        }
+        let status = task["status"].as_str().unwrap_or_default();
+        let targeted = if matches!(method, "transfer.resumeAll" | "transfer.retryFailed") {
+            match method {
+                "transfer.resumeAll" => status == "paused",
+                "transfer.retryFailed" => status == "error",
+                _ => false,
+            }
+        } else if requested_id.is_some_and(|id| task["id"].as_str() == Some(id)) {
+            match method {
+                "transfer.resume" => matches!(status, "pending" | "paused"),
+                "transfer.retry" => {
+                    matches!(status, "pending" | "paused" | "error" | "canceled")
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if !targeted {
+            continue;
+        }
+        let raw = task
+            .get("localDir")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                Error::new(
+                    "DOWNLOAD_PATH_NOT_ALLOWED",
+                    "Web 模式检测到不在专用下载目录内的旧任务，请移除后重新下载",
+                )
+            })?;
+        let requested = json!({ "localDir": raw });
+        if validate_download_local_dir(download_root, &requested)
+            .await
+            .is_err()
+        {
+            return Err(Error::new(
+                "DOWNLOAD_PATH_NOT_ALLOWED",
+                "Web 模式检测到不在专用下载目录内的旧任务，请移除后重新下载",
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn validate_staged_upload_entry(
+    entry: &Path,
+    canonical_root: &Path,
+) -> quark_core::Result<()> {
+    let mut pending = vec![entry.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let metadata = tokio::fs::symlink_metadata(&path)
+            .await
+            .map_err(|_| Error::new("NOT_FOUND", "Web 上传暂存项不存在"))?;
+        let file_type = metadata.file_type();
+        if !file_type.is_file() && !file_type.is_dir() {
+            return Err(Error::new(
+                "UPLOAD_PATH_NOT_ALLOWED",
+                "Web 上传暂存项必须是普通文件或目录",
+            ));
+        }
+        let canonical = tokio::fs::canonicalize(&path)
+            .await
+            .map_err(|_| Error::new("NOT_FOUND", "Web 上传暂存项不存在"))?;
+        if !canonical.starts_with(canonical_root) {
+            return Err(Error::new(
+                "UPLOAD_PATH_NOT_ALLOWED",
+                "Web 上传暂存项越出授权目录",
+            ));
+        }
+        if file_type.is_dir() {
+            let mut children = tokio::fs::read_dir(&path)
+                .await
+                .map_err(|_| Error::new("NOT_FOUND", "Web 上传暂存目录不可读取"))?;
+            while let Some(child) = children
+                .next_entry()
+                .await
+                .map_err(|_| Error::new("NOT_FOUND", "Web 上传暂存目录不可读取"))?
+            {
+                pending.push(child.path());
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn download(state: &State, query: &str, head_only: bool) -> Reply {
     let not_found = || failure(StatusCode::NOT_FOUND, "NOT_FOUND", "下载文件不可用");
     let Some(id) = query
@@ -1052,7 +1467,10 @@ async fn download(state: &State, query: &str, head_only: bool) -> Reply {
         Ok(p) => p,
         Err(_) => {
             if let Ok(task) = state.transfers.task_status(id) {
-                if task["kind"] == "download" && task["status"] == "done" && task["accountMatch"] == false {
+                if task["kind"] == "download"
+                    && task["status"] == "done"
+                    && task["accountMatch"] == false
+                {
                     return failure(
                         StatusCode::FORBIDDEN,
                         "ACCOUNT_MISMATCH",
@@ -1124,22 +1542,69 @@ mod tests {
     }
 
     fn test_state(dir: &Path) -> Arc<State> {
+        test_state_with_upload_tasks(dir, &[])
+    }
+
+    fn test_state_with_upload_tasks(dir: &Path, tasks: &[(&str, &str, &Path)]) -> Arc<State> {
         let core = Core::open_no_proxy(dir).unwrap();
+        let uploads = dir.join("uploads");
+        let downloads = dir.join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        if !tasks.is_empty() {
+            core.replace_cookies(json!([{
+                "name": "fixture",
+                "value": "synthetic",
+                "domain": "quark.cn"
+            }]))
+            .unwrap();
+            let account = core.account_key().unwrap();
+            let records: Vec<Value> = tasks
+                .iter()
+                .map(|(id, status, local_path)| {
+                    json!({
+                        "id": id,
+                        "kind": "upload",
+                        "name": format!("{id}.bin"),
+                        "size": 3,
+                        "transferred": 0,
+                        "status": status,
+                        "attempts": 0,
+                        "createdAt": 1,
+                        "updatedAt": 1,
+                        "localPath": local_path,
+                        "pdirFid": "0",
+                        "accountKey": account,
+                        "checkpoint": {}
+                    })
+                })
+                .collect();
+            std::fs::write(
+                dir.join("transfer-tasks.json"),
+                serde_json::to_vec(&records).unwrap(),
+            )
+            .unwrap();
+        }
         let transfers = TransferManager::open(core.clone()).unwrap();
         #[allow(clippy::default_constructed_unit_structs)]
         let hub = HubClient::new(core.clone(), HubConfig::from_env_or_default()).unwrap();
         let agent = AgentModule::new(core.clone(), transfers.clone());
-        let features = FeatureSettings::new(core.clone(), agent.clone(), quark_core::diagnostics::Surface::Web);
+        let features = FeatureSettings::new(
+            core.clone(),
+            agent.clone(),
+            quark_core::diagnostics::Surface::Web,
+        );
         let lock_path = dir.join("test.lock");
         let lock = std::fs::File::create(lock_path).unwrap();
         Arc::new(State {
             core,
             transfers,
             hub,
-            agent, features,
+            agent,
+            features,
             key: "0".repeat(64),
             session: "1".repeat(64),
-            uploads: dir.join("uploads"),
+            uploads,
+            downloads,
             events: Mutex::new((0, VecDeque::new())),
             account: tokio::sync::RwLock::new(()),
             _lock: lock,
@@ -1150,10 +1615,54 @@ mod tests {
     async fn web_rpc_exposes_dec13_settings_defaults() {
         let dir = TempDir::new();
         let state = test_state(dir.path());
-        let s = state.call("settings.get", Value::Null).await.unwrap();
-        assert_eq!(s["downloadChannel"], "standard");
+        let s = state
+            .clone()
+            .call("settings.get", Value::Null)
+            .await
+            .unwrap();
+        assert!(s.get("downloadChannel").is_none());
         assert_eq!(s["uploadConcurrency"], 3);
         assert_eq!(s["uploadPartConcurrency"], 4);
+        assert_eq!(
+            s["downloadDir"].as_str().unwrap(),
+            state.downloads.to_string_lossy().as_ref()
+        );
+    }
+
+    #[tokio::test]
+    async fn web_downloads_are_restricted_to_the_service_owned_directory() {
+        let dir = TempDir::new();
+        let state = test_state(dir.path());
+        let selected = state
+            .clone()
+            .call("dialog.saveDir", Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(
+            selected.as_str().unwrap(),
+            state.downloads.to_string_lossy().as_ref()
+        );
+
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let error = state
+            .clone()
+            .call(
+                "transfer.download",
+                json!({
+                    "fids": ["fixture"],
+                    "localDir": outside,
+                    "names": ["fixture.bin"],
+                    "sizes": [1]
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "DOWNLOAD_PATH_NOT_ALLOWED");
+
+        validate_download_local_dir(&state.downloads, &json!({ "localDir": state.downloads }))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1174,26 +1683,186 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn web_upload_rpc_only_accepts_files_staged_by_the_service() {
+        let dir = TempDir::new();
+        let uploads = dir.path().join("uploads");
+        let batch = uuid::Uuid::new_v4().to_string();
+        let nested = uploads.join(&batch).join("folder");
+        std::fs::create_dir_all(&nested).unwrap();
+        let staged = nested.join("staged.bin");
+        std::fs::write(&staged, b"staged").unwrap();
+        let empty = uploads.join(&batch).join("empty");
+        std::fs::create_dir(&empty).unwrap();
+
+        let accepted = validate_staged_upload_paths(
+            &uploads,
+            json!({
+                "localPaths": [
+                    staged.to_string_lossy(),
+                    nested.to_string_lossy(),
+                    empty.to_string_lossy()
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(accepted["localPaths"][0], staged.to_string_lossy().as_ref());
+
+        let outside = dir.path().join("outside.bin");
+        std::fs::write(&outside, b"outside").unwrap();
+        let error = validate_staged_upload_paths(
+            &uploads,
+            json!({ "localPaths": [outside.to_string_lossy()] }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "UPLOAD_PATH_NOT_ALLOWED");
+
+        let invalid_batch = uploads.join("not-a-batch").join("staged.bin");
+        std::fs::create_dir_all(invalid_batch.parent().unwrap()).unwrap();
+        std::fs::write(&invalid_batch, b"invalid").unwrap();
+        let error = validate_staged_upload_paths(
+            &uploads,
+            json!({ "localPaths": [invalid_batch.to_string_lossy()] }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "UPLOAD_PATH_NOT_ALLOWED");
+
+        #[cfg(unix)]
+        {
+            let link = uploads.join(&batch).join("outside-link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let error = validate_staged_upload_paths(
+                &uploads,
+                json!({ "localPaths": [link.to_string_lossy()] }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, "UPLOAD_PATH_NOT_ALLOWED");
+
+            let nested_link = nested.join("outside-link");
+            std::os::unix::fs::symlink(&outside, &nested_link).unwrap();
+            let error = validate_staged_upload_paths(
+                &uploads,
+                json!({ "localPaths": [nested.to_string_lossy()] }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, "UPLOAD_PATH_NOT_ALLOWED");
+        }
+    }
+
+    #[tokio::test]
+    async fn web_restore_rechecks_upload_paths_for_single_and_batch_commands() {
+        let dir = TempDir::new();
+        let outside = dir.path().join("legacy-source.bin");
+        std::fs::write(&outside, b"legacy").unwrap();
+        let state = test_state_with_upload_tasks(
+            dir.path(),
+            &[
+                ("legacy-paused", "paused", &outside),
+                ("legacy-error", "error", &outside),
+                ("legacy-pending", "pending", &outside),
+            ],
+        );
+        assert!(state
+            .transfers
+            .snapshot()
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|task| task["accountMatch"] == true));
+
+        for (method, params) in [
+            ("transfer.resume", json!({ "id": "legacy-paused" })),
+            ("transfer.resume", json!({ "id": "legacy-pending" })),
+            ("transfer.retry", json!({ "id": "legacy-error" })),
+            ("transfer.retry", json!({ "id": "legacy-pending" })),
+            ("transfer.resumeAll", json!({})),
+            ("transfer.retryFailed", json!({})),
+        ] {
+            let error = state.clone().call(method, params).await.unwrap_err();
+            assert_eq!(
+                error.code, "UPLOAD_PATH_NOT_ALLOWED",
+                "{method} must reject host paths from restored records"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn web_restore_accepts_service_staged_upload_paths() {
+        let dir = TempDir::new();
+        let uploads = dir.path().join("uploads");
+        let batch = uuid::Uuid::new_v4().to_string();
+        let batch_dir = uploads.join(&batch);
+        std::fs::create_dir_all(&batch_dir).unwrap();
+        let staged = batch_dir.join("staged.bin");
+        std::fs::write(&staged, b"staged").unwrap();
+        let state = test_state_with_upload_tasks(
+            dir.path(),
+            &[
+                ("staged-paused", "paused", &staged),
+                ("staged-error", "error", &staged),
+                ("staged-pending", "pending", &staged),
+            ],
+        );
+
+        for (method, params) in [
+            ("transfer.resume", json!({ "id": "staged-paused" })),
+            ("transfer.resume", json!({ "id": "staged-pending" })),
+            ("transfer.retry", json!({ "id": "staged-error" })),
+            ("transfer.retry", json!({ "id": "staged-pending" })),
+            ("transfer.resumeAll", json!({})),
+            ("transfer.retryFailed", json!({})),
+        ] {
+            validate_requeue_upload_paths(&state.transfers, &state.uploads, method, &params)
+                .await
+                .unwrap_or_else(|error| panic!("{method} rejected staged path: {error}"));
+        }
+    }
+
+    #[tokio::test]
     async fn web_profile_info_ai_lifecycle_and_error_hints_work() {
         let dir = TempDir::new();
         let state = test_state(dir.path());
-        let info = state.clone().call("app.profileInfo", Value::Null).await.unwrap();
+        let info = state
+            .clone()
+            .call("app.profileInfo", Value::Null)
+            .await
+            .unwrap();
         assert_eq!(info["active"], dir.path().to_string_lossy().as_ref());
         assert_eq!(info["path"], dir.path().to_string_lossy().as_ref());
         assert_eq!(info["managed"], false);
 
-        let blocked = state.clone().call("agent.enable", Value::Null).await.unwrap_err();
+        let blocked = state
+            .clone()
+            .call("agent.enable", Value::Null)
+            .await
+            .unwrap_err();
         assert_eq!(blocked.code, "FORBIDDEN");
-        let inactive = state.clone().call("chat.send", json!({"text":"hi"})).await.unwrap_err();
-        assert_eq!(inactive.code,"FEATURE_DISABLED");
-        state.clone().call("settings.set", json!({"aiBetaEnabled": true})).await.unwrap();
+        let inactive = state
+            .clone()
+            .call("chat.send", json!({"text":"hi"}))
+            .await
+            .unwrap_err();
+        assert_eq!(inactive.code, "FEATURE_DISABLED");
+        state
+            .clone()
+            .call("settings.set", json!({"aiBetaEnabled": true}))
+            .await
+            .unwrap();
 
         let err = state
             .clone()
             .call("chat.send", json!({ "text": "hi" }))
             .await
             .unwrap_err();
-        assert!(err.message.contains("提示："), "S11: Web 端不得丢失 hint: {}", err.message);
+        assert!(
+            err.message.contains("提示："),
+            "S11: Web 端不得丢失 hint: {}",
+            err.message
+        );
 
         let orphan = state.uploads.join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir_all(&orphan).unwrap();

@@ -22,6 +22,10 @@ const HTML_PATH = path.join(ROOT, 'src/renderer/index.html');
 const APP_PATH = path.join(ROOT, 'src/renderer/app.js');
 const API_PATH = path.join(ROOT, 'src/renderer/api.js');
 const VIRTUAL_PATH = path.join(ROOT, 'src/renderer/virtual-list.js');
+const SNAPSHOT_PATH = path.join(ROOT, 'src/renderer/snapshot-store.js');
+const DIALOG_PATH = path.join(ROOT, 'src/renderer/dialog-components.js');
+const TRANSFER_PATH = path.join(ROOT, 'src/renderer/transfer-center.js');
+const SETTINGS_PATH = path.join(ROOT, 'src/renderer/settings-center.js');
 const STYLES_PATH = path.join(ROOT, 'src/renderer/styles.css');
 
 const html = fs.readFileSync(HTML_PATH, 'utf8');
@@ -29,6 +33,10 @@ const appSrc = fs.readFileSync(APP_PATH, 'utf8');
 const aiSrc = fs.readFileSync(path.join(path.dirname(APP_PATH), 'feature-ai.js'), 'utf8');
 const apiSrc = fs.readFileSync(API_PATH, 'utf8');
 const virtualSrc = fs.readFileSync(VIRTUAL_PATH, 'utf8');
+const snapshotSrc = fs.readFileSync(SNAPSHOT_PATH, 'utf8');
+const dialogSrc = fs.readFileSync(DIALOG_PATH, 'utf8');
+const transferSrc = fs.readFileSync(TRANSFER_PATH, 'utf8');
+const settingsSrc = fs.readFileSync(SETTINGS_PATH, 'utf8');
 const stylesSrc = fs.readFileSync(STYLES_PATH, 'utf8');
 
 /** 让所有已 resolve 的 Promise 走到 settle。 */
@@ -486,7 +494,7 @@ const CONFIGURED_CHAT = Object.assign({}, UNCONFIGURED_CHAT, {
 async function bootApp(opts = {}) {
   const calls = [];
   const doc = new Document(html);
-  const listeners = { chat: [], auth: [] };
+  const listeners = { chat: [], auth: [], closeRequested: [] };
   let confirmed = opts.confirmResult !== false;
 
   const agentStatus = opts.agentStatus === undefined
@@ -517,19 +525,47 @@ async function bootApp(opts = {}) {
 
   // 基础数据桥（覆盖默认的通用 Promise）
   if (bridgeMode !== 'none') {
-    qk.auth.status = () => Promise.resolve(clone(BASE_ACCOUNT));
-    qk.auth.verify = () => Promise.resolve(clone(BASE_ACCOUNT));
-    qk.auth.login = () => Promise.resolve(clone(BASE_ACCOUNT));
+    const initialAccount = Object.assign({}, BASE_ACCOUNT, opts.account || {});
+    qk.auth.status = () => Promise.resolve(clone(initialAccount));
+    qk.auth.verify = () => Promise.resolve(clone(initialAccount));
+    qk.auth.login = () => Promise.resolve(clone(initialAccount));
     qk.auth.logout = () => Promise.resolve(null);
     qk.auth.quota = () => Promise.resolve({ total: 1024, used: 10 });
     const settingsState = Object.assign({
-      downloadDir: '/tmp/dl', askDownloadDir: false, uploadConcurrency: 2, downloadConcurrency: 2,
-      downloadParallel: 16, downloadStrategy: 'auto', uploadPartConcurrency: 3,
+    downloadDir: '/tmp/dl', askDownloadDir: false, uploadConcurrency: 2, downloadConcurrency: 2,
+    downloadSegments: 1, releaseWebViewInBackground: false, uploadPartConcurrency: 3,
+    closeAction: 'ask',
       theme: 'light', aiBetaEnabled: !!opts.aiBetaEnabled,
       serverOptIn: !!opts.serverOptIn, serverPrompted: opts.serverPrompted !== false,
       tutorialSeen: opts.tutorialSeen !== false,
       viewMode: 'list', sortBy: 'file_type:asc,updated_at:desc'
     }, opts.settings || {});
+    qk.app = qk.app || {};
+    qk.app.backgroundReleaseReady = (...args) => {
+      calls.push({ ns: 'app', name: 'backgroundReleaseReady', args });
+      return Promise.resolve(null);
+    };
+    qk.app.rendererReady = (...args) => {
+      calls.push({ ns: 'app', name: 'rendererReady', args });
+      return Promise.resolve(null);
+    };
+    qk.app.consumeCloseRequest = (...args) => {
+      calls.push({ ns: 'app', name: 'consumeCloseRequest', args });
+      return Promise.resolve(null);
+    };
+    qk.app.closeChoice = (...args) => {
+      calls.push({ ns: 'app', name: 'closeChoice', args });
+      if (args[0] && args[0].remember) settingsState.closeAction = args[0].action;
+      return Promise.resolve({ ok: true, settings: clone(settingsState) });
+    };
+    qk.app.onCloseRequested = (cb) => {
+      if (typeof cb !== 'function') return function () {};
+      listeners.closeRequested.push(cb);
+      return () => {
+        const i = listeners.closeRequested.indexOf(cb);
+        if (i >= 0) listeners.closeRequested.splice(i, 1);
+      };
+    };
     qk.settings.get = (...args) => {
       calls.push({ ns: 'settings', name: 'get', args });
       return Promise.resolve(clone(settingsState));
@@ -803,6 +839,10 @@ async function bootApp(opts = {}) {
   };
   vm.runInContext(apiSrc, sandbox, { filename: API_PATH });
   vm.runInContext(virtualSrc, sandbox, { filename: VIRTUAL_PATH });
+  vm.runInContext(snapshotSrc, sandbox, { filename: SNAPSHOT_PATH });
+  vm.runInContext(dialogSrc, sandbox, { filename: DIALOG_PATH });
+  vm.runInContext(transferSrc, sandbox, { filename: TRANSFER_PATH });
+  vm.runInContext(settingsSrc, sandbox, { filename: SETTINGS_PATH });
   vm.runInContext(appSrc, sandbox, { filename: APP_PATH });
   await flush();
   await flush();
@@ -858,6 +898,8 @@ async function bootApp(opts = {}) {
   }
 
   return {
+    document: doc,
+    $(id) { return doc.getElementById(id); },
     loadedFeatureAssets,
     calls,
     doc,
@@ -884,7 +926,20 @@ async function bootApp(opts = {}) {
       listeners.chat.slice().forEach((cb) => { try { cb(ev); } catch (e) { /* 订阅者异常不影响测试 */ } });
     },
     chatListeners: () => listeners.chat.length,
-    openSettings: async () => { ui.setView('settings'); await flush(); await flush(); await flush(); },
+    emitCloseRequested: (payload) => {
+      listeners.closeRequested.slice().forEach((cb) => {
+        try { cb(payload); } catch (e) { /* 订阅者异常不影响测试 */ }
+      });
+    },
+    openSettings: async (section) => {
+      ui.setView('settings');
+      await flush();
+      if (section) {
+        const tab = doc.querySelector('[data-settings-section="' + section + '"]');
+        if (tab) tab.click();
+      }
+      await flush(); await flush();
+    },
     openChat: async () => { ui.setView('chat'); await flush(); await flush(); await flush(); },
     enableAiBeta: async () => {
       ui.setView('features'); await flush();
@@ -920,7 +975,7 @@ async function bootApp(opts = {}) {
 module.exports = {
   ROOT,
   HTML_PATH, APP_PATH, API_PATH, VIRTUAL_PATH, STYLES_PATH,
-  html, appSrc, aiSrc, apiSrc, virtualSrc, stylesSrc,
+  html, appSrc, aiSrc, apiSrc, virtualSrc, snapshotSrc, stylesSrc,
   loadApi, fakeQk, bootApp, flush, plain, clone,
   Document, Element,
   BASE_AGENT_STATUS, BASE_JOURNAL, BASE_MCP,

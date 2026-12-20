@@ -14,6 +14,9 @@
   var hintEl = document.getElementById('hint');
   var openBtn = document.getElementById('btn-open-dir');
   var targetFid = '';
+  var themePreference = 'system';
+  var systemThemeMedia = typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-color-scheme: dark)') : null;
 
   function render(info) {
     if (!info || typeof info !== 'object') info = {};
@@ -32,7 +35,24 @@
   }
 
   function applyTheme(theme) {
-    document.documentElement.setAttribute('data-theme', theme === 'dark' ? 'dark' : 'light');
+    themePreference = theme === 'light' || theme === 'dark' || theme === 'system' ? theme : 'system';
+    var resolved = themePreference === 'system'
+      ? (systemThemeMedia && systemThemeMedia.matches ? 'dark' : 'light')
+      : themePreference;
+    document.documentElement.setAttribute('data-theme', resolved);
+    document.documentElement.setAttribute('data-theme-preference', themePreference);
+  }
+
+  applyTheme('system');
+  if (systemThemeMedia) {
+    var onSystemThemeChange = function () {
+      if (themePreference === 'system') applyTheme('system');
+    };
+    if (typeof systemThemeMedia.addEventListener === 'function') {
+      systemThemeMedia.addEventListener('change', onSystemThemeChange);
+    } else if (typeof systemThemeMedia.addListener === 'function') {
+      systemThemeMedia.addListener(onSystemThemeChange);
+    }
   }
 
   document.getElementById('btn-main').addEventListener('click', function () {

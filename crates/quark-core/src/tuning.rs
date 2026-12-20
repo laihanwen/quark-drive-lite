@@ -41,14 +41,16 @@ impl Default for TuningProfile {
 fn is_safe_override_key(k: &str) -> bool {
     !k.is_empty()
         && k.len() <= 48
-        && !matches!(k, "version" | "dirDetailNegCacheMs" | "dirDetailConcurrency")
+        && !matches!(
+            k,
+            "version" | "dirDetailNegCacheMs" | "dirDetailConcurrency"
+        )
         && k.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn is_safe_override_val(v: &Value) -> bool {
-    matches!(v, Value::Bool(_) | Value::Number(_))
-        || v.as_str().is_some_and(|s| s.len() <= 64)
+    matches!(v, Value::Bool(_) | Value::Number(_)) || v.as_str().is_some_and(|s| s.len() <= 64)
 }
 
 impl TuningProfile {
@@ -124,8 +126,8 @@ impl TuningProfile {
             .map_err(|_| Error::new("LOCAL_IO", "无法创建热配置目录"))?;
         let path = profile_dir.join(TUNING_FILENAME);
         let tmp = profile_dir.join(format!(".{TUNING_FILENAME}.{}.tmp", uuid::Uuid::new_v4()));
-        let bytes = serde_json::to_vec_pretty(self)
-            .map_err(|_| Error::new("SYSTEM", "热配置编码失败"))?;
+        let bytes =
+            serde_json::to_vec_pretty(self).map_err(|_| Error::new("SYSTEM", "热配置编码失败"))?;
         {
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create_new(true);
@@ -174,7 +176,10 @@ mod tests {
         assert_eq!(patched.version, 7);
         assert_eq!(patched.dir_detail_neg_cache_ms, 10_000);
         assert_eq!(patched.dir_detail_concurrency, 4);
-        assert_eq!(patched.engine_overrides.get("customEngineFlag"), Some(&json!(true)));
+        assert_eq!(
+            patched.engine_overrides.get("customEngineFlag"),
+            Some(&json!(true))
+        );
         assert!(!patched.engine_overrides.contains_key("nestedIgnored"));
 
         let dir = tempfile::tempdir().unwrap();

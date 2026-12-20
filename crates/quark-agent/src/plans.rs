@@ -38,11 +38,13 @@ impl PlanEntry {
     /// 归一化：未知 action → move（执行器只会 move，不因拼错动作误删）；
     /// 非字符串字段一律置 ''（数字/对象不得拼进真实写操作）。
     pub fn normalize(index: usize, raw: &Value) -> Self {
-        let s = |v: &Value| -> String {
-            v.as_str().map(|x| x.to_string()).unwrap_or_default()
-        };
+        let s = |v: &Value| -> String { v.as_str().map(|x| x.to_string()).unwrap_or_default() };
         let action = raw.get("action").and_then(|v| v.as_str()).unwrap_or("");
-        let action = if ACTIONS.contains(&action) { action.to_string() } else { "move".to_string() };
+        let action = if ACTIONS.contains(&action) {
+            action.to_string()
+        } else {
+            "move".to_string()
+        };
         Self {
             index,
             action,
@@ -53,7 +55,10 @@ impl PlanEntry {
             to_name: s(raw.get("toName").unwrap_or(&Value::Null)),
             to_dir_name: s(raw.get("toDirName").unwrap_or(&Value::Null)),
             reason: s(raw.get("reason").unwrap_or(&Value::Null)),
-            conflict: raw.get("conflict").and_then(|v| v.as_bool()).unwrap_or(false),
+            conflict: raw
+                .get("conflict")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             conflict_with: s(raw.get("conflictWith").unwrap_or(&Value::Null)),
             skip: raw.get("skip").and_then(|v| v.as_bool()).unwrap_or(false),
             skip_reason: s(raw.get("skipReason").unwrap_or(&Value::Null)),
@@ -163,11 +168,23 @@ pub struct PlanStore {
 
 impl PlanStore {
     pub fn new() -> Self {
-        Self { inner: Mutex::new(PlanStoreInner { map: HashMap::new(), counter: 0 }), ttl_ms: DEFAULT_TTL_MS }
+        Self {
+            inner: Mutex::new(PlanStoreInner {
+                map: HashMap::new(),
+                counter: 0,
+            }),
+            ttl_ms: DEFAULT_TTL_MS,
+        }
     }
 
     pub fn with_ttl(ttl_ms: i64) -> Self {
-        Self { inner: Mutex::new(PlanStoreInner { map: HashMap::new(), counter: 0 }), ttl_ms }
+        Self {
+            inner: Mutex::new(PlanStoreInner {
+                map: HashMap::new(),
+                counter: 0,
+            }),
+            ttl_ms,
+        }
     }
 
     fn now() -> i64 {
@@ -184,11 +201,17 @@ impl PlanStore {
         notes: &str,
     ) -> Result<Value, AgentToolError> {
         if entries_raw.is_empty() {
-            return Err(AgentToolError::new(AgentError::InvalidArg, "计划为空：没有匹配到任何需要改动的条目"));
+            return Err(AgentToolError::new(
+                AgentError::InvalidArg,
+                "计划为空：没有匹配到任何需要改动的条目",
+            ));
         }
         if entries_raw.len() > MAX_ENTRIES {
-            return Err(AgentToolError::new(AgentError::Limit, format!("计划条目数 {} 超过上限 {MAX_ENTRIES}", entries_raw.len()))
-                .with_hint("请缩小授权目录范围或分批生成计划"));
+            return Err(AgentToolError::new(
+                AgentError::Limit,
+                format!("计划条目数 {} 超过上限 {MAX_ENTRIES}", entries_raw.len()),
+            )
+            .with_hint("请缩小授权目录范围或分批生成计划"));
         }
         let entries: Vec<PlanEntry> = entries_raw
             .iter()
@@ -196,9 +219,16 @@ impl PlanStore {
             .map(|(i, e)| PlanEntry::normalize(i, e))
             .collect();
         let created_at = Self::now();
-        let expires_at = if self.ttl_ms > 0 { created_at + self.ttl_ms } else { created_at };
+        let expires_at = if self.ttl_ms > 0 {
+            created_at + self.ttl_ms
+        } else {
+            created_at
+        };
         let plan_id = {
-            let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.counter += 1;
             format!("plan_{}_{}", created_at, inner.counter)
         };
@@ -220,7 +250,10 @@ impl PlanStore {
             executed_at: None,
             result: None,
         };
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // 先 prune 再检查硬上限（用 >=：否则达到上限后永远腾不出位置）。
         let ids: Vec<String> = inner.map.keys().cloned().collect();
         for id in ids {
@@ -257,12 +290,14 @@ impl PlanStore {
 
     /// 读取计划快照；读时 lazy 把过期 pending 标 expired。
     pub fn get(&self, plan_id: &str) -> Result<Value, AgentToolError> {
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Self::now();
-        let plan = inner
-            .map
-            .get_mut(plan_id)
-            .ok_or_else(|| AgentToolError::new(AgentError::NotFound, "未找到该计划").with_hint("请重新生成计划"))?;
+        let plan = inner.map.get_mut(plan_id).ok_or_else(|| {
+            AgentToolError::new(AgentError::NotFound, "未找到该计划").with_hint("请重新生成计划")
+        })?;
         if plan.status == "pending" && plan.expires_at <= now {
             plan.status = "expired".into();
         }
@@ -270,13 +305,20 @@ impl PlanStore {
     }
 
     /// 分页读取计划快照（A02：大整理计划按 offset/limit 分片读取条目，始终保留完整元信息）。
-    pub fn get_paged(&self, plan_id: &str, offset: usize, limit: usize) -> Result<Value, AgentToolError> {
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    pub fn get_paged(
+        &self,
+        plan_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Value, AgentToolError> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Self::now();
-        let plan = inner
-            .map
-            .get_mut(plan_id)
-            .ok_or_else(|| AgentToolError::new(AgentError::NotFound, "未找到该计划").with_hint("请重新生成计划"))?;
+        let plan = inner.map.get_mut(plan_id).ok_or_else(|| {
+            AgentToolError::new(AgentError::NotFound, "未找到该计划").with_hint("请重新生成计划")
+        })?;
         if plan.status == "pending" && plan.expires_at <= now {
             plan.status = "expired".into();
         }
@@ -284,7 +326,10 @@ impl PlanStore {
         let capped_limit = limit.clamp(1, 200);
         let start = offset.min(total);
         let end = start.saturating_add(capped_limit).min(total);
-        let page_entries: Vec<Value> = plan.entries[start..end].iter().map(|e| e.to_json()).collect();
+        let page_entries: Vec<Value> = plan.entries[start..end]
+            .iter()
+            .map(|e| e.to_json())
+            .collect();
         let mut out = json!({
             "plan_id": plan.plan_id,
             "revision": plan.revision,
@@ -315,25 +360,36 @@ impl PlanStore {
         revision: Option<u64>,
         content_hash: Option<&str>,
     ) -> Result<Plan, AgentToolError> {
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Self::now();
-        let plan = inner
-            .map
-            .get_mut(plan_id)
-            .ok_or_else(|| AgentToolError::new(AgentError::NotFound, "未找到该计划").with_hint("请重新生成计划"))?;
+        let plan = inner.map.get_mut(plan_id).ok_or_else(|| {
+            AgentToolError::new(AgentError::NotFound, "未找到该计划").with_hint("请重新生成计划")
+        })?;
         if plan.status == "pending" && plan.expires_at <= now {
             plan.status = "expired".into();
         }
         match plan.status.as_str() {
             "expired" => {
-                return Err(AgentToolError::new(AgentError::PlanStale, "计划已过期，请重新生成"));
+                return Err(AgentToolError::new(
+                    AgentError::PlanStale,
+                    "计划已过期，请重新生成",
+                ));
             }
             "executed" => {
-                return Err(AgentToolError::new(AgentError::Conflict, "该计划已经执行过，不能重复执行")
-                    .with_hint("如需再次改动，请重新生成计划"));
+                return Err(AgentToolError::new(
+                    AgentError::Conflict,
+                    "该计划已经执行过，不能重复执行",
+                )
+                .with_hint("如需再次改动，请重新生成计划"));
             }
             "executing" => {
-                return Err(AgentToolError::new(AgentError::Conflict, "该计划正在执行中"));
+                return Err(AgentToolError::new(
+                    AgentError::Conflict,
+                    "该计划正在执行中",
+                ));
             }
             _ => {}
         }
@@ -342,8 +398,11 @@ impl PlanStore {
         let (rev, hash) = match (revision, content_hash) {
             (Some(r), Some(h)) if !h.is_empty() => (r, h),
             _ => {
-                return Err(AgentToolError::new(AgentError::PlanStale, "缺少计划授权参数")
-                    .with_hint("请先用 get_plan 读取计划，再把 revision 与 content_hash 一起回传"));
+                return Err(
+                    AgentToolError::new(AgentError::PlanStale, "缺少计划授权参数").with_hint(
+                        "请先用 get_plan 读取计划，再把 revision 与 content_hash 一起回传",
+                    ),
+                );
             }
         };
         if rev != plan.revision {
@@ -353,12 +412,23 @@ impl PlanStore {
             ));
         }
         if hash != plan.hash {
-            return Err(AgentToolError::new(AgentError::PlanStale, "计划内容已变化，授权不再有效"));
+            return Err(AgentToolError::new(
+                AgentError::PlanStale,
+                "计划内容已变化，授权不再有效",
+            ));
         }
         // 二次校验内容哈希：防 entries 在创建后被就地改写（内存篡改/追加条目的经典绕过）。
-        let recomputed = Plan::compute_hash(&plan.kind, &plan.root_fid, &plan.rules, plan.entries.clone());
+        let recomputed = Plan::compute_hash(
+            &plan.kind,
+            &plan.root_fid,
+            &plan.rules,
+            plan.entries.clone(),
+        );
         if recomputed != plan.hash {
-            return Err(AgentToolError::new(AgentError::PlanStale, "计划内容与授权时不一致"));
+            return Err(AgentToolError::new(
+                AgentError::PlanStale,
+                "计划内容与授权时不一致",
+            ));
         }
         Ok(plan.clone())
     }
@@ -370,33 +440,47 @@ impl PlanStore {
         revision: Option<u64>,
         content_hash: Option<&str>,
     ) -> Result<Plan, AgentToolError> {
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Self::now();
-        let plan = inner
-            .map
-            .get_mut(plan_id)
-            .ok_or_else(|| AgentToolError::new(AgentError::NotFound, "未找到该计划").with_hint("请重新生成计划"))?;
+        let plan = inner.map.get_mut(plan_id).ok_or_else(|| {
+            AgentToolError::new(AgentError::NotFound, "未找到该计划").with_hint("请重新生成计划")
+        })?;
         if plan.status == "pending" && plan.expires_at <= now {
             plan.status = "expired".into();
         }
         match plan.status.as_str() {
             "expired" => {
-                return Err(AgentToolError::new(AgentError::PlanStale, "计划已过期，请重新生成"));
+                return Err(AgentToolError::new(
+                    AgentError::PlanStale,
+                    "计划已过期，请重新生成",
+                ));
             }
             "executed" => {
-                return Err(AgentToolError::new(AgentError::Conflict, "该计划已经执行过，不能重复执行")
-                    .with_hint("如需再次改动，请重新生成计划"));
+                return Err(AgentToolError::new(
+                    AgentError::Conflict,
+                    "该计划已经执行过，不能重复执行",
+                )
+                .with_hint("如需再次改动，请重新生成计划"));
             }
             "executing" => {
-                return Err(AgentToolError::new(AgentError::Conflict, "该计划正在执行中"));
+                return Err(AgentToolError::new(
+                    AgentError::Conflict,
+                    "该计划正在执行中",
+                ));
             }
             _ => {}
         }
         let (rev, hash) = match (revision, content_hash) {
             (Some(r), Some(h)) if !h.is_empty() => (r, h),
             _ => {
-                return Err(AgentToolError::new(AgentError::PlanStale, "缺少计划授权参数")
-                    .with_hint("请先用 get_plan 读取计划，再把 revision 与 content_hash 一起回传"));
+                return Err(
+                    AgentToolError::new(AgentError::PlanStale, "缺少计划授权参数").with_hint(
+                        "请先用 get_plan 读取计划，再把 revision 与 content_hash 一起回传",
+                    ),
+                );
             }
         };
         if rev != plan.revision {
@@ -406,11 +490,22 @@ impl PlanStore {
             ));
         }
         if hash != plan.hash {
-            return Err(AgentToolError::new(AgentError::PlanStale, "计划内容已变化，授权不再有效"));
+            return Err(AgentToolError::new(
+                AgentError::PlanStale,
+                "计划内容已变化，授权不再有效",
+            ));
         }
-        let recomputed = Plan::compute_hash(&plan.kind, &plan.root_fid, &plan.rules, plan.entries.clone());
+        let recomputed = Plan::compute_hash(
+            &plan.kind,
+            &plan.root_fid,
+            &plan.rules,
+            plan.entries.clone(),
+        );
         if recomputed != plan.hash {
-            return Err(AgentToolError::new(AgentError::PlanStale, "计划内容与授权时不一致"));
+            return Err(AgentToolError::new(
+                AgentError::PlanStale,
+                "计划内容与授权时不一致",
+            ));
         }
         plan.status = "executing".into();
         Ok(plan.clone())
@@ -418,7 +513,10 @@ impl PlanStore {
 
     /// 当执行 Future 被中止且未进入 mark_executed 时，回收卡死的 executing 状态。
     pub fn abort_executing(&self, plan_id: &str) {
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(plan) = inner.map.get_mut(plan_id) {
             if plan.status == "executing" {
                 plan.status = "executed".into();
@@ -433,38 +531,62 @@ impl PlanStore {
     }
 
     pub fn mark_executing(&self, plan_id: &str) -> Result<(), AgentToolError> {
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let plan = inner
             .map
             .get_mut(plan_id)
             .ok_or_else(|| AgentToolError::new(AgentError::NotFound, "未找到该计划"))?;
-        if plan.status!="pending" || plan.expires_at<=Self::now(){return Err(AgentToolError::new(AgentError::Conflict,"计划已被认领、已结束或过期，不能重复执行"));}
+        if plan.status != "pending" || plan.expires_at <= Self::now() {
+            return Err(AgentToolError::new(
+                AgentError::Conflict,
+                "计划已被认领、已结束或过期，不能重复执行",
+            ));
+        }
         plan.status = "executing".into();
         Ok(())
     }
 
-    pub fn mark_executed(&self, plan_id: &str, results: &Value, summary: &Value) -> Result<Value, AgentToolError> {
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    pub fn mark_executed(
+        &self,
+        plan_id: &str,
+        results: &Value,
+        summary: &Value,
+    ) -> Result<Value, AgentToolError> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let plan = inner
             .map
             .get_mut(plan_id)
             .ok_or_else(|| AgentToolError::new(AgentError::NotFound, "未找到该计划"))?;
         plan.status = "executed".into();
         plan.executed_at = Some(Self::now());
-        plan.result = Some(json!({ "executed_at": plan.executed_at, "summary": summary, "results": results }));
+        plan.result = Some(
+            json!({ "executed_at": plan.executed_at, "summary": summary, "results": results }),
+        );
         Ok(plan.snapshot())
     }
 
     /// 账号切换/退出时清空全部内存计划。
     pub fn clear(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.map.clear();
     }
 
     /// 最近计划列表（createdAt 降序）。
     pub fn list(&self, limit: usize) -> Vec<Value> {
         let limit = limit.clamp(1, 100);
-        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut plans: Vec<&Plan> = inner.map.values().collect();
         plans.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         plans.iter().take(limit).map(|p| p.snapshot()).collect()
@@ -488,25 +610,40 @@ mod tests {
     #[test]
     fn create_requires_entries_and_caps_at_limit() {
         let store = PlanStore::new();
-        let err = store.create("organize", "r", &json!({}), &[], "").unwrap_err();
+        let err = store
+            .create("organize", "r", &json!({}), &[], "")
+            .unwrap_err();
         assert_eq!(err.code, AgentError::InvalidArg);
         // 2001 条超上限
-        let many: Vec<Value> = (0..(MAX_ENTRIES + 1)).map(|i| entry(&format!("f{i}"), "a", "r", "图片")).collect();
-        let err2 = store.create("organize", "r", &json!({}), &many, "").unwrap_err();
+        let many: Vec<Value> = (0..(MAX_ENTRIES + 1))
+            .map(|i| entry(&format!("f{i}"), "a", "r", "图片"))
+            .collect();
+        let err2 = store
+            .create("organize", "r", &json!({}), &many, "")
+            .unwrap_err();
         assert_eq!(err2.code, AgentError::Limit);
     }
 
     #[test]
     fn same_content_same_hash_and_executable_binding() {
         let store = PlanStore::new();
-        let entries = vec![entry("f1", "a.jpg", "r", "图片"), entry("f2", "b.jpg", "r", "图片")];
-        let s1 = store.create("organize", "r", &json!({"by": "ext"}), &entries, "").unwrap();
-        let s2 = store.create("organize", "r", &json!({"by": "ext"}), &entries, "").unwrap();
+        let entries = vec![
+            entry("f1", "a.jpg", "r", "图片"),
+            entry("f2", "b.jpg", "r", "图片"),
+        ];
+        let s1 = store
+            .create("organize", "r", &json!({"by": "ext"}), &entries, "")
+            .unwrap();
+        let s2 = store
+            .create("organize", "r", &json!({"by": "ext"}), &entries, "")
+            .unwrap();
         assert_eq!(s1["content_hash"], s2["content_hash"]);
         // 修改内容 → 不同哈希
         let mut entries2 = entries.clone();
         entries2[0]["name"] = json!("renamed.jpg");
-        let s3 = store.create("organize", "r", &json!({"by": "ext"}), &entries2, "").unwrap();
+        let s3 = store
+            .create("organize", "r", &json!({"by": "ext"}), &entries2, "")
+            .unwrap();
         assert_ne!(s1["content_hash"], s3["content_hash"]);
         // 缺授权参数 → 拒绝
         let id = s1["plan_id"].as_str().unwrap();
@@ -516,7 +653,9 @@ mod tests {
         let err2 = store.assert_executable(id, Some(1), None).unwrap_err();
         assert_eq!(err2.code, AgentError::PlanStale);
         // 错哈希 → 拒绝
-        let err3 = store.assert_executable(id, Some(1), Some("deadbeef")).unwrap_err();
+        let err3 = store
+            .assert_executable(id, Some(1), Some("deadbeef"))
+            .unwrap_err();
         assert_eq!(err3.code, AgentError::PlanStale);
         // 正确 → 通过并进入 executing
         let h = s1["content_hash"].as_str().unwrap();
@@ -526,7 +665,9 @@ mod tests {
         let err4 = store.assert_executable(id, Some(1), Some(h)).unwrap_err();
         assert_eq!(err4.code, AgentError::Conflict);
         // 执行完成后再执行 → CONFLICT
-        store.mark_executed(id, &json!([]), &json!({"total": 0})).unwrap();
+        store
+            .mark_executed(id, &json!([]), &json!({"total": 0}))
+            .unwrap();
         let err5 = store.assert_executable(id, Some(1), Some(h)).unwrap_err();
         assert_eq!(err5.code, AgentError::Conflict);
     }
@@ -536,57 +677,137 @@ mod tests {
         let store = PlanStore::new();
         // 全是 pending：达到 50 上限后拒绝
         for i in 0..MAX_PLANS {
-            store.create("organize", "r", &json!({}), &[entry(&format!("f{i}"), "a", "r", "图片")], "")
+            store
+                .create(
+                    "organize",
+                    "r",
+                    &json!({}),
+                    &[entry(&format!("f{i}"), "a", "r", "图片")],
+                    "",
+                )
                 .unwrap_or_else(|e| panic!("create {i}: {e}"));
         }
         let err = store
-            .create("organize", "r", &json!({}), &[entry("fx", "a", "r", "图片")], "")
+            .create(
+                "organize",
+                "r",
+                &json!({}),
+                &[entry("fx", "a", "r", "图片")],
+                "",
+            )
             .unwrap_err();
         assert_eq!(err.code, AgentError::Limit);
         // 执行掉一个 → 腾出位置
         let list = store.list(100);
-        let id = list[list.len() - 1]["plan_id"].as_str().unwrap().to_string();
-        let h = list[list.len() - 1]["content_hash"].as_str().unwrap().to_string();
+        let id = list[list.len() - 1]["plan_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let h = list[list.len() - 1]["content_hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
         store.assert_executable(&id, Some(1), Some(&h)).unwrap();
         store.mark_executed(&id, &json!([]), &json!({})).unwrap();
-        assert!(store.create("organize", "r", &json!({}), &[entry("fy", "a", "r", "图片")], "").is_ok());
+        assert!(store
+            .create(
+                "organize",
+                "r",
+                &json!({}),
+                &[entry("fy", "a", "r", "图片")],
+                ""
+            )
+            .is_ok());
     }
 
     #[test]
     fn ttl_zero_expires_immediately() {
         let store = PlanStore::with_ttl(0);
-        let s = store.create("organize", "r", &json!({}), &[entry("f", "a", "r", "图片")], "").unwrap();
+        let s = store
+            .create(
+                "organize",
+                "r",
+                &json!({}),
+                &[entry("f", "a", "r", "图片")],
+                "",
+            )
+            .unwrap();
         let id = s["plan_id"].as_str().unwrap();
         let err = store.get(id).unwrap();
         assert_eq!(err["status"], "expired");
-        let e2 = store.assert_executable(id, Some(1), Some(s["content_hash"].as_str().unwrap())).unwrap_err();
+        let e2 = store
+            .assert_executable(id, Some(1), Some(s["content_hash"].as_str().unwrap()))
+            .unwrap_err();
         assert_eq!(e2.code, AgentError::PlanStale);
     }
     #[test]
     fn concurrent_execution_claim_has_exactly_one_winner() {
-        let store=std::sync::Arc::new(PlanStore::new());
-        let snap=store.create("organize","root",&json!({}),&[json!({"fid":"f","name":"file","action":"move","toFid":"d"})],"").unwrap();
-        let id=snap["plan_id"].as_str().unwrap().to_string();
-        let barrier=std::sync::Arc::new(std::sync::Barrier::new(16));
-        let workers:Vec<_>=(0..16).map(|_|{let store=store.clone();let id=id.clone();let barrier=barrier.clone();std::thread::spawn(move||{barrier.wait();store.mark_executing(&id).is_ok()})}).collect();
-        assert_eq!(workers.into_iter().map(|w|w.join().unwrap()).filter(|won|*won).count(),1);
+        let store = std::sync::Arc::new(PlanStore::new());
+        let snap = store
+            .create(
+                "organize",
+                "root",
+                &json!({}),
+                &[json!({"fid":"f","name":"file","action":"move","toFid":"d"})],
+                "",
+            )
+            .unwrap();
+        let id = snap["plan_id"].as_str().unwrap().to_string();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+        let workers: Vec<_> = (0..16)
+            .map(|_| {
+                let store = store.clone();
+                let id = id.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    store.mark_executing(&id).is_ok()
+                })
+            })
+            .collect();
+        assert_eq!(
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .filter(|won| *won)
+                .count(),
+            1
+        );
     }
 
     #[test]
     fn executing_plans_are_never_evicted_when_store_is_full() {
         let store = PlanStore::new();
         let first = store
-            .create("organize", "r", &json!({}), &[entry("f0", "a", "r", "图片")], "")
+            .create(
+                "organize",
+                "r",
+                &json!({}),
+                &[entry("f0", "a", "r", "图片")],
+                "",
+            )
             .unwrap();
         let first_id = first["plan_id"].as_str().unwrap().to_string();
         store.mark_executing(&first_id).unwrap();
         for i in 1..MAX_PLANS {
             store
-                .create("organize", "r", &json!({}), &[entry(&format!("f{i}"), "a", "r", "图片")], "")
+                .create(
+                    "organize",
+                    "r",
+                    &json!({}),
+                    &[entry(&format!("f{i}"), "a", "r", "图片")],
+                    "",
+                )
                 .unwrap();
         }
         let err = store
-            .create("organize", "r", &json!({}), &[entry("fx", "a", "r", "图片")], "")
+            .create(
+                "organize",
+                "r",
+                &json!({}),
+                &[entry("fx", "a", "r", "图片")],
+                "",
+            )
             .unwrap_err();
         assert_eq!(err.code, AgentError::Limit);
         assert_eq!(store.get(&first_id).unwrap()["status"], "executing");

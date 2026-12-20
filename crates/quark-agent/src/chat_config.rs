@@ -204,7 +204,10 @@ pub fn normalize_base_url(input: Option<&Value>) -> Result<String, AgentToolErro
         return Ok(String::new());
     }
     let (scheme, host, pathname) = split_url(&raw).ok_or_else(|| {
-        invalid("Base URL 不是合法网址", Some("示例：https://api.deepseek.com/v1"))
+        invalid(
+            "Base URL 不是合法网址",
+            Some("示例：https://api.deepseek.com/v1"),
+        )
     })?;
     if scheme != "https" && scheme != "http" {
         return Err(invalid("Base URL 只支持 http/https", None));
@@ -218,7 +221,10 @@ pub fn normalize_base_url(input: Option<&Value>) -> Result<String, AgentToolErro
     }
     // hostname 一律小写化（qck 的 `url.host` 小写化 hostname，保留端口）；
     // pathname 保留原始大小写。
-    Ok(format!("{scheme}://{}{pathname}", host.to_ascii_lowercase()))
+    Ok(format!(
+        "{scheme}://{}{pathname}",
+        host.to_ascii_lowercase()
+    ))
 }
 
 /// `maxRounds` 归一化：非有限或 <=0 → 默认 8；否则 clamp 1..=20 并向下取整。
@@ -339,8 +345,15 @@ impl ChatConfigManager {
     /// 校验失败时**不得写入半截配置**：先完成全部校验，再一次性落盘。
     pub fn update(&self, patch: &Value) -> Result<Value, AgentToolError> {
         if self.path.exists() {
-            let key=read_key(&self.key_path).map_err(|_|AgentToolError::new(AgentError::Internal,"对话密钥不可读或损坏，原文件已保留"))?;
-            decrypt_from_file(&key,&self.path).map_err(|_|AgentToolError::new(AgentError::Internal,"对话配置损坏，拒绝覆盖原文件；可显式清除配置后重设"))?;
+            let key = read_key(&self.key_path).map_err(|_| {
+                AgentToolError::new(AgentError::Internal, "对话密钥不可读或损坏，原文件已保留")
+            })?;
+            decrypt_from_file(&key, &self.path).map_err(|_| {
+                AgentToolError::new(
+                    AgentError::Internal,
+                    "对话配置损坏，拒绝覆盖原文件；可显式清除配置后重设",
+                )
+            })?;
         }
         let cur = self.read_raw();
         let str_of = |key: &str| to_str(cur.get(key), usize::MAX);
@@ -396,11 +409,15 @@ impl ChatConfigManager {
             ));
         }
         if !model.is_empty() && base_url.is_empty() {
-            return Err(invalid("请填写 Base URL", Some("示例：https://api.deepseek.com/v1")));
+            return Err(invalid(
+                "请填写 Base URL",
+                Some("示例：https://api.deepseek.com/v1"),
+            ));
         }
 
-        let key = load_or_create_key(&self.key_path)
-            .map_err(|e| AgentToolError::new(AgentError::Internal, format!("无法写入对话配置：{e}")))?;
+        let key = load_or_create_key(&self.key_path).map_err(|e| {
+            AgentToolError::new(AgentError::Internal, format!("无法写入对话配置：{e}"))
+        })?;
         let payload = json!({
             "v": 2,
             "data": {
@@ -413,14 +430,24 @@ impl ChatConfigManager {
                 "temperature": temperature,
             }
         });
-        encrypt_to_file(&key, &self.path, &payload)
-            .map_err(|e| AgentToolError::new(AgentError::Internal, format!("无法写入对话配置：{e}")))?;
+        encrypt_to_file(&key, &self.path, &payload).map_err(|e| {
+            AgentToolError::new(AgentError::Internal, format!("无法写入对话配置：{e}"))
+        })?;
         Ok(self.snapshot())
     }
 
     /// 清除对话配置：删除加密文件；Key 随之消失（qck `clear`）。
-    pub fn clear(&self) -> Result<Value,AgentToolError> {
-        match std::fs::remove_file(&self.path){Ok(())=>{},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(AgentToolError::new(AgentError::Internal,format!("无法清除对话配置：{e}")))}
+    pub fn clear(&self) -> Result<Value, AgentToolError> {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(AgentToolError::new(
+                    AgentError::Internal,
+                    format!("无法清除对话配置：{e}"),
+                ))
+            }
+        }
         Ok(self.snapshot())
     }
 }
@@ -530,7 +557,9 @@ mod tests {
         assert_eq!(cfg.api_key, "sk-keep");
         // 合并后只剩半个配置 → 拒绝（先清空，保证不是靠已有字段"补齐"通过）
         mgr.clear().unwrap();
-        let err = mgr.update(&json!({ "baseUrl": "https://other.example.com/v1" })).unwrap_err();
+        let err = mgr
+            .update(&json!({ "baseUrl": "https://other.example.com/v1" }))
+            .unwrap_err();
         assert_eq!(err.code, AgentError::InvalidArg);
         assert_eq!(err.message, "请填写模型名称");
         let err = mgr.update(&json!({ "model": "solo" })).unwrap_err();
@@ -568,7 +597,11 @@ mod tests {
             "https://api.example.com/v1"
         );
         // 远程明文 http 拒绝并给出可操作提示
-        for bad in ["http://api.deepseek.com/v1", "http://10.0.0.5:8080", "http://localhost.evil.com/v1"] {
+        for bad in [
+            "http://api.deepseek.com/v1",
+            "http://10.0.0.5:8080",
+            "http://localhost.evil.com/v1",
+        ] {
             let err = normalize_base_url(Some(&json!(bad))).unwrap_err();
             assert_eq!(err.code, AgentError::InvalidArg, "{bad}");
             assert!(err.hint.is_some());
@@ -579,7 +612,13 @@ mod tests {
             assert_eq!(err.code, AgentError::InvalidArg, "{bad}");
         }
         // 非法形态拒绝
-        for bad in ["", "not a url", "https://", "https:///x", "https://user:pass@host/v1"] {
+        for bad in [
+            "",
+            "not a url",
+            "https://",
+            "https:///x",
+            "https://user:pass@host/v1",
+        ] {
             let r = normalize_base_url(Some(&json!(bad)));
             if bad.is_empty() {
                 assert_eq!(r.unwrap(), "");
@@ -631,10 +670,15 @@ mod tests {
     }
     #[test]
     fn invalid_existing_chat_config_is_preserved_until_explicit_clear() {
-        let dir=tempfile::tempdir().unwrap();let manager=ChatConfigManager::open(dir.path()).unwrap();
-        manager.update(&json!({"baseUrl":"https://example.test/v1","model":"m","apiKey":"test-only"})).unwrap();
-        std::fs::write(manager.config_path(),b"damaged").unwrap();assert!(manager.update(&json!({"model":"other"})).is_err());
-        assert_eq!(std::fs::read(manager.config_path()).unwrap(),b"damaged");manager.clear().unwrap();assert!(!manager.config_path().exists());
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ChatConfigManager::open(dir.path()).unwrap();
+        manager
+            .update(&json!({"baseUrl":"https://example.test/v1","model":"m","apiKey":"test-only"}))
+            .unwrap();
+        std::fs::write(manager.config_path(), b"damaged").unwrap();
+        assert!(manager.update(&json!({"model":"other"})).is_err());
+        assert_eq!(std::fs::read(manager.config_path()).unwrap(), b"damaged");
+        manager.clear().unwrap();
+        assert!(!manager.config_path().exists());
     }
-
 }

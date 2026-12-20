@@ -76,17 +76,17 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           $ErrorActionPreference = 'Stop'
-          npx tauri build --bundles nsis -- --locked
+          npx tauri build --target x86_64-pc-windows-msvc --bundles nsis -- --locked
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $outDir = Join-Path $PWD "windows-packages"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-          $nsisFiles = Get-ChildItem -Path "target/release/bundle/nsis" -Filter "*-setup.exe"
+          $nsisFiles = Get-ChildItem -Path "target/x86_64-pc-windows-msvc/release/bundle/nsis" -Filter "*-setup.exe"
           if ($nsisFiles.Count -ne 1) { throw "Expected 1 NSIS setup exe, found $($nsisFiles.Count)" }
           $setupDest = Join-Path $outDir "QuarkDriveLite-$version-Windows-x64-Setup.exe"
           Copy-Item $nsisFiles[0].FullName $setupDest -Force
 
-          $exePath = Join-Path $PWD "target/release/quark-drive-lite-tauri.exe"
+          $exePath = Join-Path $PWD "target/x86_64-pc-windows-msvc/release/quark-drive-lite-tauri.exe"
           if (-not (Test-Path $exePath)) { throw "Missing release exe at $exePath" }
           $portableStage = Join-Path $env:TEMP "qdl-portable-$version"
           if (Test-Path $portableStage) { Remove-Item $portableStage -Recurse -Force }
@@ -94,6 +94,7 @@ jobs:
           $stageInner = Join-Path $portableStage $folderName
           New-Item -ItemType Directory -Force -Path $stageInner | Out-Null
           Copy-Item $exePath (Join-Path $stageInner "夸克网盘极简版.exe") -Force
+          node scripts/copy-release-licenses.mjs $stageInner
           @"
           夸克网盘 · 极简版 v$version（Windows x64 便携版）
           ==========================================
@@ -104,6 +105,7 @@ jobs:
 
           $zipDest = Join-Path $outDir "QuarkDriveLite-$version-Windows-x64-Portable.zip"
           python -c "import zipfile, pathlib, sys; root=pathlib.Path(sys.argv[1]); out=pathlib.Path(sys.argv[2]); zf=zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED); [zf.write(p, p.relative_to(root).as_posix()) for p in sorted(root.rglob('*')) if p.is_file()]; zf.close()" $portableStage $zipDest
+          python -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); names=z.namelist(); required=['licenses/AGPL-3.0-only.txt','licenses/LICENSING.md','licenses/THIRD_PARTY_LICENSES.md','licenses/libquarkpan/LICENSE']; assert z.testzip() is None and len(names)==6 and all(any(n.endswith(p) for n in names) for p in required)" $zipDest
 
           $sums = @()
           foreach ($f in @($setupDest, $zipDest)) {
@@ -178,11 +180,28 @@ jobs:
           package=$(dpkg-deb -f "$deb_asset" Package)
           desktop=$(dpkg -L "$package" | awk '/[.]desktop$/')
           desktop-file-validate "$desktop"
+          for license in \
+            licenses/AGPL-3.0-only.txt \
+            licenses/LICENSING.md \
+            licenses/THIRD_PARTY_LICENSES.md \
+            licenses/libquarkpan/LICENSE; do
+            dpkg -L "$package" | grep -F "/$license" >/dev/null
+          done
           dbus-run-session -- xvfb-run -a bash scripts/linux-package-smoke.sh /usr/bin/quark-drive-lite-tauri linux-qa/deb.png
           sudo apt-get remove -y "$package"
           test ! -e /usr/bin/quark-drive-lite-tauri
           test ! -e "$desktop"
 
+          appimage_qa=$(mktemp -d)
+          (cd "$appimage_qa" && "$appimage_asset" --appimage-extract >/dev/null)
+          for license in \
+            licenses/AGPL-3.0-only.txt \
+            licenses/LICENSING.md \
+            licenses/THIRD_PARTY_LICENSES.md \
+            licenses/libquarkpan/LICENSE; do
+            test -n "$(find "$appimage_qa/squashfs-root" -type f -path "*/$license" -size +0c -print -quit)"
+          done
+          rm -rf "$appimage_qa"
           dbus-run-session -- xvfb-run -a bash scripts/linux-package-smoke.sh "$appimage_asset" linux-qa/appimage.png
           (cd linux-packages && sha256sum -- ./*.AppImage ./*.deb > SHA256SUMS-Linux.txt)
       - name: Save Linux packages
@@ -235,12 +254,26 @@ jobs:
           staged_app="$smoke_dir/staging/$app"
           ditto --norsrc --noextattr --noqtn "target/release/bundle/macos/$source_app" "$staged_app"
           codesign --verify --deep --strict "$staged_app"
+          for license in \
+            licenses/AGPL-3.0-only.txt \
+            licenses/LICENSING.md \
+            licenses/THIRD_PARTY_LICENSES.md \
+            licenses/libquarkpan/LICENSE; do
+            test -s "$staged_app/Contents/Resources/$license"
+          done
           ditto -c -k --norsrc --noextattr --keepParent "$staged_app" "$archive"
           unzip -t "$archive"
           install_dir="$smoke_dir/安装 测试"
           ditto -x -k "$archive" "$install_dir"
           installed_app="$install_dir/$app"
           codesign --verify --deep --strict "$installed_app"
+          for license in \
+            licenses/AGPL-3.0-only.txt \
+            licenses/LICENSING.md \
+            licenses/THIRD_PARTY_LICENSES.md \
+            licenses/libquarkpan/LICENSE; do
+            test -s "$installed_app/Contents/Resources/$license"
+          done
           plist="$installed_app/Contents/Info.plist"
           executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$plist")
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$plist")" = "$version"

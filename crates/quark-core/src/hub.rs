@@ -63,10 +63,16 @@ impl VerifiedUpdate {
         &self.path
     }
     pub async fn verify(&self) -> Result<()> {
-        Err(Error::new("UNAVAILABLE", "当前纯开源构建未内置在线更新通道"))
+        Err(Error::new(
+            "UNAVAILABLE",
+            "当前纯开源构建未内置在线更新通道",
+        ))
     }
     pub async fn copy_verified_to(&self, _output: std::fs::File) -> Result<()> {
-        Err(Error::new("UNAVAILABLE", "当前纯开源构建未内置在线更新通道"))
+        Err(Error::new(
+            "UNAVAILABLE",
+            "当前纯开源构建未内置在线更新通道",
+        ))
     }
 }
 
@@ -110,7 +116,11 @@ impl HubClient {
         })
     }
 
-    pub fn new_for_surface(core: Core, config: HubConfig, _surface: crate::diagnostics::Surface) -> Result<Self> {
+    pub fn new_for_surface(
+        core: Core,
+        config: HubConfig,
+        _surface: crate::diagnostics::Surface,
+    ) -> Result<Self> {
         Self::new(core, config)
     }
 
@@ -182,8 +192,19 @@ impl HubClient {
         Ok(json!({ "ok": true, "flushed": 0 }))
     }
 
-    pub fn observe_call(&self, method: &str, background: bool, ms: u64, error: bool, canceled: bool) {
-        self.inner.calls.lock().unwrap().observe(method, background, ms, error, canceled);
+    pub fn observe_call(
+        &self,
+        method: &str,
+        background: bool,
+        ms: u64,
+        error: bool,
+        canceled: bool,
+    ) {
+        self.inner
+            .calls
+            .lock()
+            .unwrap()
+            .observe(method, background, ms, error, canceled);
     }
     pub fn call_summary(&self) -> Vec<Value> {
         self.inner.calls.lock().unwrap().snapshot()
@@ -218,16 +239,27 @@ impl HubClient {
         Ok(self.config_info(app_version))
     }
 
-    pub fn set_opt_in(&self, _opt_in: bool, _include_telemetry: bool, app_version: &str) -> Result<Value> {
+    pub fn set_opt_in(
+        &self,
+        _opt_in: bool,
+        _include_telemetry: bool,
+        app_version: &str,
+    ) -> Result<Value> {
         Ok(self.config_info(app_version))
     }
 
     pub async fn check_update(&self, _app_version: &str) -> Result<Value> {
-        Err(Error::new("UNAVAILABLE", "当前为纯本地公开源码构建（AGPL-3.0-only），请前往 GitHub Releases 获取更新"))
+        Err(Error::new(
+            "UNAVAILABLE",
+            "当前为纯本地公开源码构建（AGPL-3.0-only），请前往 GitHub Releases 获取更新",
+        ))
     }
 
     pub async fn apply_ui_hotfix(&self, _app_version: &str) -> Result<Value> {
-        Err(Error::new("UNAVAILABLE", "当前为纯本地公开源码构建（AGPL-3.0-only）"))
+        Err(Error::new(
+            "UNAVAILABLE",
+            "当前为纯本地公开源码构建（AGPL-3.0-only）",
+        ))
     }
 
     pub fn runtime_status(&self, app_version: &str) -> Value {
@@ -248,11 +280,20 @@ impl HubClient {
     where
         F: FnMut(Value) + Send,
     {
-        Err(Error::new("UNAVAILABLE", "当前为纯本地公开源码构建（AGPL-3.0-only），请前往 GitHub Releases 下载安装包"))
+        Err(Error::new(
+            "UNAVAILABLE",
+            "当前为纯本地公开源码构建（AGPL-3.0-only），请前往 GitHub Releases 下载安装包",
+        ))
     }
 
-    pub fn verified_update_for_install(&self, _requested_path: Option<&str>) -> Result<VerifiedUpdate> {
-        Err(Error::new("UNAVAILABLE", "当前为纯本地公开源码构建（AGPL-3.0-only）"))
+    pub fn verified_update_for_install(
+        &self,
+        _requested_path: Option<&str>,
+    ) -> Result<VerifiedUpdate> {
+        Err(Error::new(
+            "UNAVAILABLE",
+            "当前为纯本地公开源码构建（AGPL-3.0-only）",
+        ))
     }
 
     pub async fn send_telemetry(&self, _app_version: &str, _input: Value) -> Result<Value> {
@@ -260,7 +301,10 @@ impl HubClient {
     }
 
     pub async fn submit_feedback(&self, _app_version: &str, _input: Value) -> Result<Value> {
-        Err(Error::new("UNAVAILABLE", "当前为纯本地公开源码构建（AGPL-3.0-only），请前往 GitHub Issues 反馈"))
+        Err(Error::new(
+            "UNAVAILABLE",
+            "当前为纯本地公开源码构建（AGPL-3.0-only），请前往 GitHub Issues 反馈",
+        ))
     }
 
     pub async fn list_feedback(&self) -> Result<Value> {
@@ -272,7 +316,10 @@ impl HubClient {
     }
 
     pub async fn reply_feedback(&self, _input: Value) -> Result<Value> {
-        Err(Error::new("UNAVAILABLE", "当前为纯本地公开源码构建（AGPL-3.0-only）"))
+        Err(Error::new(
+            "UNAVAILABLE",
+            "当前为纯本地公开源码构建（AGPL-3.0-only）",
+        ))
     }
 }
 

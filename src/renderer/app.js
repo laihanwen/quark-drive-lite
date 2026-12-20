@@ -19,17 +19,26 @@
   var TASK_POLL_MS = 600;
   var TASK_POLL_MAX = 40;       // 最多轮询 40 次（约 24s）
   var DIR_CACHE_TTL = 45000;    // 目录 SWR 内存缓存 45 秒
-  var DIR_CACHE_MAX = 30;       // 最多缓存 30 个目录
+  var DIR_CACHE_MAX = 20;       // 最多缓存 20 个目录
+  var DIR_CACHE_MAX_ITEMS = 6000; // 所有目录缓存合计最多 6000 条文件对象
+  var DIR_CACHE_MAX_ENTRY_ITEMS = 2000; // 超大目录不入内存缓存，避免单目录占满预算
   var AUTO_REFRESH_MS = 60000;  // 文件列表每 60 秒后台静默刷新
   var QUOTA_REFRESH_MS = 90000; // 账号状态与剩余空间每 90 秒（1~2 分钟）后台同步一次
   var BULK_REFRESH_MS = 15000;  // 传输任务 >= 10 个时按 15 秒节流刷新
   var HUB_POLL_MS = 15 * 60 * 1000; // 开启作者服务器后每 15 分钟静默检测更新与作者新回复
   var HUB_POLL_TICK_MS = 30 * 1000;
   var DEFAULT_SORT = 'file_type:asc,updated_at:desc';
+  var BACKGROUND_UI_KEY = 'qdl-background-ui-v1';
+  var DIRECTORY_SNAPSHOT_MAX_ITEMS = window.QDLSnapshotStore.maxItems;
 
   var STATUS_TEXT = {
     pending: '等待中', running: '进行中', paused: '已暂停',
     error: '失败', done: '已完成', canceled: '已取消'
+  };
+  var PHASE_TEXT = {
+    fetching: '获取下载地址', connecting: '连接服务器',
+    downloading: '下载中', retrying: '等待重试',
+    verifying: '校验文件', publishing: '发布文件'
   };
 
   var state = {
@@ -64,12 +73,12 @@
       askDownloadDir: false,
       uploadConcurrency: 3,
       downloadConcurrency: 2,
-      downloadParallel: 16,
-      downloadStrategy: 'auto',
-      downloadChannel: 'standard',
+      downloadSegments: 1,
+      releaseWebViewInBackground: false,
+      closeAction: 'ask',
       backgroundMetadataTimeoutSeconds: 6,
       uploadPartConcurrency: 4,
-      theme: 'light',
+      theme: 'system',
       aiBetaEnabled: false,
       serverOptIn: false,
       telemetryOptIn: false,
@@ -120,13 +129,11 @@
       shareParseOk: 0,
       shareParseErr: 0,
       shareSaveOk: 0,
-      shareDirectDlOk: 0,
       clipboardAutoDetect: 0
     },
     betaMetrics: {
       qrLoginAttempts: 0,
       qrLoginOk: 0,
-      channelSwitches: 0,
       couponChecks: 0,
       couponConsumes: 0
     },
@@ -156,6 +163,7 @@
   var dirDetailInflight = new Map(); // fid -> Promise
   var scrollPosMap = new Map();    // fid -> scrollTop
   var recentToasts = new Map();    // key -> timestamp (去重)
+  var noticeMap = new Map();       // key -> 非阻断通知
   var unsubs = [];
   var toastSeq = 0;
   var listSeq = 0;
@@ -166,14 +174,17 @@
   var lastRenderKey = '';
   var cachedRowHeight = 46;
   var listFrame = null;
-  var transferSeq = 0;
-  var transferRevision = null;
-  var transferCache = new Map();
-  var transferRefresh = null;
-  var transferRefreshAgain = false;
-  var transferSyncSupported = true;
+  var transferRuntime = {
+    seq: 0,
+    revision: null,
+    cache: new Map(),
+    refresh: null,
+    refreshAgain: false,
+    syncSupported: true,
+    page: 1
+  };
   var transferSelected = new Set();
-  var transferPage = 1;
+  var systemThemeMedia = null;
   var TRANSFER_PAGE_SIZE = 120;
   var prevTaskStatus = new Map();  // id -> previous status (驱动下载/上传完成自动刷新)
   var autoRefreshTimer = null;
@@ -187,6 +198,7 @@
   var profileRefresh = null;
   var quotaRefreshTicks = 0;
   var uploadQuotaTimer = null;
+  var backgroundMemoryTrimTimer = null;
   var uploadQuotaDue = false;
   var transferRefreshTimer = null;
   var transferRefreshLastAt = 0;
@@ -425,6 +437,10 @@
 
   function putCachedDir(fid, sortBy, data) {
     var key = dirCacheKey(fid, sortBy);
+    if (!Array.isArray(data.items) || data.items.length > DIR_CACHE_MAX_ENTRY_ITEMS) {
+      dirCache.delete(key);
+      return;
+    }
     if (dirCache.has(key)) dirCache.delete(key);
     while (dirCache.size >= DIR_CACHE_MAX) {
       var oldest = dirCache.keys().next().value;
@@ -437,6 +453,272 @@
       hasMore: data.hasMore,
       ts: Date.now()
     });
+    while (dirCache.size > 1) {
+      var totalItems = 0;
+      dirCache.forEach(function (entry) {
+        totalItems += Array.isArray(entry.items) ? entry.items.length : 0;
+      });
+      if (totalItems <= DIR_CACHE_MAX_ITEMS) break;
+      var oldest = dirCache.keys().next().value;
+      if (oldest === key) break;
+      dirCache.delete(oldest);
+    }
+  }
+
+  function trimInactiveCaches() {
+    var currentDirKey = dirCacheKey(state.fid, state.sortBy);
+    Array.from(dirCache.keys()).forEach(function (key) {
+      if (key !== currentDirKey) dirCache.delete(key);
+    });
+    var currentFid = String(state.fid);
+    Array.from(dirDetailCache.keys()).forEach(function (key) {
+      if (String(key) !== currentFid) dirDetailCache.delete(key);
+    });
+    Array.from(scrollPosMap.keys()).forEach(function (key) {
+      if (String(key) !== currentFid) scrollPosMap.delete(key);
+    });
+    rowPool.length = 0;
+    recentToasts.clear();
+  }
+
+  function scheduleBackgroundMemoryTrim() {
+    if (backgroundMemoryTrimTimer) clearTimeout(backgroundMemoryTrimTimer);
+    backgroundMemoryTrimTimer = setTimeout(function () {
+      backgroundMemoryTrimTimer = null;
+      if (document.hidden) trimInactiveCaches();
+    }, 30000);
+  }
+
+  function uiMemorySnapshot() {
+    var cachedDirItems = 0;
+    dirCache.forEach(function (entry) {
+      cachedDirItems += Array.isArray(entry.items) ? entry.items.length : 0;
+    });
+    var heapMb = null;
+    try {
+      if (performance && performance.memory && Number(performance.memory.usedJSHeapSize) > 0) {
+        heapMb = Math.round(performance.memory.usedJSHeapSize / 1048576);
+      }
+    } catch (_) {}
+    return {
+      heapMb: heapMb,
+      domNodes: document.getElementsByTagName('*').length,
+      dirCacheEntries: dirCache.size,
+      dirCacheItems: cachedDirItems,
+      detailCacheEntries: dirDetailCache.size
+    };
+  }
+
+  var restoredFromDirectorySnapshot = false;
+  var restoredSnapshotScroll = 0;
+  var backgroundReleasePreparedGeneration = 0;
+  var backgroundReleaseCancelledGeneration = 0;
+
+  function clearDirectorySnapshots() {
+    window.QDLSnapshotStore.clear(localStorage);
+    restoredSnapshotScroll = 0;
+    restoredFromDirectorySnapshot = false;
+  }
+
+  function saveDirectorySnapshot(releaseGeneration) {
+    try {
+      if (!state.account || !state.account.loggedIn || state.mode !== 'browse') return false;
+      var items = (state.items || []).slice(0, DIRECTORY_SNAPSHOT_MAX_ITEMS).map(function (item) {
+        return {
+          fid: String(item.fid || ''),
+          name: String(item.name || '').slice(0, 512),
+          dir: item.dir === true,
+          size: Number.isFinite(Number(item.size)) ? Number(item.size) : 0,
+          sizeKnown: item.sizeKnown !== false,
+          updatedAt: Number(item.updatedAt) || 0,
+          ext: String(item.ext || '').slice(0, 24),
+          category: Number(item.category) || 0
+        };
+      });
+      return window.QDLSnapshotStore.save(localStorage, state.account, state.fid || ROOT_FID, {
+        sortBy: state.sortBy,
+        filter: state.filter,
+        viewMode: state.viewMode,
+        total: state.total,
+        releaseGeneration: Math.max(0, Number(releaseGeneration) || 0),
+        hasMore: false,
+        selected: Array.from(state.selected || []).map(String).slice(0, 500),
+        scrollTop: el.listwrap ? Number(el.listwrap.scrollTop) || 0 : 0,
+        items: items
+      });
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function restoreDirectorySnapshot(fid, releaseGeneration) {
+    var saved = window.QDLSnapshotStore.find(localStorage, state.account, fid);
+    if (!saved || !Number.isFinite(Number(saved.releaseGeneration)) ||
+        Number(saved.releaseGeneration) !== Number(releaseGeneration)) return false;
+    var items = (Array.isArray(saved.items) ? saved.items : [])
+      .slice(0, DIRECTORY_SNAPSHOT_MAX_ITEMS)
+      .filter(function (item) { return item && item.fid != null && typeof item.name === 'string'; })
+      .map(function (item) {
+        return {
+          fid: String(item.fid),
+          name: item.name.slice(0, 512),
+          dir: item.dir === true,
+          size: Math.max(0, Number(item.size) || 0),
+          sizeKnown: item.sizeKnown !== false,
+          updatedAt: Number(item.updatedAt) || 0,
+          ext: String(item.ext || '').slice(0, 24),
+          category: Number(item.category) || 0
+        };
+      });
+    if (!items.length) return false;
+    state.items = items;
+    state.itemMap = Object.create(null);
+    items.forEach(function (item) { state.itemMap[item.fid] = item; });
+    state.page = 1;
+    state.total = Number.isFinite(Number(saved.total)) ? Number(saved.total) : items.length;
+    // A capped preview is display-only. Until live page 1 succeeds, paginating
+    // from snapshot rows could skip or duplicate entries.
+    state.hasMore = false;
+    state.loadedOnce = true;
+    if (typeof saved.sortBy === 'string' && saved.sortBy) state.sortBy = saved.sortBy;
+    if (typeof saved.filter === 'string') state.filter = saved.filter;
+    if (saved.viewMode === 'grid' || saved.viewMode === 'list') state.viewMode = saved.viewMode;
+    var present = new Set(items.map(function (item) { return item.fid; }));
+    state.selected = new Set((Array.isArray(saved.selected) ? saved.selected : [])
+      .map(String)
+      .filter(function (itemFid) { return present.has(itemFid); }));
+    restoredSnapshotScroll = Math.max(0, Number(saved.scrollTop) || 0);
+    restoredFromDirectorySnapshot = true;
+    return true;
+  }
+
+  function saveBackgroundUiState(releaseGeneration, hasDirectorySnapshot) {
+    try {
+      localStorage.setItem(BACKGROUND_UI_KEY, JSON.stringify({
+        releaseGeneration: Math.max(0, Number(releaseGeneration) || 0),
+        hasDirectorySnapshot: hasDirectorySnapshot === true,
+        accountId: state.account && state.account.userId ? String(state.account.userId) : '',
+        view: ['files', 'transfers', 'settings'].includes(state.view) ? state.view : 'files',
+        fid: String(state.fid || ROOT_FID),
+        name: state.mode === 'search' ? '' : String(
+          (state.crumbs && state.crumbs.length && state.crumbs[state.crumbs.length - 1].name) || ''
+        ),
+        crumbs: Array.isArray(state.crumbs) ? state.crumbs.slice(-20) : [],
+        mode: state.mode === 'search' ? 'browse' : state.mode,
+        sortBy: state.sortBy,
+        filter: state.filter,
+        viewMode: state.viewMode
+      }));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function restoreBackgroundUiState() {
+    try {
+      var raw = localStorage.getItem(BACKGROUND_UI_KEY);
+      if (!raw) return false;
+      var saved = JSON.parse(raw);
+      localStorage.removeItem(BACKGROUND_UI_KEY);
+      var accountId = state.account && state.account.userId ? String(state.account.userId) : '';
+      if (!saved || saved.accountId !== accountId || !saved.fid) return false;
+      var crumbs = Array.isArray(saved.crumbs) && saved.crumbs.length
+        ? saved.crumbs.filter(function (crumb) {
+          return crumb && crumb.fid != null && typeof crumb.name === 'string';
+        }).map(function (crumb) {
+          return { fid: String(crumb.fid), name: crumb.name };
+        })
+        : [{ fid: String(saved.fid), name: String(saved.name || '全部文件') }];
+      if (!crumbs.length || crumbs[crumbs.length - 1].fid !== String(saved.fid)) {
+        crumbs = [{ fid: ROOT_FID, name: '全部文件' }, { fid: String(saved.fid), name: String(saved.name || '当前目录') }];
+      }
+      state.fid = String(saved.fid);
+      state.crumbs = crumbs;
+      state.mode = 'browse';
+      state.keyword = '';
+      state.selected = new Set();
+      if (typeof saved.sortBy === 'string' && saved.sortBy) state.sortBy = saved.sortBy;
+      if (['all', 'dir', 'image', 'video', 'doc', 'audio', 'archive'].includes(saved.filter)) {
+        state.filter = saved.filter;
+      }
+      if (saved.viewMode === 'grid' || saved.viewMode === 'list') state.viewMode = saved.viewMode;
+      if (saved.hasDirectorySnapshot === true) {
+        restoreDirectorySnapshot(state.fid, saved.releaseGeneration);
+      }
+      state.history = [];
+      state.historyIndex = -1;
+      pushHistoryEntry({ mode: 'browse', fid: state.fid, name: crumbs[crumbs.length - 1].name, crumbs: cloneCrumbs(state.crumbs) });
+      state.view = ['files', 'transfers', 'settings'].includes(saved.view) ? saved.view : 'files';
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function prepareBackgroundRelease(releaseGeneration) {
+    var generation = Math.max(0, Number(releaseGeneration) || 0);
+    if (generation > 0 && backgroundReleaseCancelledGeneration >= generation) {
+      return false;
+    }
+    if (generation > 0) backgroundReleasePreparedGeneration = generation;
+    var prepared = false;
+    try {
+      disposeOptional('preview');
+      stopAutoRefreshLoop(true);
+      dirPrefetchQueue.length = 0;
+      if (backgroundMemoryTrimTimer) {
+        clearTimeout(backgroundMemoryTrimTimer);
+        backgroundMemoryTrimTimer = null;
+      }
+      trimInactiveCaches();
+    } catch (_) {}
+    try {
+      var snapshotSaved = saveDirectorySnapshot(generation);
+      prepared = saveBackgroundUiState(generation, snapshotSaved);
+    } catch (_) {
+      prepared = false;
+    }
+    if (generation > 0 && typeof API.app.backgroundReleaseReady === 'function') {
+      API.app.backgroundReleaseReady({ generation: generation, ok: prepared }).catch(function () {});
+    }
+    return prepared;
+  }
+
+  function cancelBackgroundRelease(releaseGeneration) {
+    var generation = Number(releaseGeneration);
+    var shouldResume = generation > 0
+      && generation >= backgroundReleasePreparedGeneration
+      && !document.hidden;
+    if (generation > 0) {
+      backgroundReleaseCancelledGeneration = Math.max(
+        backgroundReleaseCancelledGeneration,
+        generation
+      );
+    }
+    var clean = true;
+    try {
+      var raw = localStorage.getItem(BACKGROUND_UI_KEY);
+      if (raw) {
+        var saved = JSON.parse(raw);
+        if (!saved || !saved.releaseGeneration || Number(saved.releaseGeneration) === generation) {
+          localStorage.removeItem(BACKGROUND_UI_KEY);
+        }
+      }
+    } catch (_) {
+      clean = false;
+      try { localStorage.removeItem(BACKGROUND_UI_KEY); } catch (_) {}
+    }
+    if (generation >= backgroundReleasePreparedGeneration) {
+      backgroundReleasePreparedGeneration = 0;
+    }
+    if (shouldResume) {
+      startAutoRefreshLoop();
+      if (state.account && state.account.loggedIn && !state.account.expired) {
+        silentRefreshAccountAndQuota();
+      }
+    }
+    return clean;
   }
 
   function isArchiveItem(item) {
@@ -673,6 +955,9 @@
     if (code === 'SHARE_DIRECT_FORBIDDEN') {
       return '该分享限制免转存直接下载，请点击「保存到网盘…」后再下载';
     }
+    if (code === 'SHARE_DIRECT_UNSUPPORTED') {
+      return '分享直下已移除，请先保存到网盘后再下载';
+    }
     if (code === 'COMMIT_UNCERTAIN') {
       return '上次上传结果未确认，请先检查云盘目录是否已有该文件，再决定是否重新上传';
     }
@@ -734,7 +1019,124 @@
     return null;
   }
 
+  function isInlineBanner(key) {
+    return key === 'auth' || key === 'bridge' || key === 'folder-download-scan';
+  }
+
+  function removeNotice(key) {
+    if (!noticeMap.has(key)) return false;
+    noticeMap.delete(key);
+    renderNotifications();
+    return true;
+  }
+
+  function renderNotifications() {
+    if (!el.notifList) return;
+    var notices = Array.from(noticeMap.values()).reverse();
+    if (el.notifCount) {
+      el.notifCount.hidden = notices.length === 0;
+      el.notifCount.textContent = notices.length > 99 ? '99+' : String(notices.length);
+    }
+    if (el.btnNotifications) {
+      el.btnNotifications.setAttribute('aria-label', notices.length
+        ? ('通知中心，' + notices.length + ' 条通知') : '通知中心');
+      el.btnNotifications.title = notices.length ? ('通知中心 · ' + notices.length + ' 条') : '通知中心';
+    }
+    if (el.notifEmpty) el.notifEmpty.hidden = notices.length !== 0;
+    el.notifList.textContent = '';
+    notices.forEach(function (notice) {
+      var item = h('div', 'notice-item ' + notice.level);
+      item.setAttribute('data-banner', String(notice.key));
+      var iconWrap = h('span', 'notice-item-icon');
+      iconWrap.appendChild(icon(notice.level === 'error' ? 'error' : (notice.level === 'warn' ? 'warn' : 'info')));
+      item.appendChild(iconWrap);
+      var body = h('div', 'notice-item-body');
+      body.appendChild(h('div', 'notice-item-text', notice.text));
+      if (notice.actions.length) {
+        var actions = h('div', 'notice-item-actions');
+        notice.actions.forEach(function (action) {
+          var button = h('button', 'btn btn-sm ' + (action.primary ? 'btn-primary' : ''));
+          button.type = 'button';
+          button.textContent = action.label;
+          button.addEventListener('click', function () {
+            var handler = typeof action.onClick === 'function' ? action.onClick : action.run;
+            if (typeof handler === 'function') handler();
+            if (noticeMap.has(notice.key)) removeNotice(notice.key);
+            closeNotificationCenter();
+          });
+          actions.appendChild(button);
+        });
+        body.appendChild(actions);
+      }
+      item.appendChild(body);
+      var close = h('button', 'notice-item-close');
+      close.type = 'button';
+      close.title = '关闭通知';
+      close.setAttribute('aria-label', '关闭通知：' + String(notice.key));
+      close.appendChild(icon('close'));
+      close.addEventListener('click', function () { removeNotice(notice.key); });
+      item.appendChild(close);
+      el.notifList.appendChild(item);
+    });
+  }
+
+  function positionPopover(popover, trigger) {
+    if (!popover || !trigger) return;
+    var rect = trigger.getBoundingClientRect();
+    var width = Math.min(popover.offsetWidth || 360, window.innerWidth - 24);
+    var left = Math.max(12, Math.min(window.innerWidth - width - 12, rect.right - width));
+    var top = rect.bottom + 8;
+    var height = popover.offsetHeight || 0;
+    if (top + height > window.innerHeight - 12) top = Math.max(12, window.innerHeight - height - 12);
+    popover.style.left = left + 'px';
+    popover.style.top = top + 'px';
+  }
+
+  function focusPopoverControl(popover) {
+    if (!popover) return;
+    var target = popover.querySelector('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled])');
+    if (!target) {
+      popover.tabIndex = -1;
+      target = popover;
+    }
+    if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
+  }
+
+  function closeNotificationCenter(restoreFocus) {
+    if (!el.notifPopover || el.notifPopover.hidden) return;
+    el.notifPopover.hidden = true;
+    if (el.btnNotifications) {
+      el.btnNotifications.setAttribute('aria-expanded', 'false');
+      el.btnNotifications.classList.remove('active');
+      if (restoreFocus) el.btnNotifications.focus({ preventScroll: true });
+    }
+  }
+
+  function toggleNotificationCenter() {
+    if (!el.notifPopover || !el.btnNotifications) return;
+    closeAccountPopover();
+    var opening = el.notifPopover.hidden;
+    el.notifPopover.hidden = !opening;
+    el.btnNotifications.setAttribute('aria-expanded', opening ? 'true' : 'false');
+    el.btnNotifications.classList.toggle('active', opening);
+    if (opening) {
+      renderNotifications();
+      positionPopover(el.notifPopover, el.btnNotifications);
+      focusPopoverControl(el.notifPopover);
+    }
+  }
+
   function banner(key, level, text, actions) {
+    if (!isInlineBanner(key)) {
+      noticeMap.set(String(key), {
+        key: String(key),
+        level: level === 'error' ? 'error' : (level === 'warn' ? 'warn' : 'info'),
+        text: String(text),
+        actions: Array.isArray(actions) ? actions.slice() : []
+      });
+      renderNotifications();
+      return;
+    }
     var old = findBanner(key);
     if (old && old.parentNode) old.parentNode.removeChild(old);
     var node = h('div', 'banner banner-' + level);
@@ -759,6 +1161,7 @@
   }
 
   function clearBanner(key) {
+    if (removeNotice(String(key))) return;
     var old = findBanner(key);
     if (old && old.parentNode) old.parentNode.removeChild(old);
   }
@@ -857,7 +1260,7 @@
         statusEl.setAttribute('role', 'status');
         box.appendChild(svgWrap);
         box.appendChild(statusEl);
-        box.appendChild(h('div', 'qr-status-text', '网盘与快传共用这次登录。'));
+        box.appendChild(h('div', 'qr-status-text', '扫码后同时建立网盘访问与上传所需会话。'));
         ui.panel.appendChild(box);
 
         var foot = h('div', 'dlg-foot');
@@ -1029,6 +1432,14 @@
     return false;
   }
 
+  function clearInactiveCouponIfNeeded() {
+    if ((noticeMap.has('coupon') || findBanner('coupon'))
+        && !hasActiveLargeDownload(activeCouponTaskIds)) {
+      activeCouponTaskIds = null;
+      clearBanner('coupon');
+    }
+  }
+
   async function maybeOfferCouponBanner(maxSizeBytes, taskIds) {
     if (!maxSizeBytes || maxSizeBytes < 50 * 1024 * 1024) return;
     if (!API.has('coupon', 'check') || !API.has('coupon', 'consume')) return;
@@ -1086,14 +1497,6 @@
         }
       ]);
     } catch (_) {}
-  }
-
-  function renderFastChannelBanner() {
-    if (!el.transferFastBanner) return;
-    el.transferFastBanner.hidden = state.settings.downloadChannel !== 'fast' || needsLoginState();
-    if (!el.transferFastBanner.hidden && el.transferFastBannerText) {
-      el.transferFastBannerText.textContent = '快传优先 · 新下载会在「发给自己」留下记录。不可用时自动转普通下载。';
-    }
   }
 
   async function doLogout() {
@@ -1181,9 +1584,6 @@
     if (!s || typeof s !== 'object') return;
     var previous = state.account;
     state.account = s;
-    if (!s.loggedIn || s.expired || typeof s.fastSelected === 'boolean') {
-      state.settings.downloadChannel = s.loggedIn && !s.expired && s.fastSelected ? 'fast' : 'standard';
-    }
     if (s.expired || !s.loggedIn) stopAutoRefreshLoop(true);
     else if (!autoRefreshTimer && previous && (!previous.loggedIn || previous.expired)) startAutoRefreshLoop();
     var switched = !!(previous && previous.loggedIn && (
@@ -1192,6 +1592,7 @@
       (!s.userId && previous.nickname !== s.nickname) ||
       (s.sessionGeneration != null && previous.sessionGeneration != null && s.sessionGeneration !== previous.sessionGeneration)
     ));
+    if (switched || s.expired || !s.loggedIn) clearDirectorySnapshots();
     if (switched) {
       // Invalidate cache, history and in-flight pages on account changes.
       invalidateDirCache();
@@ -1292,20 +1693,115 @@
           : '当前未登录。'));
   }
 
+  function closeAccountPopover(restoreFocus) {
+    if (!el.accountPopover || el.accountPopover.hidden) return;
+    el.accountPopover.hidden = true;
+    var summary = $('account-summary');
+    if (summary) {
+      summary.setAttribute('aria-expanded', 'false');
+      if (restoreFocus) summary.focus({ preventScroll: true });
+    }
+  }
+
+  function renderAccountPopover() {
+    if (!el.accountPopover) return;
+    var a = state.account;
+    var q = state.quota;
+    var active = document.activeElement;
+    var focusedAction = active && el.accountPopover.contains(active) &&
+      active.getAttribute ? active.getAttribute('data-account-action') : '';
+    el.accountPopover.textContent = '';
+    if (!a || !a.loggedIn) return;
+    var head = h('div', 'account-pop-head');
+    var avatar = h('span', 'avatar');
+    if (a.avatar && /^data:image\//i.test(a.avatar)) {
+      var image = h('img');
+      image.src = a.avatar;
+      image.alt = '';
+      avatar.appendChild(image);
+    } else {
+      avatar.appendChild(h('span', 'avatar-text', (a.nickname || '用').trim().charAt(0) || '用'));
+    }
+    var identity = h('div', 'account-pop-identity');
+    identity.appendChild(h('strong', '', a.nickname || '已登录'));
+    identity.appendChild(h('span', '', a.memberLabel || '会员等级暂不可用'));
+    head.appendChild(avatar);
+    head.appendChild(identity);
+    el.accountPopover.appendChild(head);
+    if (q && q.total > 0) {
+      var quota = h('div', 'account-pop-quota');
+      var row = h('div', 'account-pop-quota-row');
+      row.appendChild(h('span', '', '已用 ' + fmtSize(Math.max(0, Number(q.used) || 0)) + ' / ' + fmtSize(q.total)));
+      row.appendChild(h('strong', '', '可用 ' + fmtSize(freeBytesOf(q))));
+      quota.appendChild(row);
+      var bar = h('div', 'quota-bar');
+      var fill = h('i');
+      var pct = Math.min(100, Math.max(0, (Number(q.used) || 0) / q.total * 100));
+      fill.style.width = (pct > 0 && pct < 0.6 ? 0.6 : pct) + '%';
+      bar.appendChild(fill);
+      quota.appendChild(bar);
+      el.accountPopover.appendChild(quota);
+    }
+    var actions = h('div', 'account-pop-actions');
+    var manage = h('button', 'btn btn-sm btn-primary', '外观与账号');
+    manage.type = 'button';
+    manage.dataset.accountAction = 'manage';
+    manage.addEventListener('click', function () {
+      closeAccountPopover();
+      setView('settings');
+      openSettingsSection('appearance');
+    });
+    var logout = h('button', 'btn btn-sm', '退出登录');
+    logout.type = 'button';
+    logout.dataset.accountAction = 'logout';
+    logout.addEventListener('click', function () {
+      closeAccountPopover();
+      doLogout();
+    });
+    actions.appendChild(manage);
+    actions.appendChild(logout);
+    el.accountPopover.appendChild(actions);
+    if (focusedAction) {
+      var nextFocus = el.accountPopover.querySelector(
+        '[data-account-action="' + focusedAction + '"]'
+      );
+      if (nextFocus && typeof nextFocus.focus === 'function') {
+        nextFocus.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  function toggleAccountPopover(trigger) {
+    if (!el.accountPopover || !trigger) return;
+    closeNotificationCenter();
+    var opening = el.accountPopover.hidden;
+    if (opening) renderAccountPopover();
+    el.accountPopover.hidden = !opening;
+    trigger.setAttribute('aria-expanded', opening ? 'true' : 'false');
+    if (opening) {
+      positionPopover(el.accountPopover, trigger);
+      focusPopoverControl(el.accountPopover);
+    }
+  }
+
   function renderAccount() {
+    var accountPopoverOpen = !!(el.accountPopover && !el.accountPopover.hidden);
     var ai = optionalViews.get('ai');
     if (ai && ai.view) ai.view.renderAgent();
     renderSidebarQuota();
     renderSettingsAccountHint();
     var box = el.account;
     box.textContent = '';
+    box.removeAttribute('title');
     var a = state.account;
 
     if (!API.injected) {
+      closeAccountPopover();
       box.appendChild(h('span', 'acct-hint', '未连接后端'));
       return;
     }
     if (!a || (!a.loggedIn && !a.expired)) {
+      closeAccountPopover();
       box.appendChild(h('span', 'acct-hint', a && a.expired ? '登录已失效' : '未登录'));
       var lb = h('button', 'btn btn-sm btn-primary');
       lb.type = 'button';
@@ -1315,6 +1811,7 @@
       return;
     }
     if (a.expired) {
+      closeAccountPopover();
       box.appendChild(h('span', 'acct-hint', '登录已失效'));
       var rb = h('button', 'btn btn-sm btn-primary');
       rb.type = 'button';
@@ -1335,8 +1832,6 @@
       var ch = (a.nickname || '用').trim().charAt(0) || '用';
       av.appendChild(h('span', 'avatar-text', ch));
     }
-    box.appendChild(av);
-
     var meta = h('div', 'acct-meta');
     meta.appendChild(h('div', 'acct-name', a.nickname || '已登录'));
     var sub = h('div', 'acct-sub');
@@ -1362,7 +1857,25 @@
       bar.appendChild(fill);
       meta.appendChild(bar);
     }
-    box.appendChild(meta);
+    var summary = h('button', 'account-summary');
+    summary.type = 'button';
+    summary.id = 'account-summary';
+    summary.setAttribute('aria-haspopup', 'dialog');
+    summary.setAttribute('aria-controls', 'account-popover');
+    summary.setAttribute('aria-expanded', accountPopoverOpen ? 'true' : 'false');
+    summary.setAttribute('aria-label', (a.nickname || '已登录') + '，打开账号信息');
+    summary.appendChild(av);
+    summary.appendChild(meta);
+    summary.addEventListener('click', function (event) {
+      event.stopPropagation();
+      toggleAccountPopover(summary);
+    });
+    box.appendChild(summary);
+    box.title = [
+      a.nickname || '已登录',
+      a.memberLabel || '会员等级暂不可用',
+      (q && q.total > 0) ? ('剩余可用 ' + fmtSize(freeBytesOf(q))) : ''
+    ].filter(Boolean).join(' · ');
 
     var out = h('button', 'btn btn-icon btn-ghost');
     out.type = 'button';
@@ -1371,6 +1884,10 @@
     out.appendChild(icon('logout'));
     out.addEventListener('click', doLogout);
     box.appendChild(out);
+    if (accountPopoverOpen) {
+      renderAccountPopover();
+      positionPopover(el.accountPopover, summary);
+    }
   }
 
   function clearUploadQuotaTimer() {
@@ -1456,480 +1973,21 @@
    * 自绘对话框
    * ================================================================== */
 
-  function closeOverlay(node) {
-    if (!node || !node.parentNode) return;
-    node.classList.add('overlay-out');
-    setTimeout(function () { if (node.parentNode) node.parentNode.removeChild(node); }, 140);
-  }
-
-  var overlayStack = [];
-
-  function openOverlay(build, signal) {
-    var prevFocus = document.activeElement;
-    var wrap = h('div', 'overlay');
-    var panel = h('div', 'dlg');
-    panel.setAttribute('role', 'dialog');
-    panel.setAttribute('aria-modal', 'true');
-    wrap.appendChild(panel);
-    Array.prototype.slice.call(el.overlayRoot.querySelectorAll('.overlay-out')).forEach(function (n) {
-      if (n.parentNode) n.parentNode.removeChild(n);
-    });
-    el.overlayRoot.appendChild(wrap);
-    requestAnimationFrame(function () { wrap.classList.add('overlay-in'); });
-    var closed = false;
-    var resolveFn = null;
-    var api = { wrap: wrap, panel: panel, close: close, setResolve: function (fn) { resolveFn = fn; } };
-    overlayStack.push(api);
-    function close(result) {
-      if (closed) return;
-      closed = true;
-      var sIdx = overlayStack.indexOf(api);
-      if (sIdx >= 0) overlayStack.splice(sIdx, 1);
-      document.removeEventListener('keydown', onKey, true);
-      if (signal) signal.removeEventListener('abort', abort);
-      closeOverlay(wrap);
-      if (prevFocus && typeof prevFocus.focus === 'function') {
-        try { prevFocus.focus(); } catch (_) {}
-      }
-      if (resolveFn) resolveFn(result);
-    }
-    function abort() { close(null); }
-    wrap.addEventListener('mousedown', function (e) {
-      if (e.target === wrap && overlayStack[overlayStack.length - 1] === api) api.close(null);
-    });
-    function onKey(e) {
-      if (overlayStack[overlayStack.length - 1] !== api) return;
-      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); api.close(null); return; }
-      if (e.key === 'Tab' && typeof panel.querySelectorAll === 'function') {
-        var all = Array.prototype.slice.call(
-          panel.querySelectorAll('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')
-        ).filter(function (n) { return !n.disabled && !n.hidden && n.offsetParent !== null; });
-        if (all.length > 1) {
-          var idx = all.indexOf(document.activeElement);
-          if (e.shiftKey && idx <= 0) { e.preventDefault(); all[all.length - 1].focus(); }
-          else if (!e.shiftKey && idx === all.length - 1) { e.preventDefault(); all[0].focus(); }
-        }
-      }
-    }
-    document.addEventListener('keydown', onKey, true);
-    try {
-      build(api);
-    } catch (err) {
-      close(null);
-      throw err;
-    }
-    if (signal) {
-      if (signal.aborted) abort();
-      else signal.addEventListener('abort', abort, { once: true });
-    }
-    var focusable = panel.querySelector('[data-autofocus="1"]') || panel.querySelector('input, textarea, select') || panel.querySelector('button');
-    if (focusable && typeof focusable.focus === 'function') {
-      setTimeout(function () {
-        if (closed || overlayStack[overlayStack.length - 1] !== api) return;
-        try { focusable.focus(); } catch (_) {}
-      }, 30);
-    }
-    return api;
-  }
-
-  /** 二次确认对话框。danger=true 时确认按钮为红色，且默认焦点停在「取消」防止误按 Enter 删除。 */
-  function confirmDialog(opts) {
-    var o = opts || {};
-    var pickerClosed = false;
-    return new Promise(function (resolve) {
-      var api = openOverlay(function (ui) {
-        ui.setResolve(function (v) { pickerClosed = true; resolve(v); });
-        ui.panel.classList.add('dlg-confirm');
-        var head = h('div', 'dlg-head');
-        head.appendChild(icon(o.danger ? 'warn' : 'info', 'dlg-ic' + (o.danger ? ' danger' : '')));
-        head.appendChild(h('h3', 'dlg-title', o.title || '请确认'));
-        ui.panel.appendChild(head);
-
-        var body = h('div', 'dlg-body');
-        body.appendChild(h('p', 'dlg-msg', o.message || ''));
-        if (o.detail) body.appendChild(h('p', 'dlg-detail', o.detail));
-        if (o.list && o.list.length) {
-          var ul = h('ul', 'dlg-list');
-          o.list.slice(0, 12).forEach(function (t) { ul.appendChild(h('li', null, t)); });
-          if (o.list.length > 12) ul.appendChild(h('li', 'muted', '…等共 ' + o.list.length + ' 项'));
-          body.appendChild(ul);
-        }
-        ui.panel.appendChild(body);
-
-        var foot = h('div', 'dlg-foot');
-        var cancel = h('button', 'btn');
-        cancel.type = 'button';
-        cancel.textContent = o.cancelText || '取消';
-        cancel.addEventListener('click', function () { ui.close(false); });
-        var ok = h('button', 'btn ' + (o.danger ? 'btn-danger' : 'btn-primary'));
-        ok.type = 'button';
-        ok.textContent = o.confirmText || '确定';
-        ok.addEventListener('click', function () { ui.close(true); });
-        foot.appendChild(cancel);
-        foot.appendChild(ok);
-        ui.panel.appendChild(foot);
-        if (o.danger) cancel.dataset.autofocus = '1';
-        else ok.dataset.autofocus = '1';
-      }, o.signal);
-      api.wrap.addEventListener('keydown', function (e) {
-        // 绝不拦截按钮自身的原生 Enter（否则危险操作焦点在「取消」时按 Enter 会误删！）
-        if (e.key === 'Enter' && !e.isComposing && !o.danger) {
-          var tag = (e.target && e.target.tagName) || '';
-          if (tag === 'BUTTON') return;
-          var ok = api.panel.querySelector('.dlg-foot .btn:last-child');
-          if (ok) ok.click();
-        }
-      });
-    });
-  }
-
-  /** 文本输入对话框（新建文件夹 / 重命名）。validate 返回错误文案或 null。 */
-  function promptDialog(opts) {
-    var o = opts || {};
-    var pickerClosed = false;
-    return new Promise(function (resolve) {
-      var api = openOverlay(function (ui) {
-        ui.setResolve(function (v) { pickerClosed = true; resolve(v); });
-        ui.panel.classList.add('dlg-prompt');
-        var head = h('div', 'dlg-head');
-        head.appendChild(icon(o.icon || 'rename', 'dlg-ic'));
-        head.appendChild(h('h3', 'dlg-title', o.title || '请输入'));
-        ui.panel.appendChild(head);
-
-        var body = h('div', 'dlg-body');
-        if (o.message) body.appendChild(h('p', 'dlg-msg', o.message));
-        var input = h('input', 'input dlg-input');
-        input.type = 'text';
-        input.value = o.value || '';
-        input.placeholder = o.placeholder || '';
-        input.spellcheck = false;
-        input.autocomplete = 'off';
-        body.appendChild(input);
-        var err = h('p', 'dlg-error');
-        err.hidden = true;
-        body.appendChild(err);
-        ui.panel.appendChild(body);
-
-        var foot = h('div', 'dlg-foot');
-        var cancel = h('button', 'btn');
-        cancel.type = 'button';
-        cancel.textContent = '取消';
-        cancel.addEventListener('click', function () { ui.close(null); });
-        var ok = h('button', 'btn btn-primary');
-        ok.type = 'button';
-        ok.textContent = o.confirmText || '确定';
-        ok.addEventListener('click', submit);
-        foot.appendChild(cancel);
-        foot.appendChild(ok);
-        ui.panel.appendChild(foot);
-
-        input.addEventListener('keydown', function (e) {
-          if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); submit(); }
-        });
-        input.addEventListener('input', function () { err.hidden = true; });
-
-        function submit() {
-          var v = input.value.trim();
-          if (!v) { err.textContent = '不能为空'; err.hidden = false; input.focus(); return; }
-          if (o.validate) {
-            var msg = o.validate(v);
-            if (msg) { err.textContent = msg; err.hidden = false; input.focus(); return; }
-          }
-          ui.close(v);
-        }
-        setTimeout(function () {
-          input.focus();
-          var dot = input.value.lastIndexOf('.');
-          if (dot > 0 && !o.selectAll) input.setSelectionRange(0, dot); else input.select();
-        }, 30);
-      });
-    });
-  }
-
-  /**
-   * 目录选择器：支持独立「上一级」按钮、面包屑、新建文件夹与键盘浏览，根目录 fid 恒为 '0'。
-   * 返回选中的目标目录 fid，取消返回 null。
-   */
-  function pickDirDialog(opts) {
-    var o = opts || {};
-    var cur = { fid: ROOT_FID, name: '全部文件' };
-    var crumbs = [{ fid: ROOT_FID, name: '全部文件' }];
-    var exclude = o.excludeFids || [];
-    var chosen = null;
-    var chosenName = '';
-    var listBox, crumbBox, confirmBtn, upBtn, mkdirBtn, hintEl, loadSeq = 0, loadingMore = false;
-
-    var pickerClosed = false;
-    return new Promise(function (resolve) {
-      var api = openOverlay(function (ui) {
-        ui.setResolve(function (v) { pickerClosed = true; resolve(v); });
-        ui.panel.classList.add('dlg-picker');
-
-        var head = h('div', 'dlg-head');
-        head.appendChild(icon('move', 'dlg-ic'));
-        head.appendChild(h('h3', 'dlg-title', o.title || '选择目标目录'));
-        ui.panel.appendChild(head);
-
-        var toolbar = h('div', 'picker-toolbar');
-        upBtn = h('button', 'btn btn-sm');
-        upBtn.type = 'button';
-        upBtn.title = '返回上一级（Alt+↑ / Backspace）';
-        upBtn.appendChild(icon('arrow-up'));
-        upBtn.appendChild(h('span', null, '上一级'));
-        upBtn.disabled = true;
-        upBtn.addEventListener('click', pickerGoUp);
-        toolbar.appendChild(upBtn);
-
-        crumbBox = h('div', 'picker-crumbs');
-        toolbar.appendChild(crumbBox);
-
-        mkdirBtn = h('button', 'btn btn-sm btn-ghost');
-        mkdirBtn.type = 'button';
-        mkdirBtn.title = '在此处新建文件夹';
-        mkdirBtn.appendChild(icon('folder-plus'));
-        mkdirBtn.appendChild(h('span', null, '新建'));
-        mkdirBtn.addEventListener('click', pickerMkdir);
-        toolbar.appendChild(mkdirBtn);
-        ui.panel.appendChild(toolbar);
-
-        listBox = h('div', 'picker-list');
-        var loading = h('div', 'picker-loading', '加载中…');
-        listBox.appendChild(loading);
-        ui.panel.appendChild(listBox);
-
-        hintEl = h('div', 'picker-hint', '目标目录：全部文件');
-        ui.panel.appendChild(hintEl);
-
-        var foot = h('div', 'dlg-foot');
-        var cancel = h('button', 'btn');
-        cancel.type = 'button';
-        cancel.textContent = '取消';
-        cancel.addEventListener('click', function () { ui.close(null); });
-        confirmBtn = h('button', 'btn btn-primary');
-        confirmBtn.type = 'button';
-        confirmBtn.textContent = o.confirmText || '移动到此处';
-        confirmBtn.addEventListener('click', function () {
-          ui.close(chosen === null ? cur.fid : chosen);
-        });
-        foot.appendChild(cancel);
-        foot.appendChild(confirmBtn);
-        ui.panel.appendChild(foot);
-
-        ui.wrap.addEventListener('keydown', function (e) {
-          var tag = (e.target && e.target.tagName) || '';
-          if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-          if ((e.altKey && e.key === 'ArrowUp') || (e.key === 'Backspace' && !e.ctrlKey && !e.metaKey)) {
-            e.preventDefault();
-            pickerGoUp();
-          }
-        });
-
-        loadDir(ROOT_FID);
-      }, o.signal);
-
-      function updateHint() {
-        if (!hintEl) return;
-        hintEl.textContent = chosen !== null
-          ? ('已选目标：' + (chosenName || cur.name))
-          : ('目标目录：' + cur.name);
-      }
-
-      function pickerGoUp() {
-        if (crumbs.length <= 1) return;
-        crumbs = crumbs.slice(0, crumbs.length - 1);
-        var target = crumbs[crumbs.length - 1];
-        cur = { fid: target.fid, name: target.name };
-        chosen = null;
-        chosenName = '';
-        loadDir(target.fid);
-      }
-
-      async function pickerMkdir() {
-        var writeAccount = state.account;
-        var name = await promptDialog({
-          title: '新建文件夹',
-          message: '将在「' + cur.name + '」下创建文件夹。',
-          placeholder: '请输入文件夹名称',
-          confirmText: '创建',
-          icon: 'folder-plus',
-          validate: validateName
-        });
-        if (name === null || !sameAccountSession(writeAccount)) return;
-        try {
-          var targetFid = cur.fid;
-          var accepted = await API.fs.mkdir({ _expectedSessionGeneration: writeAccount.sessionGeneration, pdirFid: targetFid, name: name });
-          if (!sameAccountSession(writeAccount)) return;
-          await waitAcceptedTask(accepted, writeAccount);
-          invalidateDirCache(targetFid);
-          toast('ok', '已创建「' + name + '」');
-          if (String(cur.fid) === String(targetFid)) {
-            var expectedFid = accepted && accepted.fid ? String(accepted.fid) : '';
-            loadDir(targetFid, 1, false, { expectedFid: expectedFid, expectedName: name });
-          }
-        } catch (err) {
-          reportError(err, '新建文件夹失败');
-        }
-      }
-
-      function renderPickerCrumbs() {
-        if (upBtn) upBtn.disabled = crumbs.length <= 1;
-        crumbBox.textContent = '';
-        crumbs.forEach(function (c, i) {
-          if (i > 0) crumbBox.appendChild(icon('chevron', 'crumb-sep'));
-          var b = h('button', 'crumb-item');
-          b.type = 'button';
-          b.textContent = c.name;
-          b.disabled = i === crumbs.length - 1;
-          b.addEventListener('click', function () {
-            crumbs = crumbs.slice(0, i + 1);
-            cur = { fid: c.fid, name: c.name };
-            chosen = null;
-            chosenName = '';
-            loadDir(c.fid);
-          });
-          crumbBox.appendChild(b);
-        });
-        crumbBox.scrollLeft = crumbBox.scrollWidth;
-        updateHint();
-      }
-
-      async function loadDir(fid, page, append, opts) {
-        if (append && loadingMore) return;
-        page = page || 1;
-        opts = opts || {};
-        var silent = !!(opts.silent && !append);
-        var seq = append ? loadSeq : ++loadSeq;
-        loadingMore = !!append;
-        var more = listBox.querySelector('.picker-more');
-        if (more && more.parentNode) more.parentNode.removeChild(more);
-        var indicator = null;
-        if (!silent) {
-          if (!append) listBox.textContent = '';
-          indicator = h('div', 'picker-loading', '加载中…');
-          listBox.appendChild(indicator);
-        }
-        renderPickerCrumbs();
-        try {
-          var res = await API.fs.list({ pdirFid: fid, page: page, size: 100, sort: 'file_type:asc,file_name:asc' });
-          if (pickerClosed || seq !== loadSeq) return;
-          if (seq !== loadSeq) return;
-          loadingMore = false;
-          var dirs = (res && res.list ? res.list : []).filter(function (it) { return it && it.dir; });
-          if (silent) {
-            listBox.textContent = '';
-          } else if (indicator && indicator.parentNode) {
-            indicator.parentNode.removeChild(indicator);
-          }
-          if (dirs.length) {
-            var oldEmpty = listBox.querySelector('.picker-empty');
-            if (oldEmpty && oldEmpty.parentNode) oldEmpty.parentNode.removeChild(oldEmpty);
-          }
-          if (!dirs.length && !append && !listBox.querySelector('.picker-row')) {
-            listBox.appendChild(h('div', 'picker-empty', '当前目录下没有子文件夹'));
-          } else {
-            dirs.forEach(function (d) {
-              var row = h('button', 'picker-row');
-              row.type = 'button';
-              row.dataset.fid = d.fid;
-              var disabled = exclude.indexOf(String(d.fid)) >= 0;
-              if (disabled) { row.disabled = true; row.title = '不能选择该项自身'; }
-              row.appendChild(icon('folder', 'picker-ic'));
-              var nameSpan = h('span', 'picker-name', d.name);
-              nameSpan.title = d.name;
-              row.appendChild(nameSpan);
-              var enter = h('span', 'picker-enter', '进入');
-              row.appendChild(enter);
-              row.addEventListener('click', function (e) {
-                if (e.target && e.target.classList && e.target.classList.contains('picker-enter')) return;
-                if (disabled) return;
-                if (chosen === d.fid) { chosen = null; chosenName = ''; }
-                else { chosen = d.fid; chosenName = d.name; }
-                Array.prototype.forEach.call(listBox.querySelectorAll('.picker-row'), function (r) {
-                  r.classList.toggle('selected', r.dataset.fid === chosen);
-                });
-                updateHint();
-              });
-              function enterSubdir() {
-                if (disabled) return;
-                crumbs = crumbs.concat([{ fid: d.fid, name: d.name }]);
-                cur = { fid: d.fid, name: d.name };
-                chosen = null;
-                chosenName = '';
-                loadDir(d.fid);
-              }
-              row.addEventListener('dblclick', enterSubdir);
-              enter.addEventListener('click', function (e) {
-                e.stopPropagation();
-                enterSubdir();
-              });
-              listBox.appendChild(row);
-            });
-          }
-          if (res && res.hasMore) {
-            var next = h('button', 'btn picker-more', '加载更多目录');
-            next.type = 'button';
-            next.addEventListener('click', function () { loadDir(fid, page + 1, true); });
-            listBox.appendChild(next);
-          }
-          if (!append && (opts.expectedFid || opts.expectedName)) {
-            var expectedFound = dirs.some(function (d) {
-              return (opts.expectedFid && String(d.fid) === opts.expectedFid)
-                || (opts.expectedName && d.name === opts.expectedName);
-            });
-            var delays = [650, 1400, 2600];
-            var retryIndex = opts._retryIndex || 0;
-            if (!expectedFound && retryIndex < delays.length) {
-              setTimeout(function () {
-                if (pickerClosed || !api || !api.wrap || !api.wrap.isConnected) return;
-                if (seq !== loadSeq || String(cur.fid) !== String(fid)) return;
-                invalidateDirCache(fid);
-                loadDir(fid, 1, false, {
-                  expectedFid: opts.expectedFid,
-                  expectedName: opts.expectedName,
-                  silent: true,
-                  _retryIndex: retryIndex + 1
-                });
-              }, delays[retryIndex]);
-            }
-          }
-        } catch (err) {
-          if (seq !== loadSeq) return;
-          loadingMore = false;
-          if (!silent) {
-            listBox.textContent = '';
-            var e2 = reportError(err, '读取目录失败');
-            listBox.appendChild(h('div', 'picker-empty', e2.message || '读取目录失败'));
-          }
-        }
-      }
-    });
-  }
-
-  /* ================================================================== *
-   * 右键菜单
-   * ================================================================== */
-
-  function closeCtx() { el.ctx.hidden = true; el.ctx.textContent = ''; }
-
-  function openCtx(x, y, entries) {
-    el.ctx.textContent = '';
-    entries.forEach(function (en) {
-      if (en.sep) { el.ctx.appendChild(h('div', 'ctx-sep')); return; }
-      var b = h('button', 'ctx-item' + (en.danger ? ' danger' : ''));
-      b.type = 'button';
-      b.appendChild(icon(en.icon || 'file'));
-      b.appendChild(h('span', null, en.label));
-      b.disabled = !!en.disabled;
-      b.addEventListener('click', function () { closeCtx(); en.run(); });
-      el.ctx.appendChild(b);
-    });
-    el.ctx.hidden = false;
-    var r = el.ctx.getBoundingClientRect();
-    var left = Math.min(x, window.innerWidth - r.width - 8);
-    var top = Math.min(y, window.innerHeight - r.height - 8);
-    el.ctx.style.left = Math.max(8, left) + 'px';
-    el.ctx.style.top = Math.max(8, top) + 'px';
-  }
+  var dialogComponents = window.QDLDialogComponents.create({
+    API: API, ROOT_FID: ROOT_FID, state: state, el: el, h: h, icon: icon,
+    validateName: validateName, sameAccountSession: sameAccountSession,
+    waitAcceptedTask: waitAcceptedTask, invalidateDirCache: invalidateDirCache,
+    toast: toast, reportError: reportError
+  });
+  var overlayStack = dialogComponents.overlayStack;
+  var closeOverlay = dialogComponents.closeOverlay;
+  var openOverlay = dialogComponents.openOverlay;
+  var confirmDialog = dialogComponents.confirmDialog;
+  var closeActionDialog = dialogComponents.closeActionDialog;
+  var promptDialog = dialogComponents.promptDialog;
+  var pickDirDialog = dialogComponents.pickDirDialog;
+  var closeCtx = dialogComponents.closeCtx;
+  var openCtx = dialogComponents.openCtx;
 
   /* ================================================================== *
    * 顶部栏：导航历史 / 返回上一级 / 面包屑 / 搜索 / 账号
@@ -2081,20 +2139,18 @@
     }
     var list = state.crumbs;
     box.classList.toggle('crumbs-deep', list.length >= 4);
-    // 深层目录（>= 4 级）常驻「全部文件 › ··· › 当前目录」，中间所有祖先收纳到「···」下拉菜单；
-    // 兼顾窄顶栏零遮挡与 Windows/Mac 鼠标用户一键直达任意层级
+    // 深层目录（>= 4 级）收敛为「··· › 当前目录」，祖先统一放入菜单。
+    // 把路径空间优先留给当前目录名，避免长名称只剩几十像素。
     if (list.length >= 4) {
-      box.appendChild(makeCrumbBtn(list[0], false, 'crumb-root'));
-      box.appendChild(icon('chevron', 'crumb-sep'));
       var hiddenCrumbs = [];
-      for (var k = 1; k <= list.length - 2; k++) {
+      for (var k = 0; k <= list.length - 2; k++) {
         hiddenCrumbs.push({ depth: k, crumb: list[k] });
       }
       var ell = h('button', 'crumb-ellipsis', '···');
       ell.type = 'button';
       ell.setAttribute('aria-haspopup', 'menu');
       ell.setAttribute('aria-expanded', 'false');
-      ell.setAttribute('aria-label', '展开已折叠的上级目录');
+      ell.setAttribute('aria-label', '展开全部上级目录');
       ell.title = '点击展开全部上级路径：' + hiddenCrumbs.map(function (x) { return x.crumb.name; }).join(' › ');
       ell.addEventListener('click', function (e) {
         e.stopPropagation();
@@ -2653,6 +2709,7 @@
       }
       updateSelectAll();
       loadOk = true;
+      clearBanner('directory-snapshot');
       return true;
     } catch (err) {
       if (seq !== listSeq) return false;
@@ -2697,7 +2754,24 @@
     var savedScroll = el.listwrap ? el.listwrap.scrollTop : 0;
     pendingFilesRefresh = false;
     invalidateDirCache(state.fid);
-    loadPage({ reset: true, silent: true, preserveSelection: true, restoreScroll: savedScroll });
+    var refresh = loadPage({
+      reset: true,
+      silent: true,
+      preserveSelection: true,
+      restoreScroll: savedScroll
+    });
+    if (!refresh || typeof refresh.then !== 'function') return refresh;
+    return refresh.then(function (ok) {
+      if (ok) clearBanner('directory-snapshot');
+      else if (noticeMap.has('directory-snapshot')) {
+        banner(
+          'directory-snapshot',
+          'warn',
+          '当前显示的是上次目录快照，后台校验失败，内容可能已过期。'
+        );
+      }
+      return ok;
+    });
   }
 
   function startAutoRefreshLoop() {
@@ -3178,7 +3252,60 @@
     // Totals are already in the always-visible status bar.
   }
 
-  function renderStatusBar(knownBytes) {
+  function selectionSizeSummary(visibleOnly) {
+    var summary = {
+      count: 0,
+      knownCount: 0,
+      unknownCount: 0,
+      pendingCount: 0,
+      approximate: false,
+      totalBytes: 0
+    };
+    state.selected.forEach(function (fid) {
+      var it = state.itemMap[fid];
+      if (!it || (visibleOnly && !matchesFilter(it))) return;
+      summary.count += 1;
+      if (it.dir) {
+        var cached = dirDetailCache.get(String(it.fid));
+        if (cached && Number.isFinite(cached.size) && cached.size >= 0) {
+          summary.knownCount += 1;
+          summary.totalBytes += Number(cached.size);
+          if (cached.finished === false && cached.failed !== true) summary.pendingCount += 1;
+          if (cached.failed === true) summary.approximate = true;
+        } else {
+          summary.unknownCount += 1;
+        }
+        return;
+      }
+      if (it.sizeKnown !== false && Number.isFinite(Number(it.size)) && Number(it.size) >= 0) {
+        summary.knownCount += 1;
+        summary.totalBytes += Number(it.size);
+      } else {
+        summary.unknownCount += 1;
+      }
+    });
+    return summary;
+  }
+
+  function selectionSizeLabel(count, summary) {
+    var text = '已选 ' + count + ' 项';
+    if (summary.knownCount > 0) {
+      text += ' · ' + (summary.approximate ? '约 ' : '') + fmtSize(summary.totalBytes);
+    } else if (summary.unknownCount > 0) {
+      text += ' · 大小未知';
+    }
+    if (summary.knownCount > 0 && summary.unknownCount > 0) {
+      text += '，' + summary.unknownCount + ' 项大小未知';
+    }
+    if (summary.pendingCount > 0) {
+      text += '，' + summary.pendingCount + ' 个文件夹仍在统计';
+    } else if (summary.approximate) {
+      text += '（部分为上次统计）';
+    }
+    return text;
+  }
+
+  function renderStatusBar(selectionSummary) {
     if (!el.statusbarSummary) return;
     if (!API.injected) {
       el.statusbarSummary.textContent = '未连接客户端后端';
@@ -3203,12 +3330,8 @@
       parts.push('当前显示 ' + visible.length + ' 项（' + dirs + ' 文件夹 · ' + files + ' 文件）');
     }
     if (state.selected.size > 0) {
-      var selBytes = knownBytes || 0;
-      if (knownBytes === undefined) state.selected.forEach(function (fid) {
-        var it = state.itemMap[fid];
-        if (it && !it.dir && it.size > 0) selBytes += Number(it.size) || 0;
-      });
-      parts.push('已选 ' + state.selected.size + ' 项' + (selBytes > 0 ? ' · ' + fmtSize(selBytes) : ''));
+      var summary = selectionSummary || selectionSizeSummary(false);
+      parts.push(selectionSizeLabel(summary.count || state.selected.size, summary));
     }
     el.statusbarSummary.textContent = parts.join('  |  ');
   }
@@ -3219,7 +3342,6 @@
     var loaded = items.length;
     var visibleSelCount = 0;
     var totalSelCount = 0;
-    var selBytes = 0;
     var singleSelectedItem = null;
     state.selected.forEach(function (fid) {
       var it = state.itemMap[fid];
@@ -3227,7 +3349,6 @@
         totalSelCount += 1;
         visibleSelCount += 1;
         singleSelectedItem = it;
-        if (!it.dir && it.size > 0) selBytes += Number(it.size) || 0;
       }
     });
     box.checked = loaded > 0 && visibleSelCount >= loaded;
@@ -3244,8 +3365,7 @@
 
     if (el.fileCard) el.fileCard.classList.toggle('has-selection', totalSelCount > 0);
     if (totalSelCount > 0) {
-      el.bulkCount.textContent = '已选 ' + totalSelCount + ' 项'
-        + (selBytes > 0 ? ' · ' + fmtSize(selBytes) : '');
+      el.bulkCount.textContent = selectionSizeLabel(totalSelCount, selectionSizeSummary(true));
       var shouldDefer = deferBulkDockOnce && el.bulkbar.hidden;
       deferBulkDockOnce = false;
       if (shouldDefer) {
@@ -3267,7 +3387,7 @@
       el.bulkbar.classList.remove('bulk-dock-delay');
       el.bulkbar.hidden = true;
     }
-    renderStatusBar(selBytes);
+    renderStatusBar(selectionSizeSummary(false));
     if (state.inspectorOpen) renderInspector();
   }
 
@@ -3410,6 +3530,7 @@
         var row = rowMap.get(key);
         var it = findItem(key);
         if (row && it) updateRow(row, it);
+        if (state.selected.has(key)) updateSelectAll();
         if (state.inspectorOpen && state.inspectorFid === key && it) {
           renderInspector(it);
         }
@@ -3421,6 +3542,7 @@
           var failedItem = findItem(key);
           var failedRow = rowMap.get(key);
           if (failedItem && failedRow) updateRow(failedRow, failedItem);
+          if (state.selected.has(key)) updateSelectAll();
           if (failedItem && state.inspectorOpen && state.inspectorFid === key) renderInspector(failedItem);
         }
         return null;
@@ -4864,7 +4986,6 @@
         if (!sameAccountSession(account)) break;
         var payload = { fids: [], localDir: dir, names: [], sizes: [] };
         if (account.sessionGeneration != null) payload._expectedSessionGeneration = account.sessionGeneration;
-        if (state.settings.downloadChannel === 'fast') payload.sendToSelf = true;
         var relDirs = [];
         var estimatedBytes = 0;
         do {
@@ -5286,800 +5407,38 @@
    * 传输列表
    * ================================================================== */
 
-  function canRemoveTransfer(task) {
-    return ['paused', 'error', 'canceled', 'done'].includes(task.status);
-  }
-
-  function transferActions(t) {
-    var acts = [];
-    if (t.status === 'running' || t.status === 'pending') {
-      acts.push({ key: 'pause', title: '暂停', icon: 'pause' });
-      acts.push({ key: 'cancel', title: '取消', icon: 'cancel', danger: true });
-    } else if (t.status === 'paused') {
-      acts.push({ key: 'resume', title: '继续', icon: 'resume' });
-      acts.push({ key: 'cancel', title: '取消', icon: 'cancel', danger: true });
-    } else if (t.status === 'error') {
-      if (t.errorCode === 'SHARE_DIRECT_FORBIDDEN') {
-        if (shareTaskOrigin.has(String(t.id)) || t.sharePwdId) {
-          acts.push({ key: 'saveShare', title: '转存到网盘…', icon: 'folder-plus' });
-        }
-      } else {
-        acts.push({ key: 'retry', title: '重试', icon: 'retry' });
-      }
-      acts.push({ key: 'cancel', title: '取消', icon: 'cancel', danger: true });
-    } else if (t.status === 'canceled') {
-      acts.push({ key: 'retry', title: '重试', icon: 'retry' });
-    } else if (isWebRuntime()) {
-      if (t.kind === 'download' && t.webDownloadable !== false) {
-        acts.push({ key: 'open', title: '保存到本机', icon: 'download' });
-      } else if (t.kind === 'upload' && t.pdirFid) {
-        acts.push({ key: 'locateCloud', title: '在网盘中查看', icon: 'folder-open' });
-      }
-    } else {
-      acts.push({ key: 'open', title: '打开所在文件夹', icon: 'folder-open' });
-    }
-    if (t.status === 'done' || t.status === 'canceled' || t.status === 'error') {
-      acts.push({ key: 'clear', title: '清除记录', icon: 'close' });
-    }
-    return acts;
-  }
-
-  function transferSubdirHint(t) {
-    if (!t || t.kind !== 'download' || !t.localDir) return '';
-    var base = String(state.settings.downloadDir || '').replace(/[\\/]+$/, '');
-    var dir = String(t.localDir).replace(/[\\/]+$/, '');
-    if (!base || dir.length <= base.length) return '';
-    if (dir.slice(0, base.length) !== base) return '';
-    var rest = dir.slice(base.length);
-    if (rest[0] !== '/' && rest[0] !== '\\') return '';
-    return rest.slice(1).replace(/\\/g, '/');
-  }
-
-  var FAST_FALLBACK_LABELS = {
-    cdn_412: '快传节点限流',
-    fast_cdn_412: '快传节点限流',
-    aux_expired: '快传服务拒绝授权',
-    aux_relogin_31004: '旧版快传请求被拒绝（31004）',
-    aux_reauth_pending: '旧版快传未启用',
-    session_scope: '当前网盘会话不适用于快传',
-    fast_not_selected: '当前任务未启用快传',
-    fast_link_err: '快传链接获取失败',
-    fast_state_err: '无法保存快传进度，已停止发送',
-    send_unconfirmed: '未能确认发送结果，已避免重复发送',
-    fast_delivery_unknown: '未确认快传通道',
-    fast_rejected: '快传服务未接受请求',
-    token_err: '未获得快传下载许可',
-    ft_disabled: '快传暂不可用',
-    json_err: '快传返回数据异常',
-    http_err: '快传服务暂不可用',
-    fast_unauthorized: '快传服务拒绝了本次请求',
-    net_err: '快传网络连接失败',
-    fast_limited: '快传服务限流',
-    conv_err: '快传会话暂不可用',
-    no_aux_cred: '缺少快传授权',
-    user_standard: '已选择普通通道',
-    no_fast_cred: '快传授权暂不可用',
-    fast_link_failed: '快传链接获取失败',
-    fast_probe_failed: '快传节点探测失败'
-  };
-
-  function friendlyFallbackReason(reason) {
-    var key = String(reason || '').trim().toLowerCase();
-    return FAST_FALLBACK_LABELS[key] || String(reason || '');
-  }
-  function transferRowSig(t) {
-    return [t.status, t.transferred, t.size, t.speed, t.eta, t.error || '', t.errorCode || '', t.attempts || 0, t.name || '', t.localDir || '', !!t.persistenceWarning, t.channel || '', t.fallbackReason || '', t.webDownloadable !== false ? 1 : 0].join('|');
-  }
-
-  function createTransferRow(t) {
-    var row = h('div', 'trow');
-    row.dataset.id = t.id;
-    var select = h('input', 'tselect');
-    select.type = 'checkbox';
-    row.appendChild(select);
-
-    var ic = h('span', 'ticon');
-    ic.appendChild(icon(t.kind === 'upload' ? 'upload' : 'download'));
-    row.appendChild(ic);
-
-    var info = h('div', 'tinfo');
-    var line1 = h('div', 'tname-row');
-    var tname = h('span', 'tname', t.name);
-    tname.title = t.name;
-    line1.appendChild(tname);
-    line1.appendChild(h('span', 'tdir ' + (t.kind === 'upload' ? 'up' : 'down'), t.kind === 'upload' ? '上传' : '下载'));
-    var tchannel = h('span', 'tchannel', '');
-    tchannel.hidden = true;
-    line1.appendChild(tchannel);
-    var tpct = h('span', 'tpct', '');
-    line1.appendChild(tpct);
-    info.appendChild(line1);
-
-    var meta = h('div', 'tmeta');
-    var stateEl = h('span', 'tstate', STATUS_TEXT[t.status] || t.status);
-    var subdirEl = h('span', 'tsubdir', '');
-    subdirEl.hidden = true;
-    var bytesEl = h('span', 'tbytes', '');
-    var spEl = h('span', 'tspeed', '');
-    var etaEl = h('span', 'teta', '');
-    var terr = h('span', 'terror');
-    terr.hidden = true;
-    meta.appendChild(stateEl);
-    meta.appendChild(h('span', 'tdot', '·'));
-    meta.appendChild(bytesEl);
-    meta.appendChild(subdirEl);
-    meta.appendChild(spEl);
-    meta.appendChild(etaEl);
-    meta.appendChild(terr);
-    info.appendChild(meta);
-
-    var bar = h('div', 'tbar');
-    var barFill = h('i');
-    bar.appendChild(barFill);
-    info.appendChild(bar);
-    row.appendChild(info);
-
-    var ops = h('div', 'tops');
-    ops.dataset.ops = '';
-    row.appendChild(ops);
-
-    row._refs = {
-      select: select,
-      tname: tname,
-      tchannel: tchannel,
-      tpct: tpct,
-      barFill: barFill,
-      stateEl: stateEl,
-      subdirEl: subdirEl,
-      bytesEl: bytesEl,
-      spEl: spEl,
-      etaEl: etaEl,
-      errEl: terr,
-      ops: ops
-    };
-
-    updateTransferRow(row, t);
-    return row;
-  }
-
-  function updateTransferRow(row, t) {
-    var r = row._refs;
-    if (!r) return;
-    var pct = t.size > 0 ? Math.min(100, Math.max(0, (t.transferred / t.size) * 100)) : (t.status === 'done' ? 100 : 0);
-    var pctStyle = pct.toFixed(2).replace(/\.00$/, '') + '%';
-    if (r.barFill.dataset.pct !== pctStyle) {
-      r.barFill.dataset.pct = pctStyle;
-      r.barFill.style.width = pctStyle;
-    }
-    var pctLabel = Math.round(pct) + '%';
-    if (r.tpct.textContent !== pctLabel) r.tpct.textContent = pctLabel;
-    if (r.tchannel) {
-      if (t.kind === 'download' && t.channel === 'fast') {
-        r.tchannel.hidden = false;
-        r.tchannel.className = 'tchannel tchannel-fast';
-        r.tchannel.textContent = '快传';
-        r.tchannel.title = '当前任务走快传通道';
-      } else if (t.kind === 'download' && t.channel === 'standard' && t.fallbackReason && t.fallbackReason !== 'user_standard' && t.fallbackReason !== 'share_direct') {
-        r.tchannel.hidden = false;
-        r.tchannel.className = 'tchannel tchannel-fallback';
-        r.tchannel.textContent = '已回退普通';
-        r.tchannel.title = '快传暂不可用，已回退普通通道（' + friendlyFallbackReason(t.fallbackReason) + '）';
-      } else if (t.kind === 'download' && t.channel === 'standard') {
-        r.tchannel.hidden = false;
-        r.tchannel.className = 'tchannel tchannel-standard';
-        r.tchannel.textContent = '普通';
-        r.tchannel.title = '当前任务走普通通道';
-      } else {
-        r.tchannel.hidden = true;
-      }
-    }
-    var fullTitle = t.name + (t.localDir ? (' — ' + t.localDir) : '');
-    if (r.tname.textContent !== t.name) r.tname.textContent = t.name;
-    if (r.tname.title !== fullTitle) r.tname.title = fullTitle;
-    if (r.subdirEl) {
-      var sub = transferSubdirHint(t);
-      r.subdirEl.hidden = !sub;
-      if (sub) {
-        var subText = '目录：' + sub;
-        if (r.subdirEl.textContent !== subText) {
-          r.subdirEl.textContent = subText;
-          r.subdirEl.title = t.localDir || sub;
-        }
-      }
-    }
-
-    var selectable = API.has('transfer', 'remove') && canRemoveTransfer(t);
-    row.classList.toggle('has-select', selectable);
-    r.select.hidden = !selectable;
-    r.select.setAttribute('aria-label', '选择任务 ' + t.name);
-    var stText = STATUS_TEXT[t.status] || t.status;
-    if (r.stateEl.textContent !== stText) r.stateEl.textContent = stText;
-    row.dataset.status = t.status;
-
-    var bytes = (t.sizeKnown === false || t.size == null)
-      ? (fmtSize(t.transferred) + ' / 未知大小')
-      : (fmtSize(t.transferred) + ' / ' + fmtSize(t.size));
-    if (r.bytesEl.textContent !== bytes) r.bytesEl.textContent = bytes;
-
-    var sp = t.status === 'running' ? fmtSpeed(t.speed) : '';
-    if (r.spEl.textContent !== sp) r.spEl.textContent = sp;
-
-    var eta = t.status === 'running' ? fmtEta(t.eta) : '';
-    if (r.etaEl.textContent !== eta) r.etaEl.textContent = eta;
-
-    var errText = t.status === 'error'
-      ? ('失败：' + friendlyErrorMessage({ code: t.errorCode, message: t.error }, '未知错误') +
-        (t.errorCode ? '（' + t.errorCode + '）' : '') +
-        (t.attempts ? ' · 已重试 ' + t.attempts + ' 次' : ''))
-      : '';
-    if (t.persistenceWarning) errText += (errText ? ' · ' : '') + '任务状态尚未保存，请检查应用资料目录和磁盘空间';
-    var showErr = !!errText;
-    if (r.errEl.hidden === showErr) r.errEl.hidden = !showErr;
-    if (r.errEl.textContent !== errText) r.errEl.textContent = errText;
-
-    var acts = transferActions(t);
-    var wantKeys = acts.map(function (a) { return a.key; }).join(',');
-    if (r.ops.dataset.ops !== wantKeys) {
-      r.ops.dataset.ops = wantKeys;
-      r.ops.textContent = '';
-      acts.forEach(function (a) {
-        var b = h('button', 'op' + (a.danger ? ' danger' : ''));
-        b.type = 'button';
-        b.dataset.tact = a.key;
-        b.title = a.title;
-        b.setAttribute('aria-label', a.title);
-        b.appendChild(icon(a.icon));
-        r.ops.appendChild(b);
-      });
-    }
-  }
-
-  function matchTransferFilter(t) {
-    if (state.transferQuery && !String(t.name || '').toLowerCase().includes(state.transferQuery)) return false;
-    var f = state.transferFilter;
-    if (f === 'all') return true;
-    if (f === 'active') return t.status === 'running' || t.status === 'pending';
-    if (f === 'paused') return t.status === 'paused';
-    if (f === 'done') return t.status === 'done';
-    if (f === 'error' || f === 'canceled') return t.status === f;
-    return true;
-  }
-
-  function updateTransferBadgesOnly() {
-    var list = state.transfers || [];
-    var active = 0;
-    var activeDown = 0;
-    var activeUp = 0;
-    var doneCount = 0;
-    var downSpeed = 0;
-    var upSpeed = 0;
-    var activeTotalBytes = 0;
-    var activeDoneBytes = 0;
-    var activePctSum = 0;
-    var primaryTask = null;
-    for (var i = 0; i < list.length; i++) {
-      var t = list[i];
-      if (t.status === 'done') {
-        doneCount += 1;
-      } else if (t.status === 'running' || t.status === 'pending') {
-        active += 1;
-        if (t.kind === 'upload') activeUp += 1;
-        else activeDown += 1;
-        if (!primaryTask || (primaryTask.status !== 'running' && t.status === 'running')) {
-          primaryTask = t;
-        }
-        var sz = Number(t.size) || 0;
-        var tr = Number(t.transferred) || 0;
-        if (sz > 0) {
-          activeTotalBytes += sz;
-          activeDoneBytes += Math.min(sz, Math.max(0, tr));
-          activePctSum += Math.min(100, Math.max(0, (tr / sz) * 100));
-        }
-        if (t.status === 'running' && t.speed > 0) {
-          if (t.kind === 'upload') upSpeed += Number(t.speed) || 0;
-          else downSpeed += Number(t.speed) || 0;
-        }
-      }
-    }
-    if (el.transferBadge) {
-      el.transferBadge.hidden = active === 0;
-      if (active > 0) el.transferBadge.textContent = String(active);
-    }
-    if (el.sidebarTransferMini && el.sidebarTransferText) {
-      if (active > 0) {
-        el.sidebarTransferMini.hidden = false;
-        var spParts = [];
-        if (downSpeed > 0) spParts.push('↓ ' + fmtSpeed(downSpeed));
-        if (upSpeed > 0) spParts.push('↑ ' + fmtSpeed(upSpeed));
-        el.sidebarTransferText.textContent = spParts.length
-          ? spParts.join(' · ')
-          : ('传输中 ' + active + ' 项');
-      } else {
-        el.sidebarTransferMini.hidden = true;
-      }
-    }
-    // 压缩包与最新修改之间的实时传输状态胶囊
-    if (el.subbarTransferLive) {
-      if (active > 0) {
-        el.subbarTransferLive.hidden = false;
-        var kindLabel = activeDown > 0 && activeUp > 0 ? '传输' : (activeUp > 0 ? '上传' : '下载');
-        var nameLabel = (primaryTask && primaryTask.name ? primaryTask.name : '文件')
-          + (active > 1 ? (' 等 ' + active + ' 项') : '');
-        var pct = activeTotalBytes > 0
-          ? Math.min(100, Math.round((activeDoneBytes / activeTotalBytes) * 100))
-          : Math.min(100, Math.round(activePctSum / active));
-        var totalSp = downSpeed + upSpeed;
-        var metaParts = [];
-        if (totalSp > 0) metaParts.push(fmtSpeed(totalSp));
-        metaParts.push(pct + '%');
-        if (doneCount > 0 || active > 1) metaParts.push(doneCount + '/' + (doneCount + active));
-        if (el.stlKind) el.stlKind.textContent = kindLabel;
-        if (el.stlName) el.stlName.textContent = nameLabel;
-        if (el.stlFill) el.stlFill.style.width = pct + '%';
-        if (el.stlMeta) el.stlMeta.textContent = metaParts.join(' · ');
-        el.subbarTransferLive.title = kindLabel + '中：' + nameLabel + '（' + metaParts.join(' · ') + '），点击查看传输列表';
-      } else {
-        el.subbarTransferLive.hidden = true;
-      }
-    }
-    if (findBanner('coupon') && !hasActiveLargeDownload(activeCouponTaskIds)) {
-      activeCouponTaskIds = null;
-      clearBanner('coupon');
-    }
-  }
-
-  function changeTransferFilter(filter) {
-    state.transferFilter = filter;
-    state.transferQuery = el.transferQuery ? el.transferQuery.value.trim().toLowerCase() : '';
-    transferPage = 1;
-    transferSelected.clear();
-    el.tlist.scrollTop = 0;
-    updateTransferFilterPills();
-    renderTransfers(true);
-  }
-
-  function updateTransferFilterPills() {
-    if (!el.transferFilters) return;
-    Array.prototype.forEach.call(el.transferFilters.querySelectorAll('.pill'), function (b) {
-      var on = b.dataset.tfilter === state.transferFilter;
-      b.classList.toggle('active', on);
-      b.setAttribute('aria-selected', on ? 'true' : 'false');
-    });
-  }
-
-  var transferRenderTimer = null;
-  var transferRenderLastAt = 0;
-  var transferRenderPendingForce = false;
-
-  function scheduleRenderTransfers(forceDom) {
-    transferRenderPendingForce = transferRenderPendingForce || !!forceDom;
-    var sumTotal = (state.transferSummary && typeof state.transferSummary.total === 'number')
-      ? state.transferSummary.total
-      : 0;
-    var queueLen = Math.max((state.transfers || []).length, sumTotal);
-    var elapsed = Date.now() - transferRenderLastAt;
-    if (queueLen < 100 || (!transferRenderTimer && elapsed >= 180)) {
-      var immediateForce = transferRenderPendingForce;
-      transferRenderPendingForce = false;
-      renderTransfers(immediateForce);
-      return;
-    }
-    if (transferRenderTimer) return;
-    var delay = Math.max(20, 180 - elapsed);
-    transferRenderTimer = setTimeout(function () {
-      transferRenderTimer = null;
-      var runForce = transferRenderPendingForce;
-      transferRenderPendingForce = false;
-      renderTransfers(runForce);
-    }, delay);
-  }
-
-  function renderTransfers(forceDom) {
-    if (transferRenderTimer) {
-      clearTimeout(transferRenderTimer);
-      transferRenderTimer = null;
-      transferRenderPendingForce = false;
-    }
-    transferRenderLastAt = Date.now();
-    updateTransferBadgesOnly();
-    if (!forceDom && state.view !== 'transfers') {
-      state.transfersDirty = true;
-      return;
-    }
-    state.transfersDirty = false;
-    renderFastChannelBanner();
-    var list = state.transfers || [];
-    var matching = list.filter(matchTransferFilter);
-    var pageCount = Math.max(1, Math.ceil(matching.length / TRANSFER_PAGE_SIZE));
-    transferPage = Math.min(transferPage, pageCount);
-    if (el.transferPages) {
-      el.transferPages.hidden = pageCount < 2;
-      el.transferPageNumber.textContent = transferPage + ' / ' + pageCount;
-      el.btnTransferPrev.disabled = transferPage === 1;
-      el.btnTransferNext.disabled = transferPage === pageCount;
-    }
-    syncTransferSelection(matching);
-    var offset = (transferPage - 1) * TRANSFER_PAGE_SIZE;
-    var visible = matching.slice(offset, offset + TRANSFER_PAGE_SIZE);
-
-    var oldEmpty = el.tlist.querySelector('.empty');
-    if (visible.length && oldEmpty && oldEmpty.parentNode) oldEmpty.parentNode.removeChild(oldEmpty);
-
-    var alive = new Set();
-    var cursor = el.tlist.firstChild;
-    visible.forEach(function (t) {
-      alive.add(t.id);
-      var sig = transferRowSig(t);
-      var row = transferMap.get(t.id);
-      if (!row) {
-        row = createTransferRow(t);
-        transferMap.set(t.id, row);
-        transferSigs.set(t.id, sig);
-      } else if (transferSigs.get(t.id) !== sig) {
-        updateTransferRow(row, t);
-        transferSigs.set(t.id, sig);
-      }
-      row._refs.select.checked = transferSelected.has(t.id);
-      if (row === cursor) cursor = cursor.nextSibling;
-      else el.tlist.insertBefore(row, cursor);
-    });
-    transferMap.forEach(function (row, id) {
-      if (!alive.has(id)) {
-        if (row.parentNode) row.parentNode.removeChild(row);
-        transferMap.delete(id);
-        transferSigs.delete(id);
-      }
-    });
-
-    var sum = state.transferSummary;
-    var totalCount = list.length;
-    var active = 0, paused = 0, failed = 0, finished = 0, downSpeed = 0, upSpeed = 0;
-    if (sum && typeof sum === 'object' && typeof sum.active === 'number') {
-      totalCount = Number(sum.total) || list.length;
-      active = Number(sum.active) || 0;
-      paused = Number(sum.paused) || 0;
-      failed = Number(sum.failed) || 0;
-      finished = Number(sum.finished) || 0;
-      downSpeed = Number(sum.downSpeed) || 0;
-      upSpeed = Number(sum.upSpeed) || 0;
-    } else {
-      for (var i = 0; i < list.length; i++) {
-        var st = list[i].status;
-        if (st === 'running' || st === 'pending') {
-          active += 1;
-          if (st === 'running' && list[i].speed > 0) {
-            if (list[i].kind === 'upload') upSpeed += Number(list[i].speed) || 0;
-            else downSpeed += Number(list[i].speed) || 0;
-          }
-        } else if (st === 'paused') {
-          paused += 1;
-        } else if (st === 'error') {
-          failed += 1;
-        } else if (st === 'done' || st === 'canceled') {
-          finished += 1;
-        }
-      }
-    }
-
-    el.transfersSummary.textContent = totalCount
-      ? ('共 ' + totalCount + ' 个任务'
-        + (active ? '，进行中 ' + active + ' 个' : '')
-        + (paused ? '，已暂停 ' + paused + ' 个' : '')
-        + (failed ? '，失败 ' + failed + ' 个' : '')
-        + (finished ? '，已结束 ' + finished + ' 个' : ''))
-      : '';
-
-    if (el.btnPauseAll) el.btnPauseAll.hidden = active === 0;
-    if (el.btnResumeAll) el.btnResumeAll.hidden = paused === 0;
-    if (el.btnRetryFailed) el.btnRetryFailed.hidden = failed === 0;
-    if (el.transferSpeedStrip && el.transferSpeedText) {
-      var speeds = [];
-      if (downSpeed > 0) speeds.push('下载 ' + fmtSpeed(downSpeed));
-      if (upSpeed > 0) speeds.push('上传 ' + fmtSpeed(upSpeed));
-      el.transferSpeedStrip.hidden = speeds.length === 0;
-      if (speeds.length) el.transferSpeedText.textContent = speeds.join('  ·  ');
-    }
-
-    if (!visible.length) {
-      var filtered = !!state.transferQuery || state.transferFilter !== 'all';
-      if (oldEmpty && oldEmpty.dataset.filtered !== String(filtered)) oldEmpty.remove();
-      if (!el.tlist.querySelector('.empty')) {
-        var box = h('div', 'empty');
-        box.appendChild(icon('transfer', 'empty-ic'));
-        box.dataset.filtered = String(filtered);
-        box.appendChild(h('div', 'empty-title', filtered ? '当前筛选下没有任务' : '暂无传输任务'));
-        box.appendChild(h('div', 'empty-sub', filtered ? '试试其他名称或状态' : '上传或下载文件后，任务会显示在这里。'));
-        var action = h('button', 'btn btn-sm', filtered ? '清空筛选' : '浏览文件');
-        action.type = 'button';
-        action.addEventListener('click', function () {
-          if (!filtered) return setView('files');
-          if (el.transferQuery) el.transferQuery.value = '';
-          changeTransferFilter('all');
-        });
-        box.appendChild(action);
-        el.tlist.appendChild(box);
-      }
-    }
-  }
-
-  function syncTransferSelection(matching) {
-    if (!el.transferSelection || !API.has('transfer', 'remove')) return;
-    if (transferSelected.size) {
-      var eligible = new Set();
-      for (var i = 0; i < matching.length; i++) {
-        if (canRemoveTransfer(matching[i])) eligible.add(matching[i].id);
-      }
-      transferSelected.forEach(function (id) { if (!eligible.has(id)) transferSelected.delete(id); });
-    }
-    var selectableCount = 0;
-    var checkedCount = 0;
-    for (var j = 0; j < matching.length; j++) {
-      var task = matching[j];
-      if (!canRemoveTransfer(task)) continue;
-      selectableCount += 1;
-      if (transferSelected.has(task.id)) checkedCount += 1;
-    }
-    el.transferSelection.hidden = !selectableCount && !transferSelected.size;
-    el.transferSelectAll.disabled = !selectableCount;
-    el.transferSelectAll.checked = !!selectableCount && checkedCount === selectableCount;
-    el.transferSelectAll.indeterminate = checkedCount > 0 && checkedCount < selectableCount;
-    el.btnTransferRemove.disabled = !transferSelected.size;
-    el.btnTransferRemove.textContent = transferSelected.size
-      ? '移除选中任务 (' + transferSelected.size + ')' : '移除选中任务';
-  }
-
-  function receiveTransferRows(rows, full, summary) {
-    if (full) transferCache.clear();
-    rows.forEach(function (task) { if (task && task.id) transferCache.set(task.id, task); });
-    state.transfers = Array.from(transferCache.values());
-    state.transfersLoaded = true;
-    state.transferSummary = (summary && typeof summary === 'object') ? summary : null;
-    handleTransferCompletionRefresh(state.transfers);
-    scheduleRenderTransfers(state.view === 'transfers');
-  }
-
-  function resetTransferView() {
-    transferSeq += 1;
-    transferRevision = null;
-    transferCache.clear();
-    transferSelected.clear();
-    transferPage = 1;
-    state.transfers = [];
-    state.transfersLoaded = false;
-    state.transferSummary = null;
-    renderTransfers(true);
-  }
-
-  async function refreshTransfers() {
-    if (transferRefresh) {
-      transferRefreshAgain = true;
-      return transferRefresh;
-    }
-    transferRefresh = (async function () {
-      do {
-        transferRefreshAgain = false;
-        var seq = transferSeq;
-        try {
-          if (transferSyncSupported && API.has('transfer', 'sync')) {
-            try {
-              var batch = await API.transfer.sync(transferRevision === null ? {} : { after: transferRevision });
-              if (seq !== transferSeq) continue;
-              if (batch && Number.isSafeInteger(batch.revision)) {
-                transferRevision = batch.revision;
-                if (Array.isArray(batch.tasks)) receiveTransferRows(batch.tasks, batch.full === true, batch.summary);
-                else if (batch.summary && typeof batch.summary === 'object') {
-                  state.transferSummary = batch.summary;
-                }
-                continue;
-              }
-              transferSyncSupported = false;
-            } catch (err) {
-              if (!err || !['INVALID_ARG', 'UNAVAILABLE'].includes(err.code)) throw err;
-              transferSyncSupported = false;
-            }
-          }
-          var list = await API.transfer.list();
-          if (seq === transferSeq) receiveTransferRows(Array.isArray(list) ? list : [], true);
-        } catch (err) {
-          if (API.injected && (!err || err.code !== 'WEB_ACCESS')) reportError(err, '读取传输列表失败');
-        }
-      } while (transferRefreshAgain);
-    })();
-    try { await transferRefresh; }
-    finally { transferRefresh = null; }
-  }
-
-  async function onTransferBatch(kind) {
-    try {
-      if (kind === 'pauseAll') {
-        if (API.has('transfer', 'pauseAll')) await API.transfer.pauseAll();
-        else {
-          var running = (state.transfers || []).filter(function (t) { return t.status === 'running' || t.status === 'pending'; });
-          for (var i = 0; i < running.length; i++) await API.transfer.pause(running[i].id);
-        }
-        toast('info', '已暂停全部进行中的任务');
-      } else if (kind === 'resumeAll') {
-        var paused = (state.transfers || []).filter(function (t) { return t.status === 'paused'; });
-        var pausedCount = paused.length;
-        var resumedCount = null;
-        if (API.has('transfer', 'resumeAll')) {
-          var rRes = await API.transfer.resumeAll();
-          resumedCount = rRes && typeof rRes.resumed === 'number'
-            ? rRes.resumed
-            : (rRes && typeof rRes.count === 'number' ? rRes.count : null);
-        } else {
-          resumedCount = 0;
-          for (var j = 0; j < paused.length; j++) { await API.transfer.resume(paused[j].id); resumedCount += 1; }
-        }
-        if (resumedCount === 0 && pausedCount > 0) {
-          toast('warn', '没有可恢复的任务（旧登录会话创建的任务无法在重新登录后直接继续，请移除后重新创建）');
-        } else if (resumedCount !== null && resumedCount > 0 && resumedCount < pausedCount) {
-          toast('warn', '已继续 ' + resumedCount + ' 个任务，另有 ' + (pausedCount - resumedCount) + ' 个旧登录会话任务无法继续');
-        } else {
-          toast('ok', '已继续全部暂停任务');
-        }
-      } else if (kind === 'retryFailed') {
-        var errs = (state.transfers || []).filter(function (t) { return t.status === 'error'; });
-        var errsCount = errs.length;
-        var retriedCount = null;
-        if (API.has('transfer', 'retryFailed')) {
-          var rfRes = await API.transfer.retryFailed();
-          retriedCount = rfRes && typeof rfRes.retried === 'number'
-            ? rfRes.retried
-            : (rfRes && typeof rfRes.count === 'number' ? rfRes.count : null);
-        } else {
-          retriedCount = 0;
-          for (var k = 0; k < errs.length; k++) { await API.transfer.retry(errs[k].id); retriedCount += 1; }
-        }
-        if (retriedCount === 0 && errsCount > 0) {
-          toast('warn', '没有可重试的任务（旧登录会话或限制免转存的任务无法直接重试）');
-        } else if (retriedCount !== null && retriedCount > 0 && retriedCount < errsCount) {
-          toast('warn', '已重新提交 ' + retriedCount + ' 个任务，另有 ' + (errsCount - retriedCount) + ' 个任务无法直接重试');
-        } else {
-          toast('ok', '已重新提交失败任务');
-        }
-      }
-      refreshTransfers();
-    } catch (err) {
-      reportError(err, '批量操作失败');
-    }
-  }
-
-  async function onTransferAction(id, act) {
-    var t = (state.transfers || []).filter(function (x) { return x.id === id; })[0];
-    try {
-      if (act === 'pause') { await API.transfer.pause(id); toast('info', '已暂停'); }
-      else if (act === 'resume') { await API.transfer.resume(id); toast('info', '已继续'); }
-      else if (act === 'retry') { await API.transfer.retry(id); toast('info', '已开始重试'); }
-      else if (act === 'cancel') { await API.transfer.cancel(id); toast('info', '已取消'); }
-      else if (act === 'clear') {
-        await API.transfer.clear([id]);
-        shareTaskOrigin.delete(String(id));
-      } else if (act === 'saveShare') {
-        var origin = shareTaskOrigin.get(String(id)) || (t && t.sharePwdId ? { url: 'https://pan.quark.cn/s/' + t.sharePwdId, passcode: '' } : null);
-        if (!origin) {
-          toast('warn', '该分享来源已不在当前会话中，请重新打开「导入外链」转存');
-          return;
-        }
-        openShareImportModal({ text: origin.url, passcode: origin.passcode, autoResolve: true });
-        return;
-      } else if (act === 'locateCloud') {
-        if (t && t.pdirFid) {
-          setView('files');
-          navigate(String(t.pdirFid), t.targetName || '目录');
-          return;
-        }
-      } else if (act === 'open') {
-        var done = false;
-        if (API.has('transfer', 'openItem')) {
-          try {
-            var r = await API.transfer.openItem(id);
-            done = r !== false;
-          } catch (e) {
-            if (isWebRuntime()) { reportError(e, '无法保存到本机'); return; }
-            done = false;
-          }
-        }
-        if (!done && !isWebRuntime()) {
-          var p = t && (t.localDir || t.localPath);
-          if (p) { await API.dialog.showInFolder(p); }
-          else { toast('warn', '该任务没有可定位的本地路径'); }
-        }
-      }
-      refreshTransfers();
-    } catch (err) {
-      reportError(err, '操作失败');
-    }
-  }
-
-  async function chunkedTransferIds(ids, fn) {
-    var chunkSize = isWebRuntime() ? 5000 : ids.length;
-    for (var offset = 0; offset < ids.length; offset += chunkSize) {
-      var batch = ids.slice(offset, offset + chunkSize);
-      await fn(batch);
-    }
-  }
-
-  async function removeSelectedTransfers() {
-    var ids = Array.from(transferSelected);
-    if (!ids.length) return;
-    var ok = await confirmDialog({
-      title: '移除选中的传输任务',
-      message: '从列表移除 ' + ids.length + ' 个任务？',
-      detail: '暂停任务移除后无法从现有进度继续。只清理应用创建的临时文件，保留已下载文件、上传源文件及云端文件。',
-      confirmText: '移除任务'
-    });
-    if (!ok) return;
-    try {
-      var result = { removed: 0, skipped: 0, cleanupFailed: 0 };
-      await chunkedTransferIds(ids, async function (batch) {
-        var response = await API.transfer.remove(batch);
-        if (!response || !Number.isInteger(response.removed)) {
-          throw { code: 'UNAVAILABLE', message: '当前版本暂不支持移除选中任务' };
-        }
-        result.removed += response.removed;
-        result.skipped += Number(response.skipped) || 0;
-        result.cleanupFailed += Number(response.cleanupFailed) || 0;
-        batch.forEach(function (id) {
-          transferSelected.delete(id);
-          shareTaskOrigin.delete(String(id));
-        });
-      });
-      renderTransfers(true);
-      var notices = ['已移除 ' + result.removed + ' 个任务'];
-      if (result.skipped) notices.push('跳过 ' + result.skipped + ' 个已变化的任务');
-      if (result.cleanupFailed) notices.push(result.cleanupFailed + ' 个任务的临时文件未清理');
-      toast(result.skipped || result.cleanupFailed ? 'warn' : 'ok', notices.join('，'));
-      refreshTransfers();
-    } catch (err) {
-      if (result.removed) toast('warn', '已移除 ' + result.removed + ' 个任务，其余可重试');
-      reportError(err, '移除任务失败');
-      refreshTransfers();
-    }
-  }
-
-  async function clearFinished() {
-    var ids = (state.transfers || []).filter(function (t) {
-      return t.status === 'done' || t.status === 'canceled' || t.status === 'error';
-    }).map(function (t) { return t.id; });
-    if (!ids.length) { toast('info', '没有已结束的任务需要清除'); return; }
-    var ok = await confirmDialog({
-      title: '清除传输记录',
-      message: '将从列表中移除 ' + ids.length + ' 个已结束（含失败/已取消）的任务记录。',
-      detail: '仅清除记录，不会删除已下载的本地文件或云盘文件。',
-      confirmText: '清除'
-    });
-    if (!ok) return;
-    var cleared = 0;
-    try {
-      await chunkedTransferIds(ids, async function (batch) {
-        await API.transfer.clear(batch);
-        cleared += batch.length;
-        batch.forEach(function (id) { shareTaskOrigin.delete(String(id)); });
-      });
-      toast('ok', '已清除 ' + cleared + ' 条记录');
-      refreshTransfers();
-    } catch (err) {
-      if (cleared) toast('warn', '已清除 ' + cleared + ' 条记录，其余可重试');
-      reportError(err, '清除记录失败');
-      refreshTransfers();
-    }
-  }
-
-  /* ================================================================== *
-   * Agent 接入（设置页卡片）
-   *
-   * 设计约束：
-   *  - 只做「启停 / 授权范围 / 操作记录 / MCP 配置」，不做聊天窗口；
-   *  - 状态里只展示路径与计数，**绝不展示 token、Cookie 或凭据文件内容**；
-   *  - 目录名与 fid 来自网盘，属不可信数据：一律用 textContent / createElement 渲染，
-   *    不用 innerHTML 拼接；
-   *  - 桥接层未注入或后端命令未接线时整块面板只显示提示，不发任何调用、不抛异常。
-   * ================================================================== */
-
-  /* ================================================================== *
-   * 设置
-   * ================================================================== */
+  var transferCenter = window.QDLTransferCenter.create({
+    API: API, state: state, el: el, h: h, icon: icon,
+    runtime: transferRuntime, transferMap: transferMap, transferSigs: transferSigs,
+    transferSelected: transferSelected, shareTaskOrigin: shareTaskOrigin,
+    TRANSFER_PAGE_SIZE: TRANSFER_PAGE_SIZE, STATUS_TEXT: STATUS_TEXT, PHASE_TEXT: PHASE_TEXT,
+    isWebRuntime: isWebRuntime, fmtSize: fmtSize, fmtSpeed: fmtSpeed, fmtEta: fmtEta,
+    friendlyErrorMessage: friendlyErrorMessage,
+    updateClosePolicySummary: function () { return settingsCenter.updateClosePolicySummary(); },
+    hasActiveLargeDownload: hasActiveLargeDownload, findBanner: findBanner, clearBanner: clearBanner,
+    clearInactiveCouponIfNeeded: clearInactiveCouponIfNeeded,
+    handleTransferCompletionRefresh: handleTransferCompletionRefresh, setView: setView,
+    openShareImportModal: openShareImportModal, navigate: navigate, toast: toast,
+    reportError: reportError, confirmDialog: confirmDialog
+  });
+  var canRemoveTransfer = transferCenter.canRemoveTransfer;
+  var matchTransferFilter = transferCenter.matchTransferFilter;
+  var updateTransferBadgesOnly = transferCenter.updateTransferBadgesOnly;
+  var changeTransferFilter = transferCenter.changeTransferFilter;
+  var updateTransferFilterPills = transferCenter.updateTransferFilterPills;
+  var scheduleRenderTransfers = transferCenter.scheduleRenderTransfers;
+  var renderTransfers = transferCenter.renderTransfers;
+  var receiveTransferRows = transferCenter.receiveTransferRows;
+  var resetTransferView = transferCenter.resetTransferView;
+  var refreshTransfers = transferCenter.refreshTransfers;
+  var onTransferBatch = transferCenter.onTransferBatch;
+  var onTransferAction = transferCenter.onTransferAction;
+  var removeSelectedTransfers = transferCenter.removeSelectedTransfers;
+  var clearFinished = transferCenter.clearFinished;
+  var syncTransferSelection = transferCenter.syncTransferSelection;
+  var moveTransferPage = transferCenter.moveTransferPage;
+  var invalidateTransferStream = transferCenter.invalidateTransferStream;
+  var revisionNeedsRefresh = transferCenter.revisionNeedsRefresh;
 
   var optionalAssets = new Map();
   var optionalViews = new Map();
@@ -6146,11 +5505,16 @@
       pad2, reportError, state, toast, mount: mountOptionalTemplate });
     if (!ai || !state.settings.aiBetaEnabled || state.view !== section) return;
     if (section === 'chat') ai.ensureChat();
-    else ai.ensureAgent();
+    else {
+      await ai.ensureAgent();
+      if (state.settings.aiBetaEnabled && state.view === 'settings') {
+        filterSettingsNavigation(el.settingsSearch ? el.settingsSearch.value : '');
+      }
+    }
   }
 
   function shareUi() {
-    return getOptional('share', { API, sameAccountSession, sanitizeDownloadSize, shareTaskOrigin, trimMapLimit, maybeOfferCouponBanner, DEFAULT_SORT, ROOT_FID, awaitTask, el,
+    return getOptional('share', { API, sameAccountSession, DEFAULT_SORT, ROOT_FID, awaitTask, el,
       ensureLoggedInForWrite, extractQuarkShareLinks, fmtSize, fmtTime, friendlyErrorMessage, h,
       hasActiveOverlay, icon, iconFor, invalidateDirCache, openOverlay, pickDirDialog,
       refreshQuota, refreshTransfers, reloadCurrent, saveSettings, state, toast });
@@ -6399,7 +5763,6 @@
   }
 
   function selectedFeature(k) {
-    if (k === 'downloadChannel') return (pendingChannel || state.settings.downloadChannel) === 'fast';
     return featurePending.has(k) ? featurePending.get(k).enabled : !!state.settings[k];
   }
 
@@ -6413,11 +5776,7 @@
       if (on) enabled++;
       r.input.checked = on;
       r.input.disabled = presetChanging || !API.has('settings', 'set');
-      if (r.key === 'downloadChannel') {
-        r.input.disabled = r.input.disabled || !canSelectFast();
-        r.hint.textContent = fastHint();
-      }
-      r.row.setAttribute('aria-busy', String(featurePending.has(r.key) || (r.key === 'downloadChannel' && !!pendingChannel)));
+      r.row.setAttribute('aria-busy', String(featurePending.has(r.key)));
       if (r.parent) {
         var help = blocked ? r.help + ' 同时开启「' + r.parentName + '」。' : r.help;
         if (r.hint.textContent !== help) r.hint.textContent = help;
@@ -6429,7 +5788,7 @@
       group.hidden = !Array.from(group.querySelectorAll('.module-row')).some(function (r) { return !r.hidden; });
     });
     $('module-empty').hidden = shown > 0;
-    $('module-count').textContent = (featurePending.size || presetChanging || pendingChannel ? '保存中…' : '已开启 ' + enabled + ' / ' + featureRows.length);
+    $('module-count').textContent = (featurePending.size || presetChanging ? '保存中…' : '已开启 ' + enabled + ' / ' + featureRows.length);
     var mode = pendingPreset || (featurePending.size ? 'custom' : state.settings.featurePreset);
     el.featurePreset.querySelectorAll('[data-preset]').forEach(function (b) {
       b.setAttribute('aria-pressed', String(b.dataset.preset === mode));
@@ -6489,7 +5848,6 @@
         search: (row.closest('.module-group').querySelector('h3').textContent + ' ' + row.textContent + ' ' + row.dataset.keywords).toLowerCase(),
         parent: parent, parentName: related ? related.input.getAttribute('aria-label') : '' });
       input.addEventListener('change', function () {
-        if (key === 'downloadChannel') return selectDownloadChannel(input.checked ? 'fast' : 'standard');
         changeFeature(key, input.checked, parent);
       });
     });
@@ -6592,13 +5950,24 @@
     }
   }
 
+  function normalizeThemePreference(theme) {
+    return theme === 'light' || theme === 'dark' || theme === 'system' ? theme : 'system';
+  }
+
   function applyTheme(theme) {
-    var t = theme === 'dark' ? 'dark' : 'light';
-    document.documentElement.setAttribute('data-theme', t);
-    try { if (typeof localStorage !== 'undefined') localStorage.setItem('qk-theme', t); } catch (_) {}
+    var preference = normalizeThemePreference(theme);
+    if (!systemThemeMedia && typeof window.matchMedia === 'function') {
+      systemThemeMedia = window.matchMedia('(prefers-color-scheme: dark)');
+    }
+    var resolved = preference === 'system'
+      ? (systemThemeMedia && systemThemeMedia.matches ? 'dark' : 'light')
+      : preference;
+    document.documentElement.setAttribute('data-theme', resolved);
+    document.documentElement.setAttribute('data-theme-preference', preference);
+    try { if (typeof localStorage !== 'undefined') localStorage.setItem('qk-theme', preference); } catch (_) {}
     if (el.themeSeg) {
       Array.prototype.forEach.call(el.themeSeg.querySelectorAll('.seg'), function (b) {
-        var on = b.dataset.theme === t;
+        var on = b.dataset.theme === preference;
         b.classList.toggle('active', on);
         b.setAttribute('aria-checked', on ? 'true' : 'false');
       });
@@ -6610,6 +5979,7 @@
     state.settings.aiBetaEnabled = on;
     if (el.navChat) el.navChat.hidden = !on;
     if (el.agentCard) el.agentCard.hidden = !on;
+    updateSettingsServicesEmpty();
     if (!on) disposeOptional('ai');
     if (el.aiBetaHint) {
       el.aiBetaHint.textContent = on
@@ -6640,7 +6010,11 @@
     if (!API.has('app', 'info')) { renderAppVersion(); return; }
     try {
       var info = await API.app.info();
-      if (info && typeof info === 'object') { state.appInfo = info; renderDownloadChannel(); renderModulePanel(); }
+      if (info && typeof info === 'object') {
+        state.appInfo = info;
+        renderModulePanel();
+        updateClosePolicySummary();
+      }
       if (info && info.updateRestored) toast('warn', '新版未能启动，已恢复上一版本。');
       if (info && info.updateFailed) toast('warn', '上次更新未能完成，请重试或打开安装包检查。');
     } catch (_) { /* 静默 */ }
@@ -6720,15 +6094,15 @@
     var upC = parseInt(el.upConc ? el.upConc.value : state.settings.uploadConcurrency, 10) || state.settings.uploadConcurrency;
     var upP = parseInt(el.upPart ? el.upPart.value : state.settings.uploadPartConcurrency, 10) || state.settings.uploadPartConcurrency;
     var dnC = parseInt(el.downConc ? el.downConc.value : state.settings.downloadConcurrency, 10) || state.settings.downloadConcurrency;
-    var dnP = parseInt(el.downParallel ? el.downParallel.value : state.settings.downloadParallel, 10) || state.settings.downloadParallel;
+    var downSegments = parseInt(el.downSegments ? el.downSegments.value : state.settings.downloadSegments, 10) || state.settings.downloadSegments;
     var highs = [];
     if (upC > 6) highs.push('同时上传数 ' + upC + '（建议 ≤ 6）');
     if (upP > 12) highs.push('上传分片并发 ' + upP + '（建议 ≤ 12）');
     if (dnC > 6) highs.push('同时下载数 ' + dnC + '（建议 ≤ 6）');
-    if (state.settings.downloadStrategy === 'parallel' && dnP > 32) highs.push('单文件下载连接 ' + dnP + '（建议 ≤ 32）');
+    if (downSegments > 2) highs.push('单文件分片 ' + downSegments + '（建议 ≤ 2）');
     el.setPerfWarn.hidden = highs.length === 0;
     if (highs.length && el.setPerfWarnText) {
-      el.setPerfWarnText.textContent = '已超过建议阈值：' + highs.join('、') + '。遇到网盘限速时，建议先用「自动」策略或从 4–8 路试起。高并发可能增加内存和磁盘开销。';
+      el.setPerfWarnText.textContent = '已超过建议阈值：' + highs.join('、') + '。遇到网盘限速时，建议降低同时传输数。高并发可能增加内存和磁盘开销。';
     }
   }
 
@@ -6754,12 +6128,14 @@
           askDownloadDir: s.askDownloadDir === true,
           uploadConcurrency: Math.max(1, Number(s.uploadConcurrency) || 3),
           downloadConcurrency: Math.max(1, Number(s.downloadConcurrency) || 2),
-          downloadParallel: Math.max(1, Number(s.downloadParallel) || 16),
+          downloadSegments: s.downloadSegments === 0 || s.downloadSegments === '0'
+            ? 0
+            : Math.max(1, Math.min(4, Number(s.downloadSegments) || 1)),
+          releaseWebViewInBackground: s.releaseWebViewInBackground === true,
+          closeAction: s.closeAction === 'tray' || s.closeAction === 'quit' ? s.closeAction : 'ask',
           backgroundMetadataTimeoutSeconds: s.backgroundMetadataTimeoutSeconds == null ? 6 : minInt(s.backgroundMetadataTimeoutSeconds, 0, 6),
-          downloadStrategy: ['auto', 'sequential', 'parallel'].indexOf(s.downloadStrategy) >= 0 ? s.downloadStrategy : 'auto',
-          downloadChannel: s.downloadChannel === 'fast' ? 'fast' : 'standard',
           uploadPartConcurrency: Math.max(1, Number(s.uploadPartConcurrency) || 4),
-          theme: s.theme === 'dark' ? 'dark' : 'light',
+          theme: normalizeThemePreference(s.theme),
           aiBetaEnabled: s.aiBetaEnabled === true,
           serverOptIn: s.serverOptIn === true,
           telemetryOptIn: s.telemetryOptIn === true,
@@ -6805,108 +6181,29 @@
     renderSettings();
   }
 
-  var pendingChannel = null;
-  function canSelectFast() {
-    return !pendingChannel && !needsLoginState() && !(state.appInfo && state.appInfo.engineKind === 'public-stub');
-  }
-  function fastHint() {
-    if (state.appInfo && state.appInfo.engineKind === 'public-stub') return '此构建未包含传输引擎。';
-    if (needsLoginState()) return '登录网盘后可开启，无需单独登录快传。';
-    return '新下载会先发给自己，留下快传记录。失败时自动转普通下载。';
-  }
-  function renderDownloadChannel() {
-    if (el.downChannel) {
-      el.downChannel.value = pendingChannel || state.settings.downloadChannel || 'standard';
-      el.downChannel.disabled = !canSelectFast();
-      $('down-channel-hint').textContent = fastHint();
-    }
-    if (el.btnSwitchStandard) el.btnSwitchStandard.disabled = !!pendingChannel;
-    renderFastChannelBanner();
-  }
-  async function selectDownloadChannel(channel) {
-    if (!canSelectFast() || channel === state.settings.downloadChannel) {
-      renderDownloadChannel();
-      renderModulePanel();
-      return;
-    }
-    pendingChannel = channel;
-    renderDownloadChannel();
-    renderModulePanel();
-    var account = state.account;
-    try {
-      var patch = { downloadChannel: channel };
-      if (account.sessionGeneration != null) patch.channelGeneration = account.sessionGeneration;
-      var saved = await API.settings.set(patch);
-      if (!sameAccountSession(account)) return;
-      acceptSettings(saved);
-      state.betaMetrics.channelSwitches += 1;
-      toast('ok', channel === 'fast' ? '已开启快传优先，新下载会发给自己' : '已切换到普通下载');
-    } catch (err) {
-      reportError(err, '下载通道设置失败');
-    } finally {
-      pendingChannel = null;
-      renderDownloadChannel();
-      renderModulePanel();
-    }
-  }
-
-  function renderSettings() {
-    el.dlDir.value = state.settings.downloadDir || '';
-    el.dlDir.placeholder = state.settings.downloadDir ? '' : '尚未设置（首次下载时会提示选择）';
-    applyAskDownloadDir(state.settings.askDownloadDir);
-    el.upConc.value = state.settings.uploadConcurrency;
-    el.downConc.value = state.settings.downloadConcurrency;
-    if (el.upPart) el.upPart.value = state.settings.uploadPartConcurrency;
-    if (el.downParallel) el.downParallel.value = state.settings.downloadParallel;
-    if (el.downStrategy) el.downStrategy.value = state.settings.downloadStrategy;
-    renderDownloadChannel();
-    var manualParallel = $('manual-download-parallel');
-    if (manualParallel) manualParallel.hidden = state.settings.downloadStrategy !== 'parallel';
-    if (el.metadataTimeout) el.metadataTimeout.value = state.settings.backgroundMetadataTimeoutSeconds;
-    updatePerfWarning();
-    applyTheme(state.settings.theme);
-    applyAiBeta(state.settings.aiBetaEnabled);
-    renderFeatureSettings();
-    renderHubSettings();
-    renderFeedbackView();
-    renderAppVersion();
-    renderSettingsAccountHint();
-  }
-
-  async function saveSettings(patch) {
-    try {
-      var s = await API.settings.set(patch);
-      acceptSettings(s);
-      return true;
-    } catch (err) {
-      renderSettings();
-      reportError(err, '保存设置失败');
-      return false;
-    }
-  }
-
-  async function pickDownloadDir() {
-    try {
-      var dir = await API.dialog.saveDir(state.settings.downloadDir || undefined);
-      if (!dir) return;
-      if (await saveSettings({ downloadDir: dir })) toast('info', '下载目录已更新');
-    } catch (err) {
-      reportError(err, '选择目录失败');
-    }
-  }
-
-  /* ================================================================== *
-   * 视图切换
-   * ================================================================== */
-
-  /* ================================================================== *
-   * 可选作者服务器（在线更新直链 / 脱敏性能日志 / 应用内反馈）
-   *
-   * 隐私硬约定：
-   *  - 正式版默认关闭作者服务器连接，官方 Beta 固定启用脱敏遥测；
-   *  - 开启后仅在 X25519+AES-256-GCM 端到端加密下上传经脱敏的非敏感摘要；
-   *  - 更新清单经 Ed25519 验签，直链下载包经 SHA-256 校验后才落盘。
-   * ================================================================== */
+  var settingsCenter = window.QDLSettingsCenter.create({
+    API: API, state: state, el: el, $: $,
+    applyAskDownloadDir: applyAskDownloadDir, updatePerfWarning: updatePerfWarning,
+    applyTheme: applyTheme, applyAiBeta: applyAiBeta, renderFeatureSettings: renderFeatureSettings,
+    renderHubSettings: renderHubSettings, renderFeedbackView: renderFeedbackView,
+    renderAppVersion: renderAppVersion, renderSettingsAccountHint: renderSettingsAccountHint,
+    renderProfileLocation: renderProfileLocation, isWebRuntime: isWebRuntime,
+    acceptSettings: acceptSettings, reportError: reportError, toast: toast
+  });
+  var settingsNavButtons = settingsCenter.settingsNavButtons;
+  var selectSettingsSection = settingsCenter.selectSettingsSection;
+  var deferUnusedSettingsPanels = settingsCenter.deferUnusedSettingsPanels;
+  var deferFeedbackView = settingsCenter.deferFeedbackView;
+  var mountFeedbackView = settingsCenter.mountFeedbackView;
+  var updateSettingsNavArrows = settingsCenter.updateSettingsNavArrows;
+  var filterSettingsNavigation = settingsCenter.filterSettingsNavigation;
+  var initSettingsNavigation = settingsCenter.initSettingsNavigation;
+  var openSettingsSection = settingsCenter.openSettingsSection;
+  var updateSettingsServicesEmpty = settingsCenter.updateSettingsServicesEmpty;
+  var updateClosePolicySummary = settingsCenter.updateClosePolicySummary;
+  var renderSettings = settingsCenter.renderSettings;
+  var saveSettings = settingsCenter.saveSettings;
+  var pickDownloadDir = settingsCenter.pickDownloadDir;
 
   function hubBridgeReady() {
     return !!API.injected && API.has('hub', 'setOptIn');
@@ -6919,6 +6216,7 @@
   function renderHubSettings() {
     var avail = hubAvailable();
     if (el.hubCard) el.hubCard.hidden = !avail;
+    updateSettingsServicesEmpty();
     var navFb = $('nav-feedback');
     if (navFb) navFb.hidden = !avail || !state.settings.serverOptIn;
     if (state.view === 'feedback' && !state.settings.serverOptIn) setView('files');
@@ -6953,12 +6251,12 @@
         }
       });
     }
-    var channel = $('hub-update-channel');
+    var channel = el.hubUpdateChannel || $('hub-update-channel');
     if (channel) {
       channel.value = state.settings.updateChannel || (required ? 'beta' : 'stable');
       channel.disabled = state.hub.checking || state.hub.downloading || !!state.hub.installing;
     }
-    var targeted = $('hub-ann-targeting');
+    var targeted = el.hubAnnTargeting || $('hub-ann-targeting');
     if (targeted) {
       targeted.checked = state.settings.announcementTargeting;
       targeted.disabled = !on;
@@ -6970,14 +6268,6 @@
       recipient.textContent = id ? '本设备公告编号：' + id : '';
     }
     if (el.btnHubCheck) el.btnHubCheck.disabled = !hubBridgeReady() || !on || state.hub.checking;
-    el.viewSettings.querySelectorAll('[data-jump]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        var section = $(btn.dataset.jump);
-        section.scrollIntoView({ block: 'start' });
-        section.querySelector('h3').focus({ preventScroll: true });
-      });
-    });
-    if ($('btn-diagnostics')) $('btn-diagnostics').addEventListener('click', openHubLogPreviewModal);
     if (el.btnHubLogs) el.btnHubLogs.disabled = !hubBridgeReady();
     if (el.hubCryptoText && state.hub.config && state.hub.config.cryptoSummary) {
       el.hubCryptoText.textContent = '链路安全：' + state.hub.config.cryptoSummary + ' · 节点：' + (state.hub.config.region || '海外节点');
@@ -7237,6 +6527,10 @@
     } catch (err) { return reportError(err, '读取本机诊断失败'); }
     var logs = res && Array.isArray(res.logs) ? res.logs : [];
     var calls = res && Array.isArray(res.calls) ? res.calls : [];
+    var nativeDiagnostics = null;
+    if (API.has('app', 'diagnostics')) {
+      try { nativeDiagnostics = await API.app.diagnostics(); } catch (_) {}
+    }
     var labels = {
       'fs.list': '浏览文件', 'fs.info': '文件详情', 'fs.search': '搜索文件', 'fs.category': '分类浏览',
       'fs.library': '文件工具', 'fs.dirDetail': '目录统计', 'fs.storageDetail': '空间用量',
@@ -7255,6 +6549,30 @@
         head.append(icon('shield', 'dlg-ic'), h('h3', 'dlg-title', '运行诊断'));
         var body = h('div', 'dlg-body');
         body.appendChild(h('p', 'dlg-msg', '本次启动以来的操作统计。耗时包括等待网络的时间，取消单独统计。'));
+        var memory = uiMemorySnapshot();
+        var memoryParts = [];
+        if (memory.heapMb != null) memoryParts.push('JS 堆 ' + memory.heapMb + ' MB');
+        memoryParts.push('DOM ' + memory.domNodes + ' 节点');
+        memoryParts.push('目录缓存 ' + memory.dirCacheEntries + ' 个 / ' + memory.dirCacheItems + ' 条');
+        memoryParts.push('详情缓存 ' + memory.detailCacheEntries + ' 条');
+        body.appendChild(h('p', 'dlg-msg', '界面内存：' + memoryParts.join(' · ')));
+        if (nativeDiagnostics && nativeDiagnostics.webviewMemory) {
+          var webviewMemory = nativeDiagnostics.webviewMemory;
+          if (webviewMemory.supported) {
+            body.appendChild(h('p', 'dlg-msg',
+              'WebView 进程：' + webviewMemory.count + '（Browser ' + webviewMemory.browser +
+              ' · Renderer ' + webviewMemory.renderer + ' · GPU ' + webviewMemory.gpu +
+              ' · Utility ' + webviewMemory.utility + '） · 私有提交 ' +
+              fmtSize(webviewMemory.privateBytes) + ' · 工作集 ' + fmtSize(webviewMemory.workingSetBytes)));
+          }
+        }
+        if (nativeDiagnostics && nativeDiagnostics.lifecycle) {
+          var lifecycle = nativeDiagnostics.lifecycle;
+          body.appendChild(h('p', 'dlg-detail',
+            '界面生命周期：最近释放 ' + (lifecycle.lastReleaseMs || 0) + ' ms · 最近恢复 ' +
+            (lifecycle.lastRestoreMs || 0) + ' ms · 释放失败 ' + (lifecycle.releaseFailures || 0) +
+            ' 次 · 恢复失败 ' + (lifecycle.restoreFailures || 0) + ' 次'));
+        }
         var metrics = h('div', 'diag-metrics');
         [['count','调用'],['successCount','成功'],['errorCount','失败'],['cancelCount','取消'],['slowCount','慢调用']].forEach(function (pair) {
           var cell = h('div', null, pair[1]);
@@ -7480,6 +6798,7 @@
   async function openUpdateSettings() {
     var visit = ++updateSettingsVisit;
     setView('settings');
+    openSettingsSection('services');
     var waitingForCheck = !!(currentHubCheck() || (!state.hub.latest && state.settings.serverOptIn));
     function reveal(useResult) {
       if (state.view !== 'settings' || visit !== updateSettingsVisit) return;
@@ -7639,7 +6958,39 @@
     return s + ' ' + units[i];
   }
 
-  function setView(view) {
+  function applyRestoredDirectorySnapshot() {
+    if (
+      !restoredFromDirectorySnapshot ||
+      state.view !== 'files' ||
+      !state.fid ||
+      !el.listwrap
+    ) {
+      return false;
+    }
+    var fid = state.fid;
+    var scrollTop = restoredSnapshotScroll;
+    restoredFromDirectorySnapshot = false;
+    restoredSnapshotScroll = 0;
+    lastRenderKey = '';
+    // Switching back from a non-file restored view does not guarantee that
+    // the virtual list has been painted yet. Build its scroll extent and
+    // apply the saved offset synchronously, before any pending validation
+    // refresh captures scrollTop.
+    renderRows(listSeq, true);
+    el.listwrap.scrollTop = scrollTop;
+    renderRows(listSeq, true);
+    requestAnimationFrame(function () {
+      if (state.view !== 'files' || state.fid !== fid || !el.listwrap) return;
+      el.listwrap.scrollTop = scrollTop;
+      renderRows(listSeq, true);
+      silentRefreshFiles();
+    });
+    return true;
+  }
+
+  function setView(view, options) {
+    options = options || {};
+    var viewChanged = state.view !== view;
     if (state.view === 'recycle' && view !== 'recycle') clearExpiry();
     if (state.view === 'files' && view !== 'files') dirPrefetchQueue.length = 0;
     if (view === 'feedback' && !state.settings.serverOptIn) view = 'files';
@@ -7647,6 +6998,7 @@
       toast('info', '请先在「功能管理」开启 AI 实验室');
       view = 'features';
     }
+    if (view === 'feedback') mountFeedbackView();
     state.view = view;
     Array.prototype.forEach.call(el.nav.querySelectorAll('.nav-item'), function (b) {
       b.classList.toggle('active', b.dataset.view === view);
@@ -7661,6 +7013,15 @@
     if (view === 'features') renderModulePanel();
     if (el.viewChat) el.viewChat.hidden = view !== 'chat';
     if (el.viewFeedback) el.viewFeedback.hidden = view !== 'feedback';
+    if (document.activeElement && document.activeElement.closest) {
+      var activeView = document.activeElement.closest('.view');
+      if (activeView && activeView.hidden) document.activeElement.blur();
+    }
+    if (viewChanged) {
+      if (typeof window.scrollTo === 'function') window.scrollTo(0, 0);
+      if (document.documentElement) document.documentElement.scrollLeft = 0;
+      if (document.body) document.body.scrollLeft = 0;
+    }
     closeCrumbMenu();
     setTopbarForView();
     if (view === 'files') {
@@ -7671,14 +7032,20 @@
         updateCrumbScrollBtns();
       }
       scheduleRows();
-      if (pendingFilesRefresh) {
+      var restoredSnapshot = applyRestoredDirectorySnapshot();
+      if (pendingFilesRefresh && !options.skipDirectoryRefresh) {
         if (!state.items.length && !needsLoginState() && !state.loading) {
           pendingFilesRefresh = false;
           reloadCurrent();
-        } else {
+        } else if (!restoredSnapshot) {
           silentRefreshFiles();
         }
-      } else if (!state.loadedOnce && !state.loading && !needsLoginState()) {
+      } else if (
+        !restoredSnapshot &&
+        !state.loadedOnce &&
+        !state.loading &&
+        !needsLoginState()
+      ) {
         reloadCurrent();
       }
     }
@@ -7837,6 +7204,67 @@
   }
 
   function bindEvents() {
+    if (typeof window.matchMedia === 'function') {
+      systemThemeMedia = window.matchMedia('(prefers-color-scheme: dark)');
+      var syncSystemTheme = function () {
+        if (state.settings.theme === 'system') applyTheme('system');
+      };
+      if (typeof systemThemeMedia.addEventListener === 'function') {
+        systemThemeMedia.addEventListener('change', syncSystemTheme);
+        unsubs.push(function () { systemThemeMedia.removeEventListener('change', syncSystemTheme); });
+      } else if (typeof systemThemeMedia.addListener === 'function') {
+        systemThemeMedia.addListener(syncSystemTheme);
+        unsubs.push(function () { systemThemeMedia.removeListener(syncSystemTheme); });
+      }
+    }
+    initSettingsNavigation();
+    if (el.settingsNavList) {
+      el.settingsNavList.addEventListener('click', function (event) {
+        var button = event.target.closest ? event.target.closest('[data-settings-section]') : null;
+        if (button) selectSettingsSection(button.dataset.settingsSection);
+      });
+      el.settingsNavList.addEventListener('keydown', function (event) {
+        var button = event.target.closest ? event.target.closest('[data-settings-section]') : null;
+        if (!button) return;
+        var buttons = settingsNavButtons().filter(function (item) { return !item.hidden; });
+        var index = buttons.indexOf(button);
+        var next = -1;
+        if (event.key === 'ArrowDown' || event.key === 'ArrowRight') next = (index + 1) % buttons.length;
+        else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') next = (index - 1 + buttons.length) % buttons.length;
+        else if (event.key === 'Home') next = 0;
+        else if (event.key === 'End') next = buttons.length - 1;
+        if (next < 0 || !buttons[next]) return;
+        event.preventDefault();
+        selectSettingsSection(buttons[next].dataset.settingsSection, { focusButton: true });
+      });
+    }
+    if (el.settingsSearch) {
+      el.settingsSearch.addEventListener('input', function () {
+        filterSettingsNavigation(el.settingsSearch.value);
+      });
+      el.settingsSearch.addEventListener('keydown', function (event) {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        el.settingsSearch.value = '';
+        filterSettingsNavigation('');
+      });
+    }
+    function scrollSettingsCategories(delta) {
+      if (!el.settingsNavList) return;
+      el.settingsNavList.scrollLeft += delta;
+      updateSettingsNavArrows();
+    }
+    if (el.settingsNavPrev) el.settingsNavPrev.addEventListener('click', function () { scrollSettingsCategories(-180); });
+    if (el.settingsNavNext) el.settingsNavNext.addEventListener('click', function () { scrollSettingsCategories(180); });
+    if (el.settingsNavList) el.settingsNavList.addEventListener('scroll', updateSettingsNavArrows);
+    if (el.btnNotifications) el.btnNotifications.addEventListener('click', toggleNotificationCenter);
+    if (el.btnNotifClear) {
+      el.btnNotifClear.addEventListener('click', function () {
+        noticeMap.clear();
+        renderNotifications();
+        closeNotificationCenter();
+      });
+    }
     // 导航
     el.nav.addEventListener('click', function (e) {
       var btn = e.target.closest ? e.target.closest('.nav-item') : null;
@@ -8305,7 +7733,7 @@
     [el.btnTransferPrev, el.btnTransferNext].forEach(function (button, index) {
       if (!button) return;
       button.addEventListener('click', function () {
-        transferPage += index ? 1 : -1;
+        moveTransferPage(index ? 1 : -1);
         el.tlist.scrollTop = 0;
         renderTransfers(true);
       });
@@ -8348,23 +7776,28 @@
       updatePerfWarning();
       saveSettings({ downloadConcurrency: v });
     });
-    if (el.downParallel) {
-      el.downParallel.addEventListener('input', updatePerfWarning);
-      el.downParallel.addEventListener('change', function () {
-        var v = minInt(el.downParallel.value, 1, 16);
-        el.downParallel.value = v;
+    if (el.downSegments) {
+      el.downSegments.addEventListener('input', updatePerfWarning);
+      el.downSegments.addEventListener('change', function () {
+        var v = minInt(el.downSegments.value, 0, 4);
+        el.downSegments.value = v;
         updatePerfWarning();
-        saveSettings({ downloadParallel: v });
+        saveSettings({ downloadSegments: v });
+      });
+    }
+    if (el.releaseWebView) {
+      el.releaseWebView.addEventListener('change', function () {
+        saveSettings({ releaseWebViewInBackground: el.releaseWebView.checked });
+      });
+    }
+    if (el.closeAction) {
+      el.closeAction.addEventListener('change', function () {
+        saveSettings({ closeAction: el.closeAction.value });
       });
     }
     if (el.metadataTimeout) el.metadataTimeout.addEventListener('change', function () {
       saveSettings({ backgroundMetadataTimeoutSeconds: minInt(el.metadataTimeout.value, 0, 6) });
     });
-    if (el.downStrategy) el.downStrategy.addEventListener('change', function () {
-      saveSettings({ downloadStrategy: el.downStrategy.value });
-    });
-    if (el.downChannel) el.downChannel.addEventListener('change', function () { selectDownloadChannel(el.downChannel.value); });
-    if (el.btnSwitchStandard) el.btnSwitchStandard.addEventListener('click', function () { selectDownloadChannel('standard'); });
     if (el.btnQrLogin2) el.btnQrLogin2.addEventListener('click', doQrLogin);
     if (el.setHubOptIn) {
       el.setHubOptIn.addEventListener('click', function (e) {
@@ -8373,7 +7806,7 @@
         setHubOptIn(b.dataset.hubOptin === 'on');
       });
     }
-    var channel = $('hub-update-channel');
+    var channel = el.hubUpdateChannel || $('hub-update-channel');
     if (channel) channel.addEventListener('change', async function () {
       var selected = channel.value;
       var pendingCheck = currentHubCheck();
@@ -8386,7 +7819,7 @@
       renderHubUpdateResult(null);
       if (state.settings.serverOptIn) await checkHubUpdate({ silent: false });
     });
-    var targeted = $('hub-ann-targeting');
+    var targeted = el.hubAnnTargeting || $('hub-ann-targeting');
     if (targeted) targeted.addEventListener('change', async function () {
       if (!await saveSettings({ announcementTargeting: targeted.checked })) return;
       await initHubOnBoot();
@@ -8406,6 +7839,7 @@
     var cancelProfile = $('btn-profile-cancel');
     if (cancelProfile) cancelProfile.addEventListener('click', function () { changeProfileLocation(true); });
     if (el.btnHubCheck) el.btnHubCheck.addEventListener('click', function () { checkHubUpdate({ silent: false }); });
+    if (el.btnDiagnostics) el.btnDiagnostics.addEventListener('click', openHubLogPreviewModal);
     if (el.btnHubLogs) el.btnHubLogs.addEventListener('click', openHubLogPreviewModal);
     if (el.btnHubDownload) el.btnHubDownload.addEventListener('click', function () { downloadHubUpdate(false); });
     if (el.btnHubUpdateAll) el.btnHubUpdateAll.addEventListener('click', function () { downloadHubUpdate(true); });
@@ -8442,11 +7876,6 @@
       var button = event.target.closest('[data-feature-welcome]');
       if (button) applyFeaturePreset(button.dataset.featureWelcome);
     });
-    if (el.btnCopyQq) {
-      el.btnCopyQq.addEventListener('click', function () {
-        copyText('1054152586', 'QQ 群号（1054152586）');
-      });
-    }
     el.btnVerify.addEventListener('click', async function () {
       try {
         var s = await API.auth.verify();
@@ -8469,16 +7898,40 @@
       if (el.crumbMenu && !el.crumbMenu.hidden && (!e.target.closest || (!e.target.closest('#crumb-menu') && !e.target.closest('.crumb-ellipsis')))) {
         closeCrumbMenu();
       }
+      if (el.notifPopover && !el.notifPopover.hidden
+          && (!e.target.closest || (!e.target.closest('#notif-popover') && !e.target.closest('#btn-notifications')))) {
+        closeNotificationCenter();
+      }
+      if (el.accountPopover && !el.accountPopover.hidden
+          && (!e.target.closest || (!e.target.closest('#account-popover') && !e.target.closest('#account-summary')))) {
+        closeAccountPopover();
+      }
     });
     window.addEventListener('mouseup', function (e) {
       if (state.view !== 'files' || hasActiveOverlay()) return;
       if (e.button === 3) { e.preventDefault(); goBack(); }
       else if (e.button === 4) { e.preventDefault(); goForward(); }
     });
-    window.addEventListener('resize', function () { closeCtx(); closeCrumbMenu(); updateCrumbScrollBtns(); });
+    window.addEventListener('resize', function () {
+      closeCtx();
+      closeCrumbMenu();
+      if (el.notifPopover && !el.notifPopover.hidden) positionPopover(el.notifPopover, el.btnNotifications);
+      if (el.accountPopover && !el.accountPopover.hidden) positionPopover(el.accountPopover, $('account-summary'));
+      updateCrumbScrollBtns();
+      updateSettingsNavArrows();
+    });
     window.addEventListener('blur', function () { closeCtx(); closeCrumbMenu(); });
     document.addEventListener('visibilitychange', function () {
-      if (document.hidden) { stopAutoRefreshLoop(true); dirPrefetchQueue.length = 0; return; }
+      if (document.hidden) {
+        stopAutoRefreshLoop(true);
+        dirPrefetchQueue.length = 0;
+        scheduleBackgroundMemoryTrim();
+        return;
+      }
+      if (backgroundMemoryTrimTimer) {
+        clearTimeout(backgroundMemoryTrimTimer);
+        backgroundMemoryTrimTimer = null;
+      }
       startAutoRefreshLoop();
       if (state.view === 'files') { lastRenderKey = ''; scheduleRows(); }
       if (pendingFilesRefresh) {
@@ -8560,6 +8013,8 @@
       if (hasActiveOverlay()) return;
 
       if (e.key === 'Escape' && !typing) {
+        if (el.notifPopover && !el.notifPopover.hidden) { closeNotificationCenter(true); return; }
+        if (el.accountPopover && !el.accountPopover.hidden) { closeAccountPopover(true); return; }
         if (!el.ctx.hidden) { closeCtx(); return; }
         if (el.crumbMenu && !el.crumbMenu.hidden) { closeCrumbMenu(); return; }
         if (state.view === 'files') {
@@ -8777,6 +8232,13 @@
 
   function cacheEls() {
     el.banners = $('banners');
+    el.btnNotifications = $('btn-notifications');
+    el.notifCount = $('notif-count');
+    el.notifPopover = $('notif-popover');
+    el.notifList = $('notif-list');
+    el.notifEmpty = $('notif-empty');
+    el.btnNotifClear = $('btn-notif-clear');
+    el.accountPopover = $('account-popover');
     el.nav = $('nav');
     el.navChat = $('nav-chat');
     el.agentCard = $('agent-card');
@@ -8829,6 +8291,13 @@
     el.recycleFoot = $('recycle-foot');
     el.viewTransfers = $('view-transfers');
     el.viewSettings = $('view-settings');
+    el.settingsSearch = $('settings-search');
+    el.settingsNavList = $('settings-nav-list');
+    el.settingsNavEmpty = $('settings-nav-empty');
+    el.settingsSearchSummary = $('settings-search-summary');
+    el.settingsNavPrev = $('settings-nav-prev');
+    el.settingsNavNext = $('settings-nav-next');
+    el.settingsContentPane = $('settings-content-pane');
     el.viewFeatures = $('view-features');
     el.viewFeedback = $('view-feedback');
     el.fileSubbar = $('file-subbar');
@@ -8866,6 +8335,10 @@
     el.btnResumeAll = $('btn-resume-all');
     el.btnRetryFailed = $('btn-retry-failed');
     el.transfersSummary = $('transfers-summary');
+    el.transferMetricActive = $('transfer-metric-active');
+    el.transferMetricPaused = $('transfer-metric-paused');
+    el.transferMetricFinished = $('transfer-metric-finished');
+    el.transferMetricFailed = $('transfer-metric-failed');
     el.btnClearFinished = $('btn-clear-finished');
     el.transferSelection = $('transfer-selection');
     el.transferSelectAll = $('transfer-select-all');
@@ -8878,25 +8351,28 @@
     el.setAskDlDir = $('set-ask-dl-dir');
     el.upConc = $('set-up-conc');
     el.downConc = $('set-down-conc');
+    el.downSegments = $('set-down-segments');
+    el.releaseWebView = $('set-release-webview');
+    el.closeAction = $('set-close-action');
+    el.closeSummary = $('set-close-summary');
+    el.closeWarning = $('set-close-warning');
+    el.closeWarningText = $('set-close-warning-text');
     el.upPart = $('set-up-part');
-    el.downParallel = $('set-down-parallel');
     el.metadataTimeout = $('set-metadata-timeout');
-    el.downStrategy = $('set-down-strategy');
-    el.downChannel = $('set-down-channel');
-    el.transferFastBanner = $('transfer-fast-banner');
-    el.transferFastBannerText = $('transfer-fast-banner-text');
-    el.btnSwitchStandard = $('btn-switch-standard');
     el.btnQrLogin2 = $('btn-qr-login-2');
     el.setPerfWarn = $('set-perf-warn');
     el.setPerfWarnText = $('set-perf-warn-text');
     el.themeSeg = $('set-theme');
-    el.btnCopyQq = $('btn-copy-qq');
     el.aiBetaHint = $('ai-beta-hint');
+    el.settingsServicesEmpty = $('settings-services-empty');
     // 作者服务器与反馈
     el.hubCard = $('hub-card');
     el.hubStatusBadge = $('hub-status-badge');
     el.hubConsentNote = $('hub-consent-note');
     el.hubCryptoText = $('hub-crypto-text');
+    el.hubUpdateChannel = $('hub-update-channel');
+    el.hubAnnTargeting = $('hub-ann-targeting');
+    el.btnDiagnostics = $('btn-diagnostics');
     el.setHubOptIn = $('set-hub-optin');
     el.hubUpdateSummary = $('hub-update-summary');
     el.btnHubCheck = $('btn-hub-check');
@@ -8958,11 +8434,7 @@
       }
     }));
     if (API.app && typeof API.app.onOpenView === 'function') {
-      unsubs.push(API.app.onOpenView(function (payload) {
-        var view = payload && payload.view ? String(payload.view) : 'files';
-        if (view === 'transfers' || view === 'files' || view === 'features' || view === 'settings') setView(view);
-        if (payload && payload.fid) navigate(String(payload.fid), '');
-      }));
+      unsubs.push(API.app.onOpenView(applyOpenViewRequest));
     }
     if (API.app && typeof API.app.onSettingsSync === 'function') {
       unsubs.push(API.app.onSettingsSync(function (saved) {
@@ -8972,13 +8444,12 @@
 
     unsubs.push(API.transfer.onUpdate(function (tasks) {
       if (!Array.isArray(tasks)) return;
-      transferSeq += 1;
-      transferRevision = null;
+      invalidateTransferStream();
       receiveTransferRows(tasks, true);
     }));
     if (API.has('transfer', 'onRevision')) {
       unsubs.push(API.transfer.onRevision(function (revision) {
-        if (revision !== transferRevision) refreshTransfers();
+        if (revisionNeedsRefresh(revision)) refreshTransfers();
       }));
     }
     if (API.has('transfer', 'onAccessReset')) {
@@ -8994,6 +8465,40 @@
     unsubs.push(API.onNeedLogin(function () { showExpiredBanner(); }));
   }
 
+  function applyOpenViewRequest(payload) {
+    var view = payload && payload.view ? String(payload.view) : 'files';
+    if (view === 'transfers' || view === 'files' || view === 'features' || view === 'settings') {
+      setView(view);
+    }
+    if (payload && payload.fid) navigate(String(payload.fid), '');
+  }
+
+  var closeRequestPending = false;
+
+  function handleCloseRequested(options) {
+    if (closeRequestPending) return;
+    closeRequestPending = true;
+    closeActionDialog(options || {}).then(function (choice) {
+      if (!choice) {
+        closeRequestPending = false;
+        return;
+      }
+      var previous = state.settings.closeAction || 'ask';
+      if (choice.remember) state.settings.closeAction = choice.action;
+      return API.app.closeChoice(choice).then(function (result) {
+        if (choice.remember && result && result.settings) acceptSettings(result.settings);
+        closeRequestPending = false;
+      }).catch(function (err) {
+        if (choice.remember) state.settings.closeAction = previous;
+        closeRequestPending = false;
+        reportError(err, '关闭窗口失败');
+      });
+    }).catch(function (err) {
+      closeRequestPending = false;
+      reportError(err, '显示关闭选项失败');
+    });
+  }
+
   async function boot() {
     var bootStartedAt = performance.now();
     cacheEls();
@@ -9001,7 +8506,7 @@
     try {
       if (typeof localStorage !== 'undefined') {
         var cachedTheme = localStorage.getItem('qk-theme');
-        if (cachedTheme === 'dark' || cachedTheme === 'light') {
+        if (cachedTheme === 'dark' || cachedTheme === 'light' || cachedTheme === 'system') {
           state.settings.theme = cachedTheme;
           applyTheme(cachedTheme);
         }
@@ -9022,6 +8527,21 @@
       });
     }
     bindEvents();
+    if (API.app && typeof API.app.onCloseRequested === 'function') {
+      unsubs.push(API.app.onCloseRequested(function (payload) {
+        if (API.app && typeof API.app.consumeCloseRequest === 'function') {
+          API.app.consumeCloseRequest().catch(function () {});
+        }
+        handleCloseRequested(payload);
+      }));
+    }
+    if (API.app && typeof API.app.consumeCloseRequest === 'function') {
+      API.app.consumeCloseRequest().then(function (pending) {
+        if (pending) handleCloseRequested(pending);
+      }).catch(function () {});
+    }
+    deferUnusedSettingsPanels('storage');
+    deferFeedbackView();
     setupDragDrop();
     if (typeof API.dialog.onDragEnter === 'function') {
       unsubs.push(API.dialog.onDragEnter(function () { showDropMask(); }));
@@ -9126,6 +8646,27 @@
       bootPhases.firstUsableMs = Math.round(performance.now());
     }
     await settingsTask;
+    var restoredUi = loggedIn && restoreBackgroundUiState();
+    var restoredDirectorySnapshot = restoredUi && restoredFromDirectorySnapshot;
+    if (restoredUi) {
+      // A restored snapshot must reach its saved scroll position before its
+      // background validation starts; otherwise that validation captures 0
+      // and snaps the list back to the top when its response arrives.
+      setView(state.view, {
+        skipDirectoryRefresh: restoredFromDirectorySnapshot && state.view === 'files'
+      });
+      updateSortIndicators();
+      updateFilterPills();
+      applyViewMode(state.viewMode, false);
+      renderCrumbs();
+    }
+    // Registering readiness after the listeners and restored view are in place
+    // lets a newly created WebView consume an openView request exactly once.
+    if (API.app && typeof API.app.rendererReady === 'function') {
+      API.app.rendererReady().then(function (pending) {
+        if (pending) applyOpenViewRequest(pending);
+      }).catch(function () {});
+    }
     // Confirm an installed replacement after the local account and settings have
     // loaded. First cloud-folder access and onboarding run after this handshake.
     if (API.has('hub', 'uiReady')) {
@@ -9138,8 +8679,20 @@
     if (loggedIn) {
       refreshQuota();
       var listStartedAt = performance.now();
-      bootPhases.firstListOk = (await loadPage({ reset: true })) === true;
-      bootPhases.firstListMs = Math.round(performance.now() - listStartedAt);
+      if (restoredUi && restoredDirectorySnapshot) {
+        bootPhases.snapshotRestored = true;
+        bootPhases.firstListOk = true;
+        bootPhases.firstListMs = 0;
+        renderStatusBar();
+        banner(
+          'directory-snapshot',
+          'info',
+          '正在显示上次目录快照，后台校验中；在完成前内容可能已过期。'
+        );
+      } else {
+        bootPhases.firstListOk = (await loadPage({ reset: true })) === true;
+        bootPhases.firstListMs = Math.round(performance.now() - listStartedAt);
+      }
       bootPhases.firstUsableMs = Math.round(performance.now());
     }
     performance.mark('qdl-ui-ready');
@@ -9167,6 +8720,8 @@
   }
 
   // 便于在浏览器控制台做自检（例如 QKUI.state）
+  window.__qdlPrepareBackground = prepareBackgroundRelease;
+  window.__qdlCancelBackgroundRelease = cancelBackgroundRelease;
   window.QKUI = {
     state: state,
     toast: toast,
@@ -9192,6 +8747,9 @@
     checkClipboardForShareLink: checkClipboardForShareLink,
     loadRecycle: loadRecycle,
     getRowCount: function () { return rowMap.size; },
+    memorySnapshot: uiMemorySnapshot,
+    trimInactiveCaches: trimInactiveCaches,
+    restoreBackgroundState: restoreBackgroundUiState,
     version: (state.appInfo && state.appInfo.version) || ''
   };
 })();

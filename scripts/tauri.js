@@ -20,30 +20,18 @@ const remap = new Map([
   [path.resolve(env.CARGO_HOME || path.join(homedir(), '.cargo')), '/cargo'],
   [path.resolve(target), '/build'],
 ]);
-const privateSource = 'crates/quark-transfer/src/engine_private';
-const engineRoot = path.join(root, privateSource);
-const sourceNames = release && fs.existsSync(engineRoot)
-  ? fs.readdirSync(engineRoot, { recursive: true })
-    .map(name => name.split(path.sep).join('/'))
-    .filter(name => name.endsWith('.rs'))
-    .sort()
-  : [];
 const buildEnv = { ...env };
+const releaseLicenses = [
+  'licenses/AGPL-3.0-only.txt',
+  'licenses/LICENSING.md',
+  'licenses/THIRD_PARTY_LICENSES.md',
+  'licenses/libquarkpan/LICENSE',
+];
 if (release) {
   const userFlags = env.CARGO_ENCODED_RUSTFLAGS !== undefined
     ? env.CARGO_ENCODED_RUSTFLAGS.split('\x1f').filter(Boolean)
     : (env.RUSTFLAGS || '').split(/\s+/).filter(Boolean);
   const remaps = [...remap].map(([dir, replacement]) => `--remap-path-prefix=${dir}=${replacement}`);
-  // Rust sources may be named relative to the workspace or by an absolute path.
-  // Give release-only private source spans opaque paths for panic diagnostics.
-  sourceNames.forEach((name, index) => {
-    const display = `/qdl-engine/${index + 1}.rs`;
-    for (const file of [`crates/quark-transfer/src/engine_private/${name}`, `src/engine_private/${name}`, path.join(engineRoot, name)]) {
-      for (const variant of new Set([file, file.split('/').join(path.sep)])) {
-        remaps.push(`--remap-path-prefix=${variant}=${display}`);
-      }
-    }
-  });
   buildEnv.CARGO_ENCODED_RUSTFLAGS = [...userFlags, ...remaps].join('\x1f');
 }
 
@@ -68,24 +56,16 @@ child.on('exit', (code, signal) => {
         throw new Error(`Release binary contains an unremapped ${replacement} build path.`);
       }
     }
-    for (const pathMarker of ['_qdl_private_engine_stage', 'src/engine_private/', 'src\\engine_private\\']) {
-      if (binary.includes(Buffer.from(pathMarker)) || binary.includes(Buffer.from(pathMarker, 'utf16le'))) {
-        throw new Error('Release binary contains an unremapped private source path.');
-      }
-    }
     if (targetPlatform === 'darwin') {
       const segments = spawnSync('otool', ['-l', binaryPath], { encoding: 'utf8' });
-      const exports = spawnSync('nm', ['-gU', binaryPath], { encoding: 'utf8' });
-      if (segments.status !== 0 || exports.status !== 0 || /segname\s+__DWARF/.test(segments.stdout)
-          || /nlocalsym\s+[1-9]/.test(segments.stdout) || /engine_private|quark_transfer.*engine/.test(exports.stdout)) {
-        throw new Error('macOS release retains debug sections, local symbols, or private exports.');
+      if (segments.status !== 0 || /segname\s+__DWARF/.test(segments.stdout)
+          || /nlocalsym\s+[1-9]/.test(segments.stdout)) {
+        throw new Error('macOS release retains debug sections or local symbols.');
       }
     } else if (targetPlatform === 'linux') {
       const sections = spawnSync('readelf', ['-SW', binaryPath], { encoding: 'utf8' });
-      const exports = spawnSync('readelf', ['--dyn-syms', '--wide', binaryPath], { encoding: 'utf8' });
-      if (sections.status !== 0 || exports.status !== 0 || /\.(?:debug_\w+|zdebug_\w+|symtab)\s/.test(sections.stdout)
-          || /engine_private|quark_transfer.*engine/.test(exports.stdout)) {
-        throw new Error('Linux release retains debug sections, local symbols, or private exports.');
+      if (sections.status !== 0 || /\.(?:debug_\w+|zdebug_\w+|symtab)\s/.test(sections.stdout)) {
+        throw new Error('Linux release retains debug sections or local symbols.');
       }
     } else if (targetPlatform === 'win32') {
       const header = binary.readUInt32LE(0x3c);
@@ -104,6 +84,14 @@ child.on('exit', (code, signal) => {
   const config = JSON.parse(fs.readFileSync(path.join(root, 'src-tauri/tauri.conf.json'), 'utf8'));
   const app = path.join(releaseTarget, 'bundle/macos', config.productName + '.app');
   if (!fs.existsSync(app)) return;
+  for (const relative of releaseLicenses) {
+    const license = path.join(app, 'Contents/Resources', relative);
+    if (!fs.existsSync(license) || fs.statSync(license).size === 0) {
+      process.stderr.write(`macOS bundle is missing release license resource: ${relative}\n`);
+      process.exitCode = 1;
+      return;
+    }
+  }
   const verify = () => spawnSync('codesign', ['--verify', '--deep', '--strict', app], { stdio: 'ignore' });
   if (verify().status === 0) return;
   // Some unsigned Tauri bundles retain only the executable's resource seal.

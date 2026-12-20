@@ -43,6 +43,13 @@ for attempt in 1 2 3; do
   sleep 1
 done
 wmctrl -ic "$(printf '0x%x' "$window")" 2>/dev/null || xdotool windowclose "$window" 2>/dev/null || true
+# Fresh profiles use the "ask" close policy. The tray choice is autofocused;
+# move backward through Cancel to "Quit application" so the package exits.
+sleep 1
+if kill -0 "$app_pid" 2>/dev/null; then
+  wmctrl -ia "$window" 2>/dev/null || true
+  xdotool key --clearmodifiers shift+Tab shift+Tab Return 2>/dev/null || true
+fi
 timeout 15s tail --pid="$app_pid" -f /dev/null
 wait "$app_pid"
 app_pid=

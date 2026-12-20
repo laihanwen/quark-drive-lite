@@ -130,14 +130,8 @@ pub(crate) fn earliest_critical_cookie_expiry_ms(doc: &Value) -> Option<i64> {
 /// Retire the separate authorization material left by older builds.
 /// Never copy a ticket, device ID or an old rejection into the active session.
 pub(crate) fn retire_legacy_auth(doc: &mut Value) -> bool {
-    doc.as_object_mut().is_some_and(|obj| obj.remove("auxAuth").is_some())
-}
-
-pub(crate) fn fast_selected(doc: &Value) -> bool {
-    doc["settings"]["downloadChannel"] == "fast"
-        && doc["expired"] != true
-        && doc["accountBinding"].as_str().is_some_and(|v| !v.is_empty())
-        && doc["fastDownloadBinding"] == doc["accountBinding"]
+    doc.as_object_mut()
+        .is_some_and(|obj| obj.remove("auxAuth").is_some())
 }
 
 pub(crate) fn account_state(doc: &Value) -> Value {
@@ -150,9 +144,7 @@ pub(crate) fn account_state(doc: &Value) -> Value {
         "avatar": inline_avatar(&account["avatar"]).unwrap_or(""),
         "memberLabel": member_label(account),
         "memberTier": normalized_member_tier_token(account["memberTier"].as_str().unwrap_or("")),
-        "userId": account["userId"].as_str().unwrap_or(""),
-        "fastCredReady": logged_in,
-        "fastReauthRequired": false
+        "userId": account["userId"].as_str().unwrap_or("")
     })
 }
 pub(crate) fn member_label(account: &Value) -> &str {
@@ -196,8 +188,7 @@ pub(crate) fn classify_member_tier(env: &Value) -> Option<&'static str> {
         if let Some(identities) = container["identity"].as_array() {
             for item in identities {
                 let id_type = item["user_identity_type"].as_i64();
-                if id_type == Some(4)
-                    || (id_type != Some(5) && item["extra"]["vip88_new"] == true)
+                if id_type == Some(4) || (id_type != Some(5) && item["extra"]["vip88_new"] == true)
                 {
                     has_vip88_identity = true;
                 }
@@ -234,8 +225,12 @@ pub(crate) fn classify_member_tier(env: &Value) -> Option<&'static str> {
             for (k, v) in obj {
                 if k.to_ascii_uppercase().contains("88")
                     && (v.as_i64() == Some(4)
-                        || v.as_str()
-                            .is_some_and(|s| matches!(s.to_ascii_uppercase().as_str(), "VALID" | "EFFECTIVE" | "ACTIVE")))
+                        || v.as_str().is_some_and(|s| {
+                            matches!(
+                                s.to_ascii_uppercase().as_str(),
+                                "VALID" | "EFFECTIVE" | "ACTIVE"
+                            )
+                        }))
                 {
                     has_88vip_marker = true;
                 }
@@ -256,7 +251,10 @@ pub(crate) fn classify_member_tier(env: &Value) -> Option<&'static str> {
         _ if has_vip88_identity => Some("88VIP"),
         Some(other) => {
             if has_88vip_marker
-                && matches!(other, "VIP" | "MINI_VIP" | "EXP_SVIP" | "EXP_VIP" | "NORMAL")
+                && matches!(
+                    other,
+                    "VIP" | "MINI_VIP" | "EXP_SVIP" | "EXP_VIP" | "NORMAL"
+                )
             {
                 Some("88VIP")
             } else {
@@ -334,7 +332,8 @@ pub(crate) fn shared_login_header(doc: &Value, profile_url: &reqwest::Url) -> Op
     let drive = cookie_header_for_path(doc, "/1/clouddrive/config");
     let profile = cookie_header_for_url(doc, profile_url);
     fn auth_pairs(header: &str) -> Vec<(&str, &str)> {
-        let mut pairs: Vec<_> = header.split("; ")
+        let mut pairs: Vec<_> = header
+            .split("; ")
             .filter_map(|pair| pair.split_once('='))
             .filter(|(name, _)| is_quark_auth_cookie(name))
             .collect();
@@ -342,7 +341,9 @@ pub(crate) fn shared_login_header(doc: &Value, profile_url: &reqwest::Url) -> Op
         pairs
     }
     let pairs = auth_pairs(&drive);
-    if !pairs.iter().any(|(name, value)| matches!(*name, "__pus" | "__puus" | "__kps") && !value.is_empty())
+    if !pairs
+        .iter()
+        .any(|(name, value)| matches!(*name, "__pus" | "__puus" | "__kps") && !value.is_empty())
         || pairs.windows(2).any(|p| p[0].0 == p[1].0)
         || pairs != auth_pairs(&profile)
     {
@@ -363,8 +364,15 @@ pub(crate) fn summarize_set_cookie_names(headers: &[String]) -> Vec<String> {
             .filter(|d| !d.is_empty())
             .unwrap_or_else(|| "host".to_owned());
         let path = parsed.path().unwrap_or("-");
-        let empty_tag = if parsed.value().is_empty() { ",empty" } else { "" };
-        out.push(format!("{}(dom={dom},path={path}{empty_tag})", parsed.name()));
+        let empty_tag = if parsed.value().is_empty() {
+            ",empty"
+        } else {
+            ""
+        };
+        out.push(format!(
+            "{}(dom={dom},path={path}{empty_tag})",
+            parsed.name()
+        ));
     }
     out
 }
@@ -414,7 +422,10 @@ pub(crate) fn merge_set_cookie_for_host(
     response_path: &str,
     widen_domainless_auth: bool,
 ) -> bool {
-    let origin = origin_host.trim().trim_start_matches('.').to_ascii_lowercase();
+    let origin = origin_host
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
     let original = doc["cookies"].clone();
     let mut cookies = doc["cookies"].as_array().cloned().unwrap_or_default();
     let now = now_ms();
@@ -521,35 +532,33 @@ pub(crate) fn merge_set_cookie_for_host(
 }
 pub(crate) fn settings(doc: &Value) -> Value {
     let mut defaults = json!({
-            "downloadDir":dirs::download_dir().unwrap_or_else(std::env::temp_dir).to_string_lossy(),
-            "askDownloadDir":false,
-            "uploadConcurrency":3,
-            "downloadConcurrency":2,
-            "downloadChannel":"standard",
-            "downloadParallel":16,
-            "backgroundMetadataTimeoutSeconds":6,
-            "downloadStrategy":"auto",
-            "uploadPartConcurrency":4,
-            "theme":"light",
-            "aiBetaEnabled":false,
-            "floatingTransferBall":false,
-            "floatingUnarchiveWindow":false,
-            "serverOptIn":false,
-            "telemetryOptIn":false,
-            "updateChannel":"stable",
-            "announcementTargeting":false,
-            "serverPrompted":false,
-            "tutorialSeen":false,
-            "clipboardShareDetect":true,
-            "viewMode":"list",
-            "sortBy":"file_type:asc,updated_at:desc"
-        });
+        "downloadDir":dirs::download_dir().unwrap_or_else(std::env::temp_dir).to_string_lossy(),
+        "askDownloadDir":false,
+        "uploadConcurrency":3,
+        "downloadConcurrency":2,
+        "downloadSegments":1,
+        "backgroundMetadataTimeoutSeconds":6,
+        "uploadPartConcurrency":4,
+        "releaseWebViewInBackground":false,
+        "closeAction":"ask",
+        "trayHintShown":false,
+        "theme":"system",
+        "themeExplicit":false,
+        "aiBetaEnabled":false,
+        "floatingTransferBall":false,
+        "floatingUnarchiveWindow":false,
+        "serverOptIn":false,
+        "telemetryOptIn":false,
+        "updateChannel":"stable",
+        "announcementTargeting":false,
+        "serverPrompted":false,
+        "tutorialSeen":false,
+        "clipboardShareDetect":true,
+        "viewMode":"list",
+        "sortBy":"file_type:asc,updated_at:desc"
+    });
     crate::features::legacy_defaults(&mut defaults);
-    let mut result = merge_settings(defaults, doc["settings"].clone());
-    if !fast_selected(doc) {
-        result["downloadChannel"] = json!("standard");
-    }
-    result
+    merge_settings(defaults, doc["settings"].clone())
 }
 pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
     let Some(p) = patch.as_object() else {
@@ -563,16 +572,27 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
     {
         base["downloadDir"] = json!(dir);
     }
-    if let Some(seconds) = p.get("backgroundMetadataTimeoutSeconds").and_then(Value::as_u64) {
+    if let Some(seconds) = p
+        .get("backgroundMetadataTimeoutSeconds")
+        .and_then(Value::as_u64)
+    {
         base["backgroundMetadataTimeoutSeconds"] = json!(seconds);
     }
     if let Some(ask) = p.get("askDownloadDir").and_then(Value::as_bool) {
         base["askDownloadDir"] = json!(ask);
     }
+    if let Some(release) = p.get("releaseWebViewInBackground").and_then(Value::as_bool) {
+        base["releaseWebViewInBackground"] = json!(release);
+    }
+    if let Some(action @ ("ask" | "tray" | "quit")) = p.get("closeAction").and_then(Value::as_str) {
+        base["closeAction"] = json!(action);
+    }
+    if let Some(shown) = p.get("trayHintShown").and_then(Value::as_bool) {
+        base["trayHintShown"] = json!(shown);
+    }
     for key in [
         "uploadConcurrency",
         "downloadConcurrency",
-        "downloadParallel",
         "uploadPartConcurrency",
     ] {
         if let Some(value) = p
@@ -586,22 +606,19 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
             base[key] = json!((value.floor().clamp(1.0, 1_000_000.0) as i64).max(1));
         }
     }
-    if let Some(strategy) = p
-        .get("downloadStrategy")
-        .and_then(Value::as_str)
-        .filter(|s| ["auto", "sequential", "parallel"].contains(s))
+    if let Some(value) = p
+        .get("downloadSegments")
+        .and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
+        .filter(|v| v.is_finite())
     {
-        base["downloadStrategy"] = json!(strategy);
+        base["downloadSegments"] = json!(value.floor().clamp(0.0, 4.0) as i64);
     }
-    if let Some(ch) = p
-        .get("downloadChannel")
-        .and_then(Value::as_str)
-        .filter(|s| ["fast", "standard"].contains(s))
-    {
-        base["downloadChannel"] = json!(ch);
-    }
-    if let Some(theme) = p.get("theme") {
-        base["theme"] = json!(if theme == "dark" { "dark" } else { "light" });
+    if let Some(theme @ ("light" | "dark" | "system")) = p.get("theme").and_then(Value::as_str) {
+        base["theme"] = json!(theme);
+        base["themeExplicit"] = json!(true);
     }
     if let Some(channel @ ("stable" | "beta")) = p.get("updateChannel").and_then(Value::as_str) {
         base["updateChannel"] = json!(channel);
@@ -642,6 +659,15 @@ pub(crate) fn merge_settings(mut base: Value, patch: Value) -> Value {
         base["sortBy"] = json!(sort_by);
     }
     base
+}
+
+pub(crate) fn retire_legacy_download_settings(doc: &mut Value) -> bool {
+    let Some(settings) = doc.get_mut("settings").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let removed_parallel = settings.remove("downloadParallel").is_some();
+    let removed_strategy = settings.remove("downloadStrategy").is_some();
+    removed_parallel || removed_strategy
 }
 pub(crate) fn merge_cached_user_info(info: &mut Value, cached: &Value) {
     // Reuse only normalized fields of this same generation, never raw API data.
@@ -847,16 +873,26 @@ mod tests {
     }
     #[test]
     fn settings_bounds_and_unknown_field_rejection() {
+        assert_eq!(settings(&json!({}))["theme"], "system");
         let s = merge_settings(
             settings(&json!({})),
             json!({"uploadConcurrency":999,"downloadParallel":0,"askDownloadDir":true,"downloadDir":false,"theme":"dark","cookie":"never"}),
         );
         assert_eq!(s["uploadConcurrency"], 999);
-        assert_eq!(s["downloadParallel"], 1);
+        assert!(s.get("downloadParallel").is_none());
         assert_eq!(s["askDownloadDir"], true);
         assert_eq!(s["theme"], "dark");
+        assert_eq!(s["themeExplicit"], true);
         assert!(s.get("cookie").is_none());
         assert!(s["downloadDir"].is_string());
+        let system = merge_settings(settings(&json!({})), json!({"theme":"system"}));
+        assert_eq!(system["theme"], "system");
+        let legacy_light = settings(&json!({"settings":{"theme":"light","downloadParallel":8}}));
+        assert_eq!(legacy_light["theme"], "light");
+        let legacy_dark = settings(&json!({"settings":{"theme":"dark"}}));
+        assert_eq!(legacy_dark["theme"], "dark");
+        let explicit_light = settings(&json!({"settings":{"theme":"light","themeExplicit":true}}));
+        assert_eq!(explicit_light["theme"], "light");
     }
     #[test]
     fn scoped_cookie_rotation_does_not_destroy_sibling_or_specific_path_cookie() {
@@ -904,17 +940,31 @@ mod tests {
     #[test]
     fn settings_strategies_and_stable_identity_have_no_credential_fallback() {
         let defaults = settings(&json!({}));
-        assert_eq!(defaults["downloadParallel"], 16);
+        assert!(defaults.get("downloadParallel").is_none());
         assert_eq!(defaults["uploadConcurrency"], 3);
         assert_eq!(defaults["uploadPartConcurrency"], 4);
-        assert_eq!(defaults["downloadChannel"], "standard");
-        assert_eq!(defaults["downloadStrategy"], "auto");
+        assert_eq!(defaults["downloadSegments"], 1);
+        assert_eq!(defaults["releaseWebViewInBackground"], false);
+        assert_eq!(defaults["closeAction"], "ask");
+        assert_eq!(defaults["trayHintShown"], false);
+        assert!(defaults.get("downloadStrategy").is_none());
         let patched = merge_settings(defaults, json!({"downloadStrategy":"parallel"}));
-        assert_eq!(patched["downloadStrategy"], "parallel");
-        assert_eq!(
-            merge_settings(patched, json!({"downloadStrategy":"arbitrary"}))["downloadStrategy"],
-            "parallel"
+        assert!(patched.get("downloadStrategy").is_none());
+        let options = merge_settings(
+            settings(&json!({})),
+            json!({
+                "downloadSegments": 9,
+                "releaseWebViewInBackground": true,
+                "closeAction": "tray",
+                "trayHintShown": true
+            }),
         );
+        assert_eq!(options["downloadSegments"], 4);
+        assert_eq!(options["releaseWebViewInBackground"], true);
+        assert_eq!(options["closeAction"], "tray");
+        assert_eq!(options["trayHintShown"], true);
+        let invalid = merge_settings(options, json!({"closeAction": "destroy"}));
+        assert_eq!(invalid["closeAction"], "tray");
         let mut account = json!({"userId":""});
         merge_user_info(
             &mut account,
@@ -926,6 +976,24 @@ mod tests {
             &json!({"data":{"user_info":{"uid":"stable-user-id"}}}),
         );
         assert_eq!(account["userId"], "stable-user-id");
+    }
+
+    #[test]
+    fn retired_download_settings_are_removed_without_touching_future_fields() {
+        let mut doc = json!({
+            "settings": {
+                "downloadParallel": 32,
+                "downloadStrategy": "parallel",
+                "downloadConcurrency": 4,
+                "futureSetting": {"keep": true}
+            }
+        });
+        assert!(retire_legacy_download_settings(&mut doc));
+        assert!(doc["settings"].get("downloadParallel").is_none());
+        assert!(doc["settings"].get("downloadStrategy").is_none());
+        assert_eq!(doc["settings"]["downloadConcurrency"], 4);
+        assert_eq!(doc["settings"]["futureSetting"]["keep"], true);
+        assert!(!retire_legacy_download_settings(&mut doc));
     }
     #[test]
     fn download_url_cookie_scope_never_leaks_api_host_only_or_path_credentials() {
@@ -991,14 +1059,19 @@ mod tests {
         let status = account_state(&json!({"account": account}));
         assert_eq!(status["memberLabel"], "88VIP 会员");
         assert_eq!(status["avatar"], "");
-        assert_eq!(member_label(&json!({"memberTier":"EXP_SVIP"})), "体验超级会员");
+        assert_eq!(
+            member_label(&json!({"memberTier":"EXP_SVIP"})),
+            "体验超级会员"
+        );
         assert_eq!(member_label(&json!({"memberTier":"NORMAL"})), "普通用户");
         assert_eq!(member_label(&json!({"memberTier":"UNKNOWN"})), "");
     }
     #[test]
     fn profile_avatar_keeps_urls_and_active_content_out_of_the_renderer() {
         assert_eq!(
-            avatar_url(&json!("http://image.quark.cn/icon.png")).unwrap().as_str(),
+            avatar_url(&json!("http://image.quark.cn/icon.png"))
+                .unwrap()
+                .as_str(),
             "https://image.quark.cn/icon.png"
         );
         for url in [
@@ -1009,7 +1082,10 @@ mod tests {
             "https://image.quark.cn:8443/icon.png",
             "https://127.0.0.1/icon.png",
         ] {
-            assert!(avatar_url(&json!(url)).is_none(), "expected rejection for {url}");
+            assert!(
+                avatar_url(&json!(url)).is_none(),
+                "expected rejection for {url}"
+            );
         }
         assert!(encode_avatar(b"<svg xmlns='http://www.w3.org/2000/svg' />").is_none());
         assert!(inline_avatar(&json!("data:image/svg+xml;base64,PHN2Zz4=")).is_none());
@@ -1091,7 +1167,9 @@ mod tests {
     #[test]
     fn member_tier_classification_is_strictly_allowlisted_and_zero_pii() {
         assert_eq!(
-            classify_member_tier(&json!({"data":{"member_type":"EXP_SVIP","member_status":{"SUPER_VIP":"MONTH_SUBSCRIBE_CANCEL"}}})),
+            classify_member_tier(
+                &json!({"data":{"member_type":"EXP_SVIP","member_status":{"SUPER_VIP":"MONTH_SUBSCRIBE_CANCEL"}}})
+            ),
             Some("EXP_SVIP")
         );
         assert_eq!(
@@ -1099,7 +1177,9 @@ mod tests {
             Some("SUPER_VIP")
         );
         assert_eq!(
-            classify_member_tier(&json!({"data":{"member_type":"VIP","subscribe_pay_channel_map":{"VIP":"88VIP_TAOBAO"}}})),
+            classify_member_tier(
+                &json!({"data":{"member_type":"VIP","subscribe_pay_channel_map":{"VIP":"88VIP_TAOBAO"}}})
+            ),
             Some("88VIP")
         );
         assert_eq!(

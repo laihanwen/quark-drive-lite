@@ -115,10 +115,11 @@ impl LocalStore {
         let _ = fs::remove_file(&temp);
         if let Err(e) = linked {
             if e.kind() != std::io::ErrorKind::AlreadyExists {
-                let hard_link_unsupported = matches!(
-                    e.kind(),
-                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
-                ) || matches!(e.raw_os_error(), Some(1 | 18 | 22 | 38 | 45 | 95 | 102));
+                let hard_link_unsupported =
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                    ) || matches!(e.raw_os_error(), Some(1 | 18 | 22 | 38 | 45 | 95 | 102));
                 if hard_link_unsupported {
                     if let Err(we) = write_new(&key_path, &key) {
                         if !key_path.exists() {

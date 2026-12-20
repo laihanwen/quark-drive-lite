@@ -11,6 +11,9 @@
   var speedEl = document.getElementById('speed');
   var metaEl = document.getElementById('meta');
   var CIRC = 113.1;
+  var themePreference = 'system';
+  var systemThemeMedia = typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-color-scheme: dark)') : null;
 
   function fmtSpeed(bps) {
     var n = Number(bps) || 0;
@@ -48,7 +51,24 @@
   }
 
   function applyTheme(theme) {
-    document.documentElement.setAttribute('data-theme', theme === 'dark' ? 'dark' : 'light');
+    themePreference = theme === 'light' || theme === 'dark' || theme === 'system' ? theme : 'system';
+    var resolved = themePreference === 'system'
+      ? (systemThemeMedia && systemThemeMedia.matches ? 'dark' : 'light')
+      : themePreference;
+    document.documentElement.setAttribute('data-theme', resolved);
+    document.documentElement.setAttribute('data-theme-preference', themePreference);
+  }
+
+  applyTheme('system');
+  if (systemThemeMedia) {
+    var onSystemThemeChange = function () {
+      if (themePreference === 'system') applyTheme('system');
+    };
+    if (typeof systemThemeMedia.addEventListener === 'function') {
+      systemThemeMedia.addEventListener('change', onSystemThemeChange);
+    } else if (typeof systemThemeMedia.addListener === 'function') {
+      systemThemeMedia.addListener(onSystemThemeChange);
+    }
   }
 
   document.getElementById('btn-main').addEventListener('click', function () {

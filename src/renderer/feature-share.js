@@ -1,7 +1,7 @@
 'use strict';
 
 window.QDLFeatureFactories.share = function (context, signal) {
-  var { API, sanitizeDownloadSize, shareTaskOrigin, trimMapLimit, maybeOfferCouponBanner, DEFAULT_SORT, ROOT_FID, awaitTask, el, ensureLoggedInForWrite, extractQuarkShareLinks,
+  var { API, DEFAULT_SORT, ROOT_FID, awaitTask, el, ensureLoggedInForWrite, extractQuarkShareLinks,
     fmtSize, fmtTime, friendlyErrorMessage, h, hasActiveOverlay, icon, iconFor, invalidateDirCache,
     refreshQuota, refreshTransfers, reloadCurrent, saveSettings, state, toast } = context;
   var openOverlay = function (build) { return context.openOverlay(build, signal); };
@@ -100,66 +100,6 @@ window.QDLFeatureFactories.share = function (context, signal) {
     } catch (_) { /* 剪贴板权限或内容不可读时静默忽略 */ }
   }
 
-  async function collectShareDownloadEntries(pwdId, stoken, selectedItems, signal) {
-    var entries = [];
-    var visitedDirs = 0;
-    var walkDir = async function (dirFid, relSegments, depth) {
-      if (signal && signal.aborted) return;
-      if (depth > 32) {
-        throw new Error('分享目录层级超过 32 层，请进入子目录后分批下载');
-      }
-      visitedDirs += 1;
-      var page = 1;
-      while (true) {
-        if (signal && signal.aborted) return;
-        var res = await API.share.detail({
-          pwdId: pwdId,
-          stoken: stoken,
-          pdirFid: dirFid,
-          page: page,
-          size: 100,
-          fetchShare: false
-        });
-        var list = Array.isArray(res && res.items) ? res.items : [];
-        for (var i = 0; i < list.length; i++) {
-          var item = list[i];
-          if (!item || !item.fid) continue;
-          if (item.dir) {
-            await walkDir(item.fid, relSegments.concat([item.name || '文件夹']), depth + 1);
-          } else {
-            entries.push({
-              fid: item.fid,
-              name: item.name || '未命名',
-              size: sanitizeDownloadSize(item),
-              shareFidToken: item.shareFidToken || '',
-              relDir: relSegments.slice()
-            });
-          }
-        }
-        if (!res || !res.hasMore || !list.length) break;
-        page += 1;
-      }
-    };
-
-    for (var i = 0; i < selectedItems.length; i++) {
-      if (signal && signal.aborted) break;
-      var it = selectedItems[i];
-      if (!it || !it.fid) continue;
-      if (it.dir) {
-        await walkDir(it.fid, [it.name || '文件夹'], 1);
-      } else {
-        entries.push({
-          fid: it.fid,
-          name: it.name || '未命名',
-          size: sanitizeDownloadSize(it),
-          shareFidToken: it.shareFidToken || '',
-          relDir: []
-        });
-      }
-    }
-    return { entries: entries, visitedDirs: visitedDirs };
-  }
-
   async function openShareImportModal(initial) {
     if (signal.aborted || shareModalOpen || !ensureLoggedInForWrite('导入分享链接')) return;
     if (!API.share || typeof API.share.token !== 'function') {
@@ -190,7 +130,6 @@ window.QDLFeatureFactories.share = function (context, signal) {
     if (signal.aborted) return;
     dismissClipboardSharePrompt();
     var modalSeq = 0;
-    var activeDownloadAbort = null;
     var session = {
       parsedLinks: [],
       activePwdId: '',
@@ -213,7 +152,6 @@ window.QDLFeatureFactories.share = function (context, signal) {
       ui.setResolve(function () {
         modalClosed = true;
         modalSeq += 1;
-        if (activeDownloadAbort) activeDownloadAbort.abort();
         modalSeq += 1;
         shareModalOpen = false;
       });
@@ -282,7 +220,7 @@ window.QDLFeatureFactories.share = function (context, signal) {
       ui.panel.appendChild(body);
 
       var foot = h('div', 'dlg-foot share-footer');
-      var statusEl = h('span', 'share-footer-status', '支持直接转存到我的网盘，或免转存直接高速下载到本地');
+      var statusEl = h('span', 'share-footer-status', '支持直接转存到我的网盘');
       var footActions = h('div', 'share-footer-actions');
       var btnClose = h('button', 'btn btn-ghost btn-sm', '关闭');
       btnClose.type = 'button';
@@ -290,12 +228,8 @@ window.QDLFeatureFactories.share = function (context, signal) {
       var btnSave = h('button', 'btn btn-sm', '保存到网盘…');
       btnSave.type = 'button';
       btnSave.disabled = true;
-      var btnDirect = h('button', 'btn btn-primary btn-sm', '直接下载到本地');
-      btnDirect.type = 'button';
-      btnDirect.disabled = true;
       footActions.appendChild(btnClose);
       footActions.appendChild(btnSave);
-      footActions.appendChild(btnDirect);
       foot.appendChild(statusEl);
       foot.appendChild(footActions);
       ui.panel.appendChild(foot);
@@ -311,16 +245,15 @@ window.QDLFeatureFactories.share = function (context, signal) {
         var busy = !!session.busyText || session.loading;
         btnResolve.disabled = busy;
         btnSave.disabled = busy || !session.stoken || count === 0;
-        btnDirect.disabled = busy || !session.stoken || count === 0;
         checkAllInput.checked = session.items.length > 0 && session.items.every(function (it) { return session.selected.has(it.fid); });
         if (session.busyText) {
           statusEl.textContent = session.busyText;
         } else if (session.stoken) {
           statusEl.textContent = count > 0
-            ? ('已选择 ' + count + ' 个项目，可保存到网盘或直接下载到本地')
-            : '请勾选需要保存或下载的文件/文件夹';
+            ? ('已选择 ' + count + ' 个项目，可保存到网盘')
+            : '请勾选需要保存到网盘的文件/文件夹';
         } else {
-          statusEl.textContent = '支持直接转存到我的网盘，或免转存直接高速下载到本地';
+          statusEl.textContent = '支持直接转存到我的网盘';
         }
       }
 
@@ -653,101 +586,6 @@ window.QDLFeatureFactories.share = function (context, signal) {
           var e = API.normalizeError(err, '保存到网盘失败');
           setError(friendlyErrorMessage(e, '保存到网盘失败'));
         } finally {
-          session.busyText = '';
-          renderFooterState();
-        }
-      });
-
-      btnDirect.addEventListener('click', async function () {
-        var generation = state.account && state.account.sessionGeneration;
-        var picked = Array.from(session.selected.values());
-        if (!picked.length || !session.stoken) return;
-        setError('');
-        var dir = state.settings.downloadDir;
-        if (state.settings.askDownloadDir || !dir) {
-          var hadDefault = !!dir;
-          try { dir = await API.dialog.saveDir(dir || undefined); }
-          catch (err) { setError(friendlyErrorMessage(API.normalizeError(err), '选择本地下载目录失败')); return; }
-          if (!dir) return;
-          if (!hadDefault) await saveSettings({ downloadDir: dir });
-        }
-        var hasDirs = picked.some(function (i) { return !!i.dir; });
-        var scanCtrl = new AbortController();
-        activeDownloadAbort = scanCtrl;
-        session.busyText = hasDirs ? '正在遍历分享目录结构…' : '正在加入高速下载队列…';
-        renderFooterState();
-        try {
-          var result = await collectShareDownloadEntries(
-            session.activePwdId,
-            session.stoken,
-            picked,
-            scanCtrl.signal
-          );
-          if (modalClosed || scanCtrl.signal.aborted) return;
-          var entries = result.entries || [];
-          if (!entries.length) {
-            setError('所选分享目录中没有可下载的文件');
-            return;
-          }
-          var queued = 0;
-          var createdTaskIds = [];
-          var maxShareSz = 0;
-          var originSnapshot = {
-            url: linkInput.value.trim(),
-            pwdId: session.activePwdId,
-            passcode: session.passcode || ''
-          };
-          for (var start = 0; start < entries.length;) {
-            if (modalClosed || scanCtrl.signal.aborted) break;
-            var payload = {
-              fids: [],
-              names: [],
-              sizes: [],
-              fidTokens: [],
-              localDir: dir,
-              share: {
-                pwdId: session.activePwdId,
-                stoken: session.stoken,
-                passcode: session.passcode || ''
-              }
-            };
-            if (generation != null) payload._expectedSessionGeneration = generation;
-            var relDirs = [];
-            var bytesEst = 0;
-            do {
-              var entry = entries[start++];
-              payload.fids.push(entry.fid);
-              payload.names.push(entry.name);
-              payload.sizes.push(entry.size);
-              payload.fidTokens.push(entry.shareFidToken);
-              relDirs.push(entry.relDir);
-              if (Number(entry.size) > maxShareSz) maxShareSz = Number(entry.size);
-              bytesEst += 3 * JSON.stringify(entry).length;
-            } while (start < entries.length && payload.fids.length < 1500 && bytesEst < 480 * 1024);
-            if (relDirs.some(function (segs) { return segs.length > 0; })) payload.relDirs = relDirs;
-            var ids = await API.transfer.download(payload);
-            if (Array.isArray(ids)) {
-              for (var ti = 0; ti < ids.length; ti++) {
-                var tidStr = String(ids[ti]);
-                createdTaskIds.push(tidStr);
-                shareTaskOrigin.set(tidStr, originSnapshot);
-              }
-              trimMapLimit(shareTaskOrigin, 500);
-            }
-            queued += Array.isArray(ids) ? ids.length : payload.fids.length;
-          }
-          if (queued && !signal.aborted) {
-            maybeOfferCouponBanner(maxShareSz, createdTaskIds);
-            state.shareMetrics.shareDirectDlOk += 1;
-            toast('ok', '已将 ' + queued + ' 个分享文件加入高速下载队列（免转存）');
-            refreshTransfers();
-            if (!modalClosed) ui.close(true);
-          }
-        } catch (err) {
-          var e = API.normalizeError(err, '提交分享下载失败');
-          setError(friendlyErrorMessage(e, '提交分享下载失败'));
-        } finally {
-          activeDownloadAbort = null;
           session.busyText = '';
           renderFooterState();
         }

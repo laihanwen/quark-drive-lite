@@ -11,9 +11,13 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file: 'unsafe-inline'; img-src 'self' qdl-media: http://qdl-media.localhost https://qdl-media.localhost file: data:; font-src 'self' file:; connect-src ipc: http://ipc.localhost https://ipc.localhost; media-src 'self' blob: qdl-media: http://qdl-media.localhost https://qdl-media.localhost; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="color-scheme" content="light dark">
 <title>夸克网盘 · 极简版</title>
+<script src="theme-init.js"></script>
 <link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="ui-refactor.css">
 </head>
 <body>
+
+<a class="skip-link" href="#main-content">跳到主要内容</a>
 
 <!-- 顶部提示条（未注入桥接层 / 登录态失效 / 开发假数据模式） -->
 <div class="banners" id="banners" role="status" aria-live="polite"></div>
@@ -100,7 +104,7 @@
   </aside>
 
   <!-- ======================= 右侧主区 ======================= -->
-  <main class="main">
+  <main class="main" id="main-content" tabindex="-1">
 
     <!-- 顶栏：导航控制组 + 面包屑 + 搜索 + 操作 + 账号区 -->
     <header class="topbar">
@@ -161,6 +165,11 @@
         <button type="button" class="btn" id="btn-upload-dir" title="上传本地文件夹（保留目录结构）">
           <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-folder-plus"></use></svg>
           <span class="btn-label">上传文件夹</span>
+        </button>
+
+        <button type="button" class="btn btn-icon notif-trigger" id="btn-notifications" title="通知中心" aria-label="通知中心" aria-haspopup="dialog" aria-controls="notif-popover" aria-expanded="false">
+          <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-bell"></use></svg>
+          <span class="notif-count" id="notif-count" hidden></span>
         </button>
 
         <div class="account" id="account"></div>
@@ -333,7 +342,7 @@
       <div class="section-head">
         <h2 class="section-title">传输列表</h2>
         <div class="section-actions">
-          <span class="muted" id="transfers-summary"></span>
+          <span class="muted" id="transfers-summary" role="status" aria-live="polite"></span>
           <button type="button" class="btn btn-sm btn-ghost" id="btn-pause-all" hidden>全部暂停</button>
           <button type="button" class="btn btn-sm btn-ghost" id="btn-resume-all" hidden>全部继续</button>
           <button type="button" class="btn btn-sm btn-ghost" id="btn-retry-failed" hidden>重试失败</button>
@@ -341,13 +350,22 @@
         </div>
       </div>
 
-      <div class="fast-channel-banner" id="transfer-fast-banner" hidden>
-        <div class="fast-channel-copy">
-          <span class="beta-badge">Beta 测试</span>
-          <span id="transfer-fast-banner-text">快传不可用时自动改用普通通道。</span>
+      <div class="transfer-metrics" id="transfer-metrics" aria-label="传输任务概览">
+        <div class="transfer-metric active">
+          <span>进行中</span>
+          <strong id="transfer-metric-active">0</strong>
         </div>
-        <div class="fast-channel-actions">
-          <button type="button" class="btn btn-sm" id="btn-switch-standard">切换到普通通道</button>
+        <div class="transfer-metric paused">
+          <span>已暂停</span>
+          <strong id="transfer-metric-paused">0</strong>
+        </div>
+        <div class="transfer-metric done">
+          <span>已结束</span>
+          <strong id="transfer-metric-finished">0</strong>
+        </div>
+        <div class="transfer-metric failed">
+          <span>失败</span>
+          <strong id="transfer-metric-failed">0</strong>
         </div>
       </div>
 
@@ -512,10 +530,6 @@
               <span class="setlabel"><span class="setname">云解压悬浮窗</span><span class="sethint">在桌面查看解压进度，完成后直达目标。</span></span>
               <input type="checkbox" role="switch" aria-label="云解压悬浮窗" id="set-float-unarchive">
             </label>
-            <label class="setrow module-row" for="set-fast-self" data-feature="downloadChannel" data-keywords="快传 下载 通道 传输 发给自己">
-              <span class="setlabel"><span class="setname">快传优先</span><span class="sethint">新下载会先发给自己，留下快传记录。失败时自动转普通下载。</span></span>
-              <input type="checkbox" role="switch" aria-label="快传优先" id="set-fast-self">
-            </label>
             <label class="setrow module-row" for="set-sessionKeepalive" data-feature="sessionKeepalive" data-keywords="账号 会话">
               <span class="setlabel"><span class="setname">登录保活</span><span class="sethint">登录后定期检查会话，减少重新登录。</span></span>
               <input type="checkbox" role="switch" aria-label="登录保活" id="set-sessionKeepalive">
@@ -527,24 +541,69 @@
           </section>
         </div>
         <div class="module-empty" id="module-empty" hidden><p>没有符合条件的功能</p><button type="button" class="btn btn-sm" id="module-reset">查看全部</button></div>
-        <p class="module-note">开关自动保存，无需重启。快传优先和登录保活需单独开启。</p>
+        <p class="module-note">开关自动保存，无需重启。登录保活需单独开启。</p>
       </div>
     </section>
 
-    <section class="view" id="view-settings" hidden>
-      <div class="section-head">
-        <h2 class="section-title">设置</h2>
-        <nav class="settings-jumps" aria-label="快速前往设置">
-          <button type="button" data-jump="settings-storage">保存位置</button>
-          <button type="button" data-jump="settings-transfer">传输</button>
-          <button type="button" data-jump="settings-account">外观与账号</button>
-          <button type="button" data-jump="settings-support">诊断与帮助</button>
-        </nav>
-        <button type="button" class="btn btn-sm" id="btn-manage-features" aria-controls="feature-management">功能管理</button>
-      </div>
+    <section class="view settings-view" id="view-settings" hidden>
+      <div class="settings-layout" id="settings-layout">
+        <aside class="settings-nav-pane" aria-label="设置分类">
+          <div class="settings-nav-head">
+            <strong>偏好设置</strong>
+            <span>全局设置</span>
+          </div>
+          <label class="settings-search">
+            <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-search"></use></svg>
+            <input type="search" id="settings-search" placeholder="搜索设置" aria-label="搜索设置" autocomplete="off" spellcheck="false">
+          </label>
+          <div class="settings-search-summary" id="settings-search-summary" role="status" hidden></div>
+          <button type="button" class="settings-nav-arrow settings-nav-prev" id="settings-nav-prev" aria-label="上一组设置标题" title="向左查看更多分类">
+            <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-chevron-left"></use></svg>
+          </button>
+          <div class="settings-nav-list" id="settings-nav-list" role="tablist" aria-label="设置分类">
+            <button type="button" class="settings-nav-button active" id="settings-tab-storage" data-settings-section="storage" role="tab" aria-controls="settings-panel-storage" aria-selected="true">
+              <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-folder"></use></svg>
+              <span><strong>保存位置</strong><small>下载与应用资料</small></span>
+            </button>
+            <button type="button" class="settings-nav-button" id="settings-tab-transfer" data-settings-section="transfer" role="tab" aria-controls="settings-panel-transfer" aria-selected="false" tabindex="-1">
+              <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-transfer"></use></svg>
+              <span><strong>下载与传输</strong><small>并发、校验与恢复</small></span>
+            </button>
+            <button type="button" class="settings-nav-button" id="settings-tab-appearance" data-settings-section="appearance" role="tab" aria-controls="settings-panel-appearance" aria-selected="false" tabindex="-1">
+              <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-settings"></use></svg>
+              <span><strong>外观与账号</strong><small>主题、资料与登录</small></span>
+            </button>
+            <button type="button" class="settings-nav-button" id="settings-tab-services" data-settings-section="services" role="tab" aria-controls="settings-panel-services" aria-selected="false" tabindex="-1">
+              <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-shield"></use></svg>
+              <span><strong>集成与更新</strong><small>Agent、服务与更新</small></span>
+            </button>
+            <button type="button" class="settings-nav-button" id="settings-tab-support" data-settings-section="support" role="tab" aria-controls="settings-panel-support" aria-selected="false" tabindex="-1">
+              <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-info"></use></svg>
+              <span><strong>诊断与帮助</strong><small>版本、教程与快捷键</small></span>
+            </button>
+          </div>
+          <button type="button" class="settings-nav-arrow settings-nav-next" id="settings-nav-next" aria-label="下一组设置标题" title="向右查看更多分类">
+            <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-chevron"></use></svg>
+          </button>
+          <div class="settings-nav-empty" id="settings-nav-empty" hidden>没有匹配的设置分类</div>
+          <button type="button" class="settings-feature-link" id="btn-manage-features" aria-controls="feature-management">
+            <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><use href="#i-features"></use></svg>
+            <span><strong>功能管理</strong><small>预设与可选模块</small></span>
+            <svg viewBox="0 0 24 24" class="ic settings-feature-arrow" aria-hidden="true"><use href="#i-chevron"></use></svg>
+          </button>
+        </aside>
 
+        <div class="settings-content-pane" id="settings-content-pane">
+          <section class="settings-panel" id="settings-panel-storage" data-settings-panel="storage" role="tabpanel" aria-labelledby="settings-tab-storage">
+            <header class="settings-panel-head">
+              <div>
+                <h2>保存位置</h2>
+                <p>管理下载文件、应用数据和目录选择方式。</p>
+              </div>
+            </header>
+            <div class="settings-card-stack">
       <div class="setcard settings-block" id="settings-storage">
-        <h3 tabindex="-1">保存位置</h3>
+        <h3 tabindex="-1">本地目录</h3>
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">下载目录</div>
@@ -587,9 +646,19 @@
         </div>
 
       </div>
+            </div>
+          </section>
 
+          <section class="settings-panel" id="settings-panel-transfer" data-settings-panel="transfer" role="tabpanel" aria-labelledby="settings-tab-transfer" hidden>
+            <header class="settings-panel-head">
+              <div>
+                <h2>下载与传输</h2>
+                <p>调整多文件并发、断点续传和后台刷新行为。</p>
+              </div>
+            </header>
+            <div class="settings-card-stack">
       <div class="setcard settings-block" id="settings-transfer">
-        <h3 tabindex="-1">传输与网络</h3>
+        <h3 tabindex="-1">传输与并发</h3>
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">同时上传的文件数</div>
@@ -622,42 +691,46 @@
 
         <div class="setrow">
           <div class="setlabel">
-            <div class="setname setname-badge">
-              <span>下载通道</span>
-              <span class="beta-badge">Beta</span>
-            </div>
-            <div class="sethint" id="down-channel-hint">新下载会先发给自己，留下快传记录。失败时自动转普通下载。</div>
+            <div class="setname">单文件下载分片</div>
+            <div class="sethint">默认 1 个连接；0 为实测收益稳定后的自动分片，2–4 为固定档位。分片仅用于支持 Range 的大文件，单主机最多 8 条、全局最多 16 条连接。</div>
           </div>
           <div class="setcontrol">
-            <select id="set-down-channel" class="input" aria-label="下载通道">
-              <option value="fast">快传优先 · 发给自己</option>
-              <option value="standard">普通下载（默认）</option>
-            </select>
+            <input type="number" id="set-down-segments" class="input input-num" min="0" max="4" step="1">
           </div>
         </div>
 
         <div class="setrow">
-          <div class="setlabel">
-            <div class="setname">下载策略</div>
-            <div class="sethint">顺序下载对普通与快传通道均使用单连接；自动/并行下载下的连接上限仅作用于普通通道或回退下载（快传通道上限由服务端动态调优）。</div>
-          </div>
+          <label class="setlabel" for="set-close-action">
+            <span class="setname">关闭主窗口时</span>
+            <span class="sethint">每次询问，或记住直接退出、保留在系统托盘。选择“每次询问”可清除之前的记住设置。</span>
+          </label>
           <div class="setcontrol">
-            <select id="set-down-strategy" class="input" aria-label="下载策略">
-              <option value="auto">自动</option>
-              <option value="sequential">顺序下载</option>
-              <option value="parallel">并行下载</option>
+            <select id="set-close-action" class="input">
+              <option value="ask">每次询问</option>
+              <option value="tray">保留在托盘</option>
+              <option value="quit">退出应用</option>
             </select>
           </div>
         </div>
+        <div class="sethint close-policy-summary" id="set-close-summary" role="status" aria-live="polite"></div>
+        <div class="perf-warn" id="set-close-warning" role="status" hidden>
+          <span id="set-close-warning-text"></span>
+        </div>
 
-        <div class="setrow" id="manual-download-parallel">
+        <label class="setrow" for="set-release-webview">
+          <span class="setlabel">
+            <span class="setname">后台释放界面内存</span>
+            <span class="sethint">最小化约 3 秒或保留到托盘后销毁 WebView，仅保留 Rust 下载与账号进程；点击托盘图标重新打开并恢复当前目录。</span>
+          </span>
+          <input type="checkbox" role="switch" aria-label="后台释放界面内存" id="set-release-webview">
+        </label>
+
+        <div class="setrow">
           <div class="setlabel">
-            <div class="setname">单文件下载连接上限</div>
-            <div class="sethint">普通通道/回退下载的单文件并发连接数（上限 64，建议 1–32，默认 16；新任务及恢复任务生效）。</div>
+            <div class="setname">内置下载引擎</div>
+            <div class="sethint">新任务可单连接或分片下载，多文件按上方并发数运行；暂停、网络中断和重启后会从未完成分片继续。</div>
           </div>
-          <div class="setcontrol">
-            <input type="number" id="set-down-parallel" class="input input-num" min="1" max="64" step="1">
-          </div>
+          <div class="setcontrol"><span class="pill active">Rust 原生</span></div>
         </div>
 
         <div class="setrow">
@@ -676,16 +749,27 @@
         </div>
 
       </div>
+            </div>
+          </section>
 
+          <section class="settings-panel" id="settings-panel-appearance" data-settings-panel="appearance" role="tabpanel" aria-labelledby="settings-tab-appearance" hidden>
+            <header class="settings-panel-head">
+              <div>
+                <h2>外观与账号</h2>
+                <p>选择应用外观，并管理当前夸克网盘账号的连接状态。</p>
+              </div>
+            </header>
+            <div class="settings-card-stack">
       <div class="setcard settings-block" id="settings-account">
-        <h3 tabindex="-1">外观与账号</h3>
+        <h3 tabindex="-1">主题与外观</h3>
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">主题外观</div>
-            <div class="sethint">下次启动沿用当前选择。</div>
+            <div class="sethint">默认跟随 Windows/macOS 外观，也可固定为浅色或深色；切换后立即生效。</div>
           </div>
           <div class="setcontrol">
             <div class="segmented" id="set-theme" role="radiogroup" aria-label="主题">
+              <button type="button" class="seg" data-theme="system" role="radio" aria-checked="false">跟随系统</button>
               <button type="button" class="seg" data-theme="light" role="radio" aria-checked="false">浅色</button>
               <button type="button" class="seg" data-theme="dark" role="radio" aria-checked="false">深色</button>
             </div>
@@ -693,7 +777,8 @@
         </div>
       </div>
 
-      <div class="setcard">
+      <div class="setcard settings-block" id="settings-account-access">
+        <h3 tabindex="-1">网盘账号</h3>
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">账号</div>
@@ -707,6 +792,21 @@
           </div>
         </div>
       </div>
+            </div>
+          </section>
+
+          <section class="settings-panel" id="settings-panel-services" data-settings-panel="services" role="tabpanel" aria-labelledby="settings-tab-services" hidden>
+            <header class="settings-panel-head">
+              <div>
+                <h2>集成与更新</h2>
+                <p>管理本机 Agent 授权、作者服务器连接和在线更新。</p>
+              </div>
+            </header>
+            <div class="settings-card-stack">
+      <div class="setcard settings-empty-card" id="settings-services-empty" hidden>
+        <strong>当前没有可用的扩展集成</strong>
+        <span>可在功能管理中启用 AI 实验室，或切换到提供在线更新服务的构建版本。</span>
+      </div>
 
       <!--
         Agent 接入：只做「启停 / 授权范围 / 操作记录 / MCP 配置」，不是聊天窗口。
@@ -714,11 +814,12 @@
         默认折叠隐藏，开启「功能管理」中的「AI 实验室 (Beta)」开关后展示。
       -->
       <div class="setcard" id="agent-card" hidden>
+      <h3 tabindex="-1">Agent 接入</h3>
       <template id="agent-template">
         <div class="setrow">
           <div class="setlabel">
             <div class="setname setname-badge">
-              <span>Agent 接入</span>
+              <span>运行状态</span>
               <span class="beta-badge">Beta</span>
             </div>
             <div class="sethint" id="agent-status-text">未启用</div>
@@ -812,7 +913,8 @@
       </template>
       </div>
 
-      <div class="setcard" id="hub-card">
+      <div class="setcard settings-block" id="hub-card">
+        <h3 tabindex="-1">在线服务与更新</h3>
         <div class="setrow">
           <div class="setlabel">
             <div class="setname setname-badge">
@@ -835,17 +937,16 @@
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">在线更新与公告</div>
-            <label class="sethint" for="hub-update-channel">更新通道</label>
-            <select id="hub-update-channel" aria-label="更新通道" aria-describedby="hub-channel-note">
-              <option value="stable">正式版</option>
-              <option value="beta">Beta 体验版</option>
-            </select>
-            <div class="sethint" id="hub-channel-note">可随时切换后续更新来源。切换后保留当前安装版本。</div>
+            <div class="sethint" id="hub-channel-note">可随时切换正式版或 Beta 体验版更新通道；切换后保留当前安装版本。</div>
             <label class="sethint"><input type="checkbox" id="hub-ann-targeting"> 接收发给本设备的公告</label>
             <div class="sethint" id="hub-ann-recipient" hidden></div>
             <div class="sethint" id="hub-update-summary">开启连接后，可获取作者发布的最新更新日志、公告通知，并直接从服务器高速直链下载经过 SHA-256 校验的新版安装包。</div>
           </div>
-          <div class="setcontrol">
+          <div class="setcontrol settings-update-controls">
+            <select id="hub-update-channel" class="input" aria-label="更新通道" aria-describedby="hub-channel-note">
+              <option value="stable">正式版</option>
+              <option value="beta">Beta 体验版</option>
+            </select>
             <button type="button" class="btn btn-sm" id="btn-hub-check">检查更新</button>
             <button type="button" class="btn btn-sm btn-ghost" id="btn-hub-logs">查看脱敏日志</button>
           </div>
@@ -872,9 +973,19 @@
           </div>
         </div>
       </div>
+            </div>
+          </section>
 
+          <section class="settings-panel" id="settings-panel-support" data-settings-panel="support" role="tabpanel" aria-labelledby="settings-tab-support" hidden>
+            <header class="settings-panel-head">
+              <div>
+                <h2>诊断与帮助</h2>
+                <p>查看版本与运行环境，运行诊断并查阅常用快捷键。</p>
+              </div>
+            </header>
+            <div class="settings-card-stack">
       <div class="setcard settings-block" id="settings-support">
-        <h3 tabindex="-1">诊断与帮助</h3>
+        <h3 tabindex="-1">运行信息与快捷键</h3>
         <div class="setrow">
           <div class="setlabel">
             <div class="setname">版本与运行环境</div>
@@ -889,18 +1000,6 @@
         </div>
         <div class="setrow">
           <div class="setlabel">
-            <div class="setname setname-badge">
-              <span>项目交流 QQ 群</span>
-              <span class="qq-group-pill">1054152586</span>
-            </div>
-            <div class="sethint">「夸克网盘项目交流群」——欢迎自愿加入，一起交流使用体验、反馈问题与新功能想法，共同让项目变得更好。</div>
-          </div>
-          <div class="setcontrol">
-            <button type="button" class="btn btn-sm" id="btn-copy-qq">复制群号</button>
-          </div>
-        </div>
-        <div class="setrow">
-          <div class="setlabel">
             <div class="setname">常用快捷键</div>
             <div class="shortcuts-grid">
               <span><kbd>Alt+↑</kbd> / <kbd>Backspace</kbd> 返回上一级</span>
@@ -911,6 +1010,10 @@
               <span><kbd>Ctrl/⌘+A</kbd> 全选 · <kbd>Del</kbd> 删除</span>
             </div>
           </div>
+        </div>
+      </div>
+            </div>
+          </section>
         </div>
       </div>
     </section>
@@ -1100,6 +1203,22 @@
 <!-- 面包屑折叠路径下拉菜单 -->
 <div class="ctxmenu crumb-popover" id="crumb-menu" hidden role="menu"></div>
 
+<!-- 通知中心 -->
+<div class="notif-popover" id="notif-popover" hidden role="dialog" aria-label="通知中心">
+  <div class="notif-popover-head">
+    <div>
+      <strong>通知中心</strong>
+      <span>更新、公告与服务提醒</span>
+    </div>
+    <button type="button" class="btn btn-sm btn-ghost" id="btn-notif-clear">全部关闭</button>
+  </div>
+  <div class="notif-list" id="notif-list"></div>
+  <div class="notif-empty" id="notif-empty">暂无通知</div>
+</div>
+
+<!-- 顶部账号信息浮层 -->
+<div class="account-popover" id="account-popover" hidden role="dialog" aria-label="账号信息"></div>
+
 <!-- ======================= 内联图标（精致双色调重绘，无外部资源） ======================= -->
 <svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
   <!-- 品牌图标：与用户定制应用图标同源的云朵+文件夹剪影 -->
@@ -1173,6 +1292,7 @@
   <symbol id="i-user" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8.5" r="3.7"/><path d="M4.8 20a7.2 7.2 0 0 1 14.4 0"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.8 9.5 17 19 7"/></symbol>
   <symbol id="i-info" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.2"/><path d="M12 11v5.5M12 7.8v.02"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6.2 9.4a5.8 5.8 0 0 1 11.6 0c0 5 2 6.1 2 6.1H4.2s2-1.1 2-6.1"/><path d="M9.7 18a2.4 2.4 0 0 0 4.6 0"/></symbol>
   <symbol id="i-warn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.2 21 19.6H3z"/><path d="M12 10v4M12 16.6v.02"/></symbol>
   <symbol id="i-error" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.2"/><path d="M12 8v5M12 15.8v.02"/></symbol>
   <symbol id="i-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 5.5 16 12l-6.5 6.5"/></symbol>
@@ -1198,6 +1318,10 @@
 <script src="tauri-bridge.js" defer></script>
 <script src="api.js" defer></script>
 <script src="virtual-list.js" defer></script>
+<script src="snapshot-store.js" defer></script>
+<script src="dialog-components.js" defer></script>
+<script src="transfer-center.js" defer></script>
+<script src="settings-center.js" defer></script>
 <script src="app.js" defer></script>
 </body>
 </html>

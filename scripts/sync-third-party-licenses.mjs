@@ -110,9 +110,10 @@ function generate() {
 
   const mplCrates = rustCrates.filter((c) => /\bMPL-2\.0\b/i.test(c.license) && !/\bOR\b/.test(c.license));
   const orCrates = rustCrates.filter((c) => /\bOR\b/.test(c.license) && /(LGPL|BSL|GPL|MPL)/i.test(c.license));
-  const hasStrongCopyleft = rustCrates.some((c) => /\b(AGPL|GPL|SSPL)\b/i.test(c.license) && !/\bLGPL\b/i.test(c.license) && !/\bOR\b/.test(c.license));
+  const vendoredGpl = fs.existsSync(path.join(root, 'vendor/libquarkpan/LICENSE'));
+  const hasStrongCopyleft = vendoredGpl || rustCrates.some((c) => /\b(AGPL|GPL|SSPL)\b/i.test(c.license) && !/\bLGPL\b/i.test(c.license) && !/\bOR\b/.test(c.license));
   const strongNote = hasStrongCopyleft
-    ? '包含强 Copyleft 外部依赖，请检查下方清单：'
+    ? '包含强 Copyleft 依赖，请检查下方说明和随仓库保存的源码：'
     : '**不包含任何 GPL / AGPL / SSPL 强传染性第三方依赖**。';
 
   const lines = [
@@ -120,7 +121,15 @@ function generate() {
     '',
     '## 2. 弱文件级 Copyleft（MPL-2.0）与多许可选择说明',
     '',
-    `本项目 Rust 依赖树（共 ${rustCrates.length} 个锁定外部 Crate）中${strongNote}以下 ${mplCrates.length} 个未修改的 \`MPL-2.0\` Crate 通过上游官方源码库原样链接，并依据 MPL-2.0 第 3.2 条附完整源码地址：`,
+    `本项目 Rust 依赖树（共 ${rustCrates.length} 个锁定外部 Crate）中${strongNote}`,
+    '',
+    ...(vendoredGpl
+      ? [
+          '- `vendor/libquarkpan/`：基于 `libquarkpan 0.4.0`，许可证为 `GPL-3.0-only`；本地版本增加可注入 HTTP 客户端、动态 Cookie provider 与受控并发分片。完整对应源码和上游 `LICENSE` 随仓库保存。应用主体与该项目自有代码采用 `AGPL-3.0-only`。',
+          '',
+        ]
+      : []),
+    `以下 ${mplCrates.length} 个未修改的 \`MPL-2.0\` Crate 通过上游官方源码库原样链接，并依据 MPL-2.0 第 3.2 条附完整源码地址：`,
     '',
     '| Crate | 版本 | 许可证 | 上游源码仓库 |',
     '|---|---|---|---|',

@@ -366,14 +366,7 @@
       return [picked];
     }
     if (method === 'dialog.saveDir') {
-      var dir = window.prompt('服务器上的目录（绝对路径）', params.defaultPath || '');
-      if (dir == null) return null;
-      dir = dir.trim();
-      if (!dir) return null;
-      if (!/^\//.test(dir) && !/^[A-Za-z]:[\\/]/.test(dir)) {
-        throw { code: 'INVALID_ARG', message: '请输入服务器上的绝对路径（例如 /home/user/Downloads）' };
-      }
-      return dir;
+      return await rpc(method, params);
     }
     if (method === 'dialog.confirm') return window.confirm([params.message, params.detail].filter(Boolean).join('\n'));
     if (method === 'dialog.showInFolder' || method === 'dialog.openPath') {
