@@ -1205,26 +1205,50 @@ async fn validate_staged_upload_paths(
                 "Web 上传只能读取本服务创建的暂存文件",
             ));
         }
-        let metadata = tokio::fs::symlink_metadata(path)
-            .await
-            .map_err(|_| Error::new("NOT_FOUND", "Web 上传暂存文件不存在"))?;
-        if !metadata.file_type().is_file() {
-            return Err(Error::new(
-                "UPLOAD_PATH_NOT_ALLOWED",
-                "Web 上传暂存项不是普通文件",
-            ));
-        }
-        let canonical = tokio::fs::canonicalize(path)
-            .await
-            .map_err(|_| Error::new("NOT_FOUND", "Web 上传暂存文件不存在"))?;
-        if !canonical.starts_with(&canonical_root) {
-            return Err(Error::new(
-                "UPLOAD_PATH_NOT_ALLOWED",
-                "Web 上传暂存文件越出授权目录",
-            ));
-        }
+        validate_staged_upload_entry(path, &canonical_root).await?;
     }
     Ok(params)
+}
+
+async fn validate_staged_upload_entry(
+    entry: &Path,
+    canonical_root: &Path,
+) -> quark_core::Result<()> {
+    let mut pending = vec![entry.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let metadata = tokio::fs::symlink_metadata(&path)
+            .await
+            .map_err(|_| Error::new("NOT_FOUND", "Web 上传暂存项不存在"))?;
+        let file_type = metadata.file_type();
+        if !file_type.is_file() && !file_type.is_dir() {
+            return Err(Error::new(
+                "UPLOAD_PATH_NOT_ALLOWED",
+                "Web 上传暂存项必须是普通文件或目录",
+            ));
+        }
+        let canonical = tokio::fs::canonicalize(&path)
+            .await
+            .map_err(|_| Error::new("NOT_FOUND", "Web 上传暂存项不存在"))?;
+        if !canonical.starts_with(canonical_root) {
+            return Err(Error::new(
+                "UPLOAD_PATH_NOT_ALLOWED",
+                "Web 上传暂存项越出授权目录",
+            ));
+        }
+        if file_type.is_dir() {
+            let mut children = tokio::fs::read_dir(&path)
+                .await
+                .map_err(|_| Error::new("NOT_FOUND", "Web 上传暂存目录不可读取"))?;
+            while let Some(child) = children
+                .next_entry()
+                .await
+                .map_err(|_| Error::new("NOT_FOUND", "Web 上传暂存目录不可读取"))?
+            {
+                pending.push(child.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn download(state: &State, query: &str, head_only: bool) -> Reply {
@@ -1377,10 +1401,18 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
         let staged = nested.join("staged.bin");
         std::fs::write(&staged, b"staged").unwrap();
+        let empty = uploads.join(&batch).join("empty");
+        std::fs::create_dir(&empty).unwrap();
 
         let accepted = validate_staged_upload_paths(
             &uploads,
-            json!({ "localPaths": [staged.to_string_lossy()] }),
+            json!({
+                "localPaths": [
+                    staged.to_string_lossy(),
+                    nested.to_string_lossy(),
+                    empty.to_string_lossy()
+                ]
+            }),
         )
         .await
         .unwrap();
@@ -1395,6 +1427,40 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.code, "UPLOAD_PATH_NOT_ALLOWED");
+
+        let invalid_batch = uploads.join("not-a-batch").join("staged.bin");
+        std::fs::create_dir_all(invalid_batch.parent().unwrap()).unwrap();
+        std::fs::write(&invalid_batch, b"invalid").unwrap();
+        let error = validate_staged_upload_paths(
+            &uploads,
+            json!({ "localPaths": [invalid_batch.to_string_lossy()] }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "UPLOAD_PATH_NOT_ALLOWED");
+
+        #[cfg(unix)]
+        {
+            let link = uploads.join(&batch).join("outside-link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let error = validate_staged_upload_paths(
+                &uploads,
+                json!({ "localPaths": [link.to_string_lossy()] }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, "UPLOAD_PATH_NOT_ALLOWED");
+
+            let nested_link = nested.join("outside-link");
+            std::os::unix::fs::symlink(&outside, &nested_link).unwrap();
+            let error = validate_staged_upload_paths(
+                &uploads,
+                json!({ "localPaths": [nested.to_string_lossy()] }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, "UPLOAD_PATH_NOT_ALLOWED");
+        }
     }
 
     #[tokio::test]

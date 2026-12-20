@@ -167,7 +167,7 @@ async fn qk_call_inner(
     params: Value,
 ) -> Result<Value> {
     if method == "app.quit" {
-        app.exit(0);
+        request_explicit_exit(app);
         return Ok(Value::Null);
     }
     if method == "app.closeChoice" {
@@ -188,7 +188,7 @@ async fn qk_call_inner(
             settings = state.core.set_settings(json!({ "closeAction": action }))?;
         }
         if action == "quit" {
-            app.exit(0);
+            request_explicit_exit(app);
             return Ok(json!({ "ok": true, "settings": settings }));
         }
         let Some(window) = app.get_webview_window("main") else {
@@ -1092,7 +1092,7 @@ fn exit_for_update(app: &tauri::AppHandle) {
     let exit_handle = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(350)).await;
-        exit_handle.exit(0);
+        request_explicit_exit(&exit_handle);
     });
 }
 

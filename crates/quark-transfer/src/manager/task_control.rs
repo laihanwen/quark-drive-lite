@@ -204,6 +204,13 @@ impl TransferManager {
                     "上次取消的临时文件尚未清理，请先再次取消任务",
                 ));
             }
+            if t.status == "pending" && self.dispatch_awaits_confirmation(id) {
+                let manager = self.clone();
+                tokio::task::spawn_blocking(move || manager.persist_group(false))
+                    .await
+                    .map_err(|_| err("LOCAL_IO", "无法确认恢复后的任务列表"))??;
+                return Ok(());
+            }
             if !can_resume(&t) {
                 return Ok(());
             }
@@ -445,6 +452,12 @@ impl TransferManager {
             self.inner.core.ensure_session(generation)?;
             let manager = self.clone();
             tokio::task::spawn_blocking(move || -> Result<usize> {
+                if target_set
+                    .iter()
+                    .any(|id| manager.dispatch_awaits_confirmation(id))
+                {
+                    manager.persist_group(false)?;
+                }
                 let _disk = manager.inner.disk.lock().unwrap();
                 let mut tasks = manager.inner.tasks.lock().unwrap();
                 let ts = now();

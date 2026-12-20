@@ -98,7 +98,7 @@ pub(super) fn attach_main_window_handlers(window: &tauri::WebviewWindow, app: &t
                 CloseDisposition::Quit
             };
             match disposition {
-                CloseDisposition::Quit => close_app.exit(0),
+                CloseDisposition::Quit => request_explicit_exit(&close_app),
                 CloseDisposition::Tray => hide_main_to_tray(&close_app, &resize_window),
                 CloseDisposition::Ask => {
                     let request = json!({
@@ -354,19 +354,42 @@ fn schedule_main_release(app: &tauri::AppHandle, delay: Duration, require_minimi
             state_handle.lifecycle_metrics.finish_release(false);
             return;
         }
+        let _unarchive_guard = state_handle.account_control.lock().await;
+        let Some(window) = handle.get_webview_window("main") else {
+            state_handle.lifecycle_metrics.finish_release(false);
+            return;
+        };
         if state_handle.main_release_generation.load(Ordering::SeqCst) != generation
             || !background_release_enabled(&handle)
+            || (require_minimized && !window.is_minimized().unwrap_or(false))
         {
-            if let Some(window) = handle.get_webview_window("main") {
-                let script = format!(
-                    "window.__qdlCancelBackgroundRelease && window.__qdlCancelBackgroundRelease({generation})"
-                );
-                let _ = window.eval(script);
-            }
+            let script = format!(
+                "window.__qdlCancelBackgroundRelease && window.__qdlCancelBackgroundRelease({generation})"
+            );
+            let _ = window.eval(script);
             state_handle.lifecycle_metrics.finish_release(false);
             return;
         }
-        let _unarchive_guard = state_handle.account_control.lock().await;
+        let destroyed = Arc::new(AtomicBool::new(false));
+        let destroyed_notify = Arc::new(tokio::sync::Notify::new());
+        let destroyed_signal = destroyed.clone();
+        let destroyed_wake = destroyed_notify.clone();
+        window.on_window_event(move |event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                destroyed_signal.store(true, Ordering::SeqCst);
+                destroyed_wake.notify_waiters();
+            }
+        });
+        let destroyed_wait = destroyed_notify.notified();
+        tokio::pin!(destroyed_wait);
+        destroyed_wait.as_mut().enable();
+        let exit_wait = state_handle.background_release_exit_notify.notified();
+        tokio::pin!(exit_wait);
+        exit_wait.as_mut().enable();
+        let expected_release_exit = state_handle
+            .expected_background_release_exits
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
         state_handle.main_released.store(true, Ordering::SeqCst);
         if let Ok(mut cached) = state_handle.last_unarchive.lock() {
             if cached
@@ -378,7 +401,36 @@ fn schedule_main_release(app: &tauri::AppHandle, delay: Duration, require_minimi
         }
         destroy_floating_windows(&handle);
         let _ = window.hide();
-        let released = window.destroy().is_ok();
+        let destroy_started = window.destroy();
+        let released = if destroy_started.is_err() {
+            state_handle
+                .expected_background_release_exits
+                .fetch_sub(1, Ordering::SeqCst);
+            false
+        } else {
+            if !destroyed.load(Ordering::SeqCst) {
+                let _ = tokio::time::timeout(Duration::from_secs(2), destroyed_wait.as_mut()).await;
+            }
+            if state_handle
+                .expected_background_release_exits
+                .load(Ordering::SeqCst)
+                >= expected_release_exit
+            {
+                let _ = tokio::time::timeout(Duration::from_secs(2), exit_wait.as_mut()).await;
+            }
+            if state_handle
+                .expected_background_release_exits
+                .load(Ordering::SeqCst)
+                >= expected_release_exit
+            {
+                let _ = state_handle.expected_background_release_exits.try_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |count| count.checked_sub(1),
+                );
+            }
+            destroyed.load(Ordering::SeqCst) || handle.get_webview_window("main").is_none()
+        };
         state_handle.main_released.store(released, Ordering::SeqCst);
         if !released {
             let script = format!(
@@ -408,7 +460,7 @@ pub(super) fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                     state.main_released.store(false, Ordering::SeqCst);
                     state.main_release_generation.fetch_add(1, Ordering::SeqCst);
                 }
-                app.exit(0);
+                request_explicit_exit(app);
             }
             _ => {}
         })

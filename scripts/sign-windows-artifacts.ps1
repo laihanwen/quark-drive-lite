@@ -48,7 +48,7 @@ try {
       throw "Unsupported Authenticode artifact: $resolved"
     }
     $result = Set-AuthenticodeSignature `
-      -FilePath $resolved `
+      -LiteralPath $resolved `
       -Certificate $certificate `
       -HashAlgorithm SHA256 `
       -TimestampServer $TimestampServer

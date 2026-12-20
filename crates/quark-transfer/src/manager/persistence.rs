@@ -128,6 +128,36 @@ impl TransferManager {
 
     pub(super) fn mark_persisted(&self, seq: u64) {
         self.inner.persisted_seq.fetch_max(seq, Ordering::Release);
+        if self.confirm_dispatches_through(seq) {
+            self.notify_scheduler();
+        }
+    }
+
+    fn confirm_dispatches_through(&self, seq: u64) -> bool {
+        let mut pending = self
+            .inner
+            .pending_dispatch_confirmation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = pending.len();
+        pending.retain(|_, required_seq| *required_seq > seq);
+        before != pending.len()
+    }
+
+    pub(super) fn mark_dispatch_pending_confirmation(&self, id: &str, seq: u64) {
+        self.inner
+            .pending_dispatch_confirmation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.to_owned(), seq);
+    }
+
+    pub(super) fn dispatch_awaits_confirmation(&self, id: &str) -> bool {
+        self.inner
+            .pending_dispatch_confirmation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(id)
     }
 
     pub(super) fn checkpoint_sidecar_path(&self, id: &str) -> Option<std::path::PathBuf> {
@@ -273,6 +303,10 @@ impl TransferManager {
     pub(super) fn persist_group_at(&self, target: u64) -> Result<()> {
         let _disk = self.inner.disk.lock().unwrap();
         if target > 0 && self.inner.persisted_seq.load(Ordering::Acquire) >= target {
+            let persisted = self.inner.persisted_seq.load(Ordering::Acquire);
+            if self.confirm_dispatches_through(persisted) {
+                self.notify_scheduler();
+            }
             return Ok(());
         }
         let (captured, snapshot) = {

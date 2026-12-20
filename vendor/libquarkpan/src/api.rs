@@ -12,10 +12,10 @@ use serde::Serialize;
 use crate::error::{QuarkPanError, Result};
 use crate::model::{
     AuthRequest, AuthResponse, CreateFolderRequest, CreateFolderResponse, DeleteFilesRequest,
-    DeleteFilesResponse, DownloadInfo, EmptyData, FileDownloadUrlItem, FinishRequest,
-    FinishResponse, GetFilesDownloadUrlsRequest, GetFilesDownloadUrlsResponse, ListFolderResponse,
-    ListPage, RenameFileRequest, RenameFileResponse, Response, UpAuthAndCommitRequest,
-    UpHashRequest, UpHashResponse, UpPartMethodRequest, UpPreRequest, UpPreResponse,
+    DeleteFilesResponse, DownloadInfo, FileDownloadUrlItem, FinishRequest, FinishResponse,
+    GetFilesDownloadUrlsRequest, GetFilesDownloadUrlsResponse, ListFolderResponse, ListPage,
+    RenameFileRequest, RenameFileResponse, Response, UpAuthAndCommitRequest, UpHashRequest,
+    UpHashResponse, UpPartMethodRequest, UpPreRequest, UpPreResponse,
 };
 
 const ORIGIN: &str = "https://pan.quark.cn";
@@ -187,26 +187,22 @@ impl ApiClient {
         Ok(serde_json::from_str::<U>(&text)?)
     }
 
-    async fn post_xml<U>(&self, url: String, xml: String, headers: HeaderMap) -> Result<U>
-    where
-        U: serde::de::DeserializeOwned,
-    {
-        let cookie = self.resolve_cookies().await;
+    /// Commit a multipart upload directly to OSS.
+    ///
+    /// OSS authenticates this request with the short-lived signature in
+    /// `Authorization`; forwarding the Quark account Cookie here would disclose
+    /// a first-party session to a different service.
+    async fn post_oss_xml(&self, url: String, xml: String, headers: HeaderMap) -> Result<()> {
         let res = self
             .request_client()
             .post(url)
             .headers(headers)
-            .header("Cookie", cookie)
             .body(xml)
             .send()
             .await?;
         let res = res.error_for_status()?;
-        self.update_cookie_from_response(&res).await;
-        let text = res.text().await?;
-        if text.trim().is_empty() {
-            return Ok(serde_json::from_str("{}")?);
-        }
-        Ok(serde_json::from_str::<U>(&text)?)
+        let _ = res.bytes().await?;
+        Ok(())
     }
 
     pub async fn get_download_info(&self, fid: &str) -> Result<DownloadInfo> {
@@ -511,13 +507,7 @@ impl ApiClient {
             ),
         );
         headers.insert("Referer", HeaderValue::from_static(REFERER));
-        let _: EmptyData = self
-            .post_xml(commit_url, xml_body, headers)
-            .await
-            .or_else(|err| match err {
-                QuarkPanError::Serde(_) => Ok(EmptyData {}),
-                _ => Err(err),
-            })?;
+        self.post_oss_xml(commit_url, xml_body, headers).await?;
         Ok(())
     }
 

@@ -639,9 +639,11 @@ mod tests {
         let active_parts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let peak_parts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let received_parts = Arc::new(Mutex::new(BTreeMap::<u32, Vec<u8>>::new()));
+        let commit_had_cookie = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let server_active = active_parts.clone();
         let server_peak = peak_parts.clone();
         let server_parts = received_parts.clone();
+        let server_commit_had_cookie = commit_had_cookie.clone();
 
         let server = thread::spawn(move || {
             let mut handlers = Vec::new();
@@ -650,8 +652,9 @@ mod tests {
                 let active = server_active.clone();
                 let peak = server_peak.clone();
                 let parts = server_parts.clone();
+                let commit_cookie = server_commit_had_cookie.clone();
                 handlers.push(thread::spawn(move || {
-                    handle_protocol_request(stream, &active, &peak, &parts);
+                    handle_protocol_request(stream, &active, &peak, &parts, &commit_cookie);
                 }));
             }
             for handler in handlers {
@@ -701,6 +704,10 @@ mod tests {
             2,
             "the mock protocol server must observe both part PUTs in flight"
         );
+        assert!(
+            !commit_had_cookie.load(std::sync::atomic::Ordering::SeqCst),
+            "the OSS multipart completion request must not receive the Quark login Cookie"
+        );
         let parts = received_parts.lock().unwrap();
         let uploaded: Vec<u8> = parts
             .values()
@@ -716,6 +723,7 @@ mod tests {
         active_parts: &std::sync::atomic::AtomicUsize,
         peak_parts: &std::sync::atomic::AtomicUsize,
         received_parts: &Mutex<BTreeMap<u32, Vec<u8>>>,
+        commit_had_cookie: &std::sync::atomic::AtomicBool,
     ) {
         use std::sync::atomic::Ordering as AtomicOrdering;
 
@@ -819,6 +827,13 @@ mod tests {
                 assert!(
                     path.starts_with("/bucket/obj/key.bin?uploadId="),
                     "unexpected request path: {path}"
+                );
+                commit_had_cookie.store(
+                    headers.lines().skip(1).any(|line| {
+                        line.split_once(':')
+                            .is_some_and(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                    }),
+                    AtomicOrdering::SeqCst,
                 );
                 ("200 OK", "application/xml", String::new())
             };

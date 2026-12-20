@@ -533,6 +533,7 @@ impl TransferManager {
                 tasks[index].persistence_warning = true;
                 tasks[index].view_revision = self.next_revision();
                 self.inner.changed.notify_waiters();
+                self.mark_dispatch_pending_confirmation(id, seq);
                 self.inner.flush_notify.notify_one();
                 return Err(error);
             }

@@ -117,13 +117,34 @@ async fn clearing_a_completed_download_retries_failed_partial_cleanup() {
 async fn batch_requeue_operations_skip_tasks_awaiting_removal_cleanup() {
     let dir = tempfile::tempdir().unwrap();
     let (manager, id) = fixture(dir.path());
+    let account = manager.inner.core.account_key();
     manager
-        .update(&id, |task| task.removal_cleanup_pending = true, true)
+        .update(
+            &id,
+            |task| {
+                task.account_key = account;
+                task.removal_cleanup_pending = true;
+            },
+            true,
+        )
         .unwrap();
+    let mut control = manager.task(&id).unwrap();
+    control.id = Uuid::new_v4().to_string();
+    control.account_key = manager.inner.core.account_key();
+    control.removal_cleanup_pending = false;
+    let control_id = control.id.clone();
+    manager.inner.tasks.lock().unwrap().push(control);
+    manager.persist().unwrap();
+    assert_eq!(
+        manager.task(&control_id).unwrap().account_key,
+        manager.inner.core.account_key()
+    );
+    assert_eq!(manager.task(&control_id).unwrap().status, "paused");
 
     let (count, skipped) = manager.requeue_batch("paused").await.unwrap();
-    assert_eq!(count, 0);
+    assert_eq!(count, 1);
     assert_eq!(skipped, 0);
+    assert_eq!(manager.task(&control_id).unwrap().status, "pending");
     assert_eq!(
         manager.resume_ids(std::slice::from_ref(&id)).await.unwrap(),
         0
@@ -131,6 +152,110 @@ async fn batch_requeue_operations_skip_tasks_awaiting_removal_cleanup() {
     let task = manager.task(&id).unwrap();
     assert_eq!(task.status, "paused");
     assert!(task.removal_cleanup_pending);
+
+    manager
+        .update(
+            &control_id,
+            |task| {
+                task.status = "paused".into();
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        manager
+            .resume_ids(std::slice::from_ref(&control_id))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(manager.task(&control_id).unwrap().status, "pending");
+    assert_eq!(manager.task(&id).unwrap().status, "paused");
+    assert!(manager.task(&id).unwrap().removal_cleanup_pending);
+}
+
+#[tokio::test]
+async fn pending_dispatch_requeue_does_not_succeed_before_persistence_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, id) = fixture(dir.path());
+    let account = manager.inner.core.account_key();
+    let previous_persisted = manager.inner.persisted_seq.load(Ordering::Acquire);
+    manager
+        .update(
+            &id,
+            |task| {
+                task.account_key = account;
+                task.status = "pending".into();
+            },
+            false,
+        )
+        .unwrap();
+    let seq = manager.inner.persist_seq.load(Ordering::Acquire);
+    manager.mark_dispatch_pending_confirmation(&id, seq);
+    manager.inner.started.store(true, Ordering::SeqCst);
+    manager.persist_group_at(previous_persisted).unwrap();
+    assert!(
+        manager.dispatch_awaits_confirmation(&id),
+        "an older successful persistence must not confirm a newer pending dispatch"
+    );
+
+    let queue = manager.inner.path.clone();
+    let backup = dir.path().join("pending-dispatch-backup.json");
+    std::fs::rename(&queue, &backup).unwrap();
+    std::fs::create_dir(&queue).unwrap();
+    assert!(manager.requeue_task(&id, false, None).await.is_err());
+    assert_eq!(manager.task(&id).unwrap().status, "pending");
+    assert!(manager.dispatch_awaits_confirmation(&id));
+
+    std::fs::remove_dir(&queue).unwrap();
+    std::fs::rename(&backup, &queue).unwrap();
+    let notified = manager.inner.wake.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    manager.requeue_task(&id, false, None).await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), notified)
+            .await
+            .is_ok()
+    );
+    assert_eq!(manager.task(&id).unwrap().status, "pending");
+    assert!(!manager.dispatch_awaits_confirmation(&id));
+}
+
+#[tokio::test]
+async fn pending_dispatch_resume_flushes_retries_after_uncertain_persistence() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, id) = fixture(dir.path());
+    let account = manager.inner.core.account_key();
+    manager
+        .update(
+            &id,
+            |task| {
+                task.account_key = account;
+                task.status = "pending".into();
+            },
+            false,
+        )
+        .unwrap();
+    let seq = manager.inner.persist_seq.load(Ordering::Acquire);
+    manager.mark_dispatch_pending_confirmation(&id, seq);
+    manager.inner.started.store(true, Ordering::SeqCst);
+
+    let queue = manager.inner.path.clone();
+    let backup = dir.path().join("pending-resume-backup.json");
+    std::fs::rename(&queue, &backup).unwrap();
+    std::fs::create_dir(&queue).unwrap();
+    assert!(manager.resume_ids(std::slice::from_ref(&id)).await.is_err());
+    assert!(manager.dispatch_awaits_confirmation(&id));
+
+    std::fs::remove_dir(&queue).unwrap();
+    std::fs::rename(&backup, &queue).unwrap();
+    assert_eq!(
+        manager.resume_ids(std::slice::from_ref(&id)).await.unwrap(),
+        0
+    );
+    assert_eq!(manager.task(&id).unwrap().status, "pending");
+    assert!(!manager.dispatch_awaits_confirmation(&id));
 }
 
 #[tokio::test]

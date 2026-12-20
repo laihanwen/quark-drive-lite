@@ -31,8 +31,7 @@ use window_lifecycle::spawn_background_release_self_test;
 #[cfg(test)]
 use window_lifecycle::CloseDisposition;
 use window_lifecycle::{
-    attach_main_window_handlers, background_release_enabled, hide_main_to_tray,
-    request_show_or_create_main, setup_tray,
+    attach_main_window_handlers, hide_main_to_tray, request_show_or_create_main, setup_tray,
 };
 
 mod desktop_locale;
@@ -64,6 +63,9 @@ struct State {
     shutting_down: Arc<AtomicBool>,
     main_released: Arc<AtomicBool>,
     main_release_generation: Arc<AtomicU64>,
+    explicit_exit_requested: Arc<AtomicBool>,
+    expected_background_release_exits: Arc<AtomicU64>,
+    background_release_exit_notify: Arc<tokio::sync::Notify>,
     window_restore_scheduled: Arc<AtomicBool>,
     window_restore_requested: Arc<AtomicBool>,
     pending_close_request: Arc<Mutex<Option<Value>>>,
@@ -84,6 +86,28 @@ struct State {
     #[cfg(target_os = "linux")]
     linux_runtime: Value,
     _profile_lock: Arc<std::fs::File>,
+}
+
+pub(crate) fn request_explicit_exit(app: &tauri::AppHandle) {
+    if let Some(state) = app.try_state::<State>() {
+        state.explicit_exit_requested.store(true, Ordering::SeqCst);
+    }
+    app.exit(0);
+}
+
+fn consume_expected_background_release_exit(
+    code: Option<i32>,
+    explicit: bool,
+    expected: &AtomicU64,
+) -> bool {
+    if code.is_some() || explicit {
+        return false;
+    }
+    expected
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            count.checked_sub(1)
+        })
+        .is_ok()
 }
 
 #[derive(Clone)]
@@ -586,8 +610,11 @@ fn main() {
                     desktop_locale::macos_text("MenuCommands", "File", native_text("file"));
                 #[cfg(not(target_os = "macos"))]
                 let file_label = native_text("file");
+                let quit_item =
+                    tauri::menu::MenuItemBuilder::with_id("app-menu-quit", native_text("quit"))
+                        .build(app)?;
                 let file_menu = tauri::menu::SubmenuBuilder::new(app, file_label)
-                    .quit_with_text(native_text("quit"))
+                    .item(&quit_item)
                     .build()?;
                 #[cfg(target_os = "macos")]
                 let app_menu = {
@@ -612,7 +639,13 @@ fn main() {
                 let app_menu = tauri::menu::MenuBuilder::new(app)
                     .item(&file_menu)
                     .build()?;
-                app.set_menu(app_menu).map(|_| ())
+                app.set_menu(app_menu)?;
+                app.on_menu_event(|app, event| {
+                    if event.id().as_ref() == "app-menu-quit" {
+                        request_explicit_exit(app);
+                    }
+                });
+                Ok(())
             };
             #[cfg(not(target_os = "windows"))]
             if install_menu().is_err() {
@@ -773,6 +806,9 @@ fn main() {
                 shutting_down: Arc::new(AtomicBool::new(false)),
                 main_released: Arc::new(AtomicBool::new(false)),
                 main_release_generation: Arc::new(AtomicU64::new(0)),
+                explicit_exit_requested: Arc::new(AtomicBool::new(false)),
+                expected_background_release_exits: Arc::new(AtomicU64::new(0)),
+                background_release_exit_notify: Arc::new(tokio::sync::Notify::new()),
                 window_restore_scheduled: Arc::new(AtomicBool::new(false)),
                 window_restore_requested: Arc::new(AtomicBool::new(false)),
                 pending_close_request: Arc::new(Mutex::new(None)),
@@ -922,7 +958,7 @@ fn main() {
         }
     };
     app.run(move |app, event| {
-        if let tauri::RunEvent::ExitRequested { api, .. } = event {
+        if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
             let Some(state) = app.try_state::<State>() else {
                 api.prevent_exit();
                 return;
@@ -933,8 +969,14 @@ fn main() {
                 }
                 return;
             }
-            if background_release_enabled(app) && state.main_released.load(Ordering::SeqCst) {
+            let explicit_exit = state.explicit_exit_requested.swap(false, Ordering::SeqCst);
+            if consume_expected_background_release_exit(
+                code,
+                explicit_exit,
+                &state.expected_background_release_exits,
+            ) {
                 api.prevent_exit();
+                state.background_release_exit_notify.notify_waiters();
                 return;
             }
             if state.shutdown.is_done() {
@@ -948,12 +990,33 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::CloseDisposition;
+    use super::{consume_expected_background_release_exit, CloseDisposition};
     #[cfg(unix)]
     use crate::ipc_and_updates::{create_private_update_stage, report_update_ready};
     use crate::ipc_and_updates::{windows_explorer_exit_ok, windows_explorer_select_arg};
     use serde_json::json;
     use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn background_release_exit_is_distinct_from_explicit_quit() {
+        let expected = AtomicU64::new(1);
+        assert!(consume_expected_background_release_exit(
+            None, false, &expected
+        ));
+        assert_eq!(expected.load(Ordering::SeqCst), 0);
+
+        let expected = AtomicU64::new(1);
+        assert!(!consume_expected_background_release_exit(
+            Some(0),
+            false,
+            &expected
+        ));
+        assert!(!consume_expected_background_release_exit(
+            None, true, &expected
+        ));
+        assert_eq!(expected.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn close_disposition_defaults_to_asking_and_only_accepts_known_actions() {
