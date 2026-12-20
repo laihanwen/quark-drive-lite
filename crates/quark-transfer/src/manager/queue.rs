@@ -462,7 +462,10 @@ impl TransferManager {
             .ok_or_else(|| err("NOT_FOUND", "任务不存在"))
     }
     pub(super) fn update_returning_seq(&self, id: &str, f: impl FnOnce(&mut Task)) -> Result<u64> {
-        {
+        // Publish the dirty sequence while the task record is still exclusively
+        // owned by this update. A concurrent flush must never be able to
+        // snapshot the new status while observing the old persistence epoch.
+        let seq = {
             let mut tasks = self.inner.tasks.lock().unwrap();
             let t = tasks
                 .iter_mut()
@@ -471,8 +474,8 @@ impl TransferManager {
             f(t);
             t.updated_at = now();
             t.view_revision = self.next_revision();
-        }
-        let seq = self.mark_dirty();
+            self.mark_dirty()
+        };
         self.inner.changed.notify_waiters();
         Ok(seq)
     }

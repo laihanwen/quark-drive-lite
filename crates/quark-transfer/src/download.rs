@@ -658,13 +658,7 @@ async fn send_with_redirects(
     token: &CancellationToken,
 ) -> FetchResult {
     let mut current = match Url::parse(&handoff.url) {
-        Ok(url)
-            if matches!(url.scheme(), "http" | "https")
-                && url.username().is_empty()
-                && url.password().is_none() =>
-        {
-            url
-        }
+        Ok(url) if quark_core::download_destination_allowed(&url) => url,
         _ => return FetchResult::Retry(err("DOWNLOAD_HANDSHAKE", "下载地址格式无效")),
     };
     for redirect in 0..=MAX_REDIRECTS {
@@ -704,13 +698,7 @@ async fn send_with_redirects(
             return FetchResult::Retry(err("DOWNLOAD_REDIRECT", "下载服务器返回了无目标重定向"));
         };
         let next = match current.join(location) {
-            Ok(url)
-                if matches!(url.scheme(), "http" | "https")
-                    && url.username().is_empty()
-                    && url.password().is_none() =>
-            {
-                url
-            }
+            Ok(url) if quark_core::download_destination_allowed(&url) => url,
             _ => return FetchResult::Retry(err("DOWNLOAD_REDIRECT", "下载重定向地址无效")),
         };
         // The redirect response is complete. Release the current hop before

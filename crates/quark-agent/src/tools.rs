@@ -67,8 +67,9 @@ struct RecentObject {
     seq: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct StagedEntry {
+    generation: u64,
     task_ids: Vec<String>,
     dir: PathBuf,
 }
@@ -78,6 +79,7 @@ pub struct ToolShared {
     recent: Mutex<HashMap<String, RecentObject>>,
     recent_seq: std::sync::atomic::AtomicU64,
     staged: Mutex<Vec<StagedEntry>>,
+    staged_seq: std::sync::atomic::AtomicU64,
     reaper_running: std::sync::atomic::AtomicBool,
 }
 
@@ -87,6 +89,7 @@ impl ToolShared {
             recent: Mutex::new(HashMap::new()),
             recent_seq: std::sync::atomic::AtomicU64::new(0),
             staged: Mutex::new(Vec::new()),
+            staged_seq: std::sync::atomic::AtomicU64::new(0),
             reaper_running: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -174,7 +177,15 @@ impl ToolShared {
                 .staged
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            list.push(StagedEntry { task_ids, dir });
+            let generation = self
+                .staged_seq
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            list.push(StagedEntry {
+                generation,
+                task_ids,
+                dir,
+            });
         }
         if tokio::runtime::Handle::try_current().is_err() {
             return;
@@ -195,63 +206,74 @@ impl ToolShared {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                let has_entries = !shared
+                let snapshot = shared
                     .staged
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .is_empty();
-                if has_entries {
-                    let res = deps
-                        .transfer_call(
-                            "transfer.list",
-                            &json!({ "_expectedSessionGeneration": deps.session_generation() }),
-                        )
-                        .await;
-                    if let Ok(tasks_val) = res {
-                        if deps
-                            .transfer_call("transfer.flush", &json!({}))
-                            .await
-                            .is_err()
-                        {
-                            continue;
-                        }
-                        if let Some(arr) = tasks_val.as_array() {
-                            let status_by_id: HashMap<&str, &str> = arr
-                                .iter()
-                                .filter_map(|t| {
-                                    let id = t.get("id").and_then(|v| v.as_str())?;
-                                    let st = t.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                                    Some((id, st))
-                                })
-                                .collect();
-                            let mut ready_dirs: Vec<PathBuf> = Vec::new();
-                            {
-                                let mut list = shared
-                                    .staged
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                list.retain(|entry| {
-                                    let all_finished = entry.task_ids.iter().all(|id| {
-                                        matches!(
-                                            status_by_id.get(id.as_str()).copied(),
-                                            None | Some("done")
-                                        )
-                                    });
-                                    if all_finished {
-                                        ready_dirs.push(entry.dir.clone());
-                                        false
-                                    } else {
-                                        true
-                                    }
-                                });
+                    .clone();
+                if snapshot.is_empty() {
+                    let list = shared
+                        .staged
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if list.is_empty() {
+                        shared
+                            .reaper_running
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
+                        break;
+                    }
+                    continue;
+                }
+                let res = deps
+                    .transfer_call(
+                        "transfer.list",
+                        &json!({ "_expectedSessionGeneration": deps.session_generation() }),
+                    )
+                    .await;
+                if let Ok(tasks_val) = res {
+                    if deps
+                        .transfer_call("transfer.flush", &json!({}))
+                        .await
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    if let Some(arr) = tasks_val.as_array() {
+                        let status_by_id: HashMap<&str, &str> = arr
+                            .iter()
+                            .filter_map(|task| {
+                                let id = task.get("id").and_then(Value::as_str)?;
+                                let status = task
+                                    .get("status")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                Some((id, status))
+                            })
+                            .collect();
+                        // Keep the lock until deletion. A registration that
+                        // arrives after the status query therefore either
+                        // blocks this cleanup or remains in the table for the
+                        // next pass instead of losing its source directory.
+                        let mut list = shared
+                            .staged
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let ready = reapable_staged_directories(&snapshot, &list, &status_by_id);
+                        for dir in ready {
+                            let valid_dir = dir
+                                .parent()
+                                .and_then(|path| path.file_name())
+                                .is_some_and(|name| name == "agent-out");
+                            if !valid_dir {
+                                continue;
                             }
-                            for d in ready_dirs {
-                                if d.parent()
-                                    .and_then(|p| p.file_name())
-                                    .is_some_and(|n| n == "agent-out")
-                                {
-                                    let _ = std::fs::remove_dir_all(&d);
-                                }
+                            let removed = match std::fs::remove_dir_all(&dir) {
+                                Ok(()) => true,
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                                Err(_) => false,
+                            };
+                            if removed {
+                                list.retain(|entry| entry.dir != dir);
                             }
                         }
                     }
@@ -269,6 +291,43 @@ impl ToolShared {
             }
         });
     }
+}
+
+fn reapable_staged_directories(
+    snapshot: &[StagedEntry],
+    current: &[StagedEntry],
+    status_by_id: &HashMap<&str, &str>,
+) -> Vec<PathBuf> {
+    let mut ready = Vec::new();
+    for captured in snapshot {
+        if ready.contains(&captured.dir) {
+            continue;
+        }
+        let captured_for_dir: Vec<_> = snapshot
+            .iter()
+            .filter(|entry| entry.dir == captured.dir)
+            .collect();
+        let current_for_dir: Vec<_> = current
+            .iter()
+            .filter(|entry| entry.dir == captured.dir)
+            .collect();
+        if captured_for_dir.len() != current_for_dir.len()
+            || !captured_for_dir
+                .iter()
+                .all(|captured| current_for_dir.contains(captured))
+        {
+            continue;
+        }
+        if current_for_dir.iter().all(|entry| {
+            entry
+                .task_ids
+                .iter()
+                .all(|id| matches!(status_by_id.get(id.as_str()).copied(), None | Some("done")))
+        }) {
+            ready.push(captured.dir.clone());
+        }
+    }
+    ready
 }
 
 /// 统一判定工具执行语义结果，供聊天轮次、事件流与操作日志消费（A13）。
@@ -5232,5 +5291,66 @@ mod fake_tests {
             .unwrap();
         assert_eq!(pdf_res["status"], "unknown");
         assert_eq!(exec["partial"], true);
+    }
+
+    #[test]
+    fn staged_reaper_uses_a_fixed_generation_snapshot() {
+        let dir = PathBuf::from("agent-out").join("staged");
+        let old = StagedEntry {
+            generation: 1,
+            task_ids: vec!["old-task".into()],
+            dir: dir.clone(),
+        };
+        let same_snapshot = StagedEntry {
+            generation: 2,
+            task_ids: vec!["new-task".into()],
+            dir: dir.clone(),
+        };
+        let statuses = HashMap::from([("old-task", "done"), ("new-task", "done")]);
+
+        let both = vec![old.clone(), same_snapshot.clone()];
+        assert_eq!(
+            reapable_staged_directories(&both, &both, &statuses),
+            vec![dir.clone()],
+            "all completed registrations from one directory are cleaned together"
+        );
+
+        let newer_same_dir = StagedEntry {
+            generation: 3,
+            task_ids: vec!["newer-task".into()],
+            dir: dir.clone(),
+        };
+        let mut current = vec![old.clone(), same_snapshot.clone(), newer_same_dir];
+        assert!(
+            reapable_staged_directories(std::slice::from_ref(&old), &current, &statuses,)
+                .is_empty(),
+            "a registration added after the snapshot must block old cleanup"
+        );
+
+        let mut changed_ids = old.clone();
+        changed_ids.task_ids.push("new-task".into());
+        current[0] = changed_ids;
+        assert!(
+            reapable_staged_directories(&both, &current, &statuses).is_empty(),
+            "an entry changed after the snapshot must block old cleanup"
+        );
+
+        current = vec![old.clone()];
+        assert_eq!(
+            reapable_staged_directories(std::slice::from_ref(&old), &current, &statuses,),
+            vec![dir.clone()]
+        );
+
+        current.push(StagedEntry {
+            generation: 4,
+            task_ids: vec!["other-task".into()],
+            dir: PathBuf::from("agent-out").join("other"),
+        });
+        let other_statuses = HashMap::from([("old-task", "done"), ("other-task", "pending")]);
+        assert_eq!(
+            reapable_staged_directories(std::slice::from_ref(&old), &current, &other_statuses,),
+            vec![dir],
+            "a new registration for a different directory must not block cleanup"
+        );
     }
 }

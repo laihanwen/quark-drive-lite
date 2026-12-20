@@ -25,6 +25,7 @@ test('Tauri bridge preserves the renderer contract and named scalar parameters',
   await qk.dialog.openPath('/fixture/file');
   await qk.dialog.saveDir('/fixture');
   await qk.auth.login();
+  await qk.app.rendererReady();
   await qk.app.quit();
   assert.deepEqual(calls, [
     ['qk_call', { method: 'fs.info', params: { fid: 'file-id' } }],
@@ -35,6 +36,7 @@ test('Tauri bridge preserves the renderer contract and named scalar parameters',
     ['qk_call', { method: 'dialog.openPath', params: { path: '/fixture/file' } }],
     ['qk_call', { method: 'dialog.saveDir', params: { defaultPath: '/fixture' } }],
     ['qk_call', { method: 'auth.login', params: {} }],
+    ['qk_call', { method: 'app.rendererReady', params: {} }],
     ['qk_call', { method: 'app.quit', params: {} }]
   ]);
   assert.equal(qk.platform, 'darwin');
@@ -257,6 +259,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     const hubBeforeAuth = new URLSearchParams(location.search).has('hubBeforeAuth');
     const deltaTransfersOnBoot = new URLSearchParams(location.search).has('deltaTransfers');
     const holdRestoredSnapshotList = new URLSearchParams(location.search).has('snapshotRestore');
+    const pendingOpenViewOnBoot = new URLSearchParams(location.search).has('pendingOpenView');
     if (hubBeforeAuth) {
       window.__hubPollIntervals = new Map();
       const now = Date.now.bind(Date);
@@ -277,6 +280,10 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       settings:{downloadDir:'/fixture',askDownloadDir:false,uploadConcurrency:2,downloadConcurrency:2,downloadSegments:1,releaseWebViewInBackground:false,closeAction:'ask',uploadPartConcurrency:3,theme:'light',aiBetaEnabled:false,serverOptIn:hubBeforeAuth,serverPrompted:true,tutorialSeen:true},
       tasks:[], names:{}, serial:0, customSaveDir:null, deltaTransfers: deltaTransfersOnBoot,
       holdPage: holdRestoredSnapshotList,
+      pendingOpenView: pendingOpenViewOnBoot ? {view:'transfers'} : null,
+      deferAgentStatus:false,
+      agentStatusStarted:false,
+      finishAgentStatus:null,
       hubLatest:{
         ok:true,hasUpdate:true,currentVersion:'1.0.0',latestVersion:'1.0.1',
         channel:'stable',releaseDate:'2026-11-23',
@@ -331,10 +338,28 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
           case 'auth.quota':
             if (fixture.rejectQuota) throw new Error('Fixture quota unavailable');
             return snapshot(fixture.quota || {total:1000000, used:1, free:999999});
+          case 'app.rendererReady': {
+            const pending = fixture.pendingOpenView;
+            fixture.pendingOpenView = null;
+            return snapshot(pending);
+          }
           case 'auth.getUserInfo':
             if (fixture.deferUserInfo) await new Promise(resolve => { window.__finishUserInfo = resolve; });
             return snapshot(fixture.account);
-          case 'agent.status': return {enabled:false,running:false,writeMode:'read-only',remoteRoots:[],localReadRoots:[],localWriteRoots:[],connections:0};
+          case 'agent.status': {
+            const status = {enabled:false,running:false,writeMode:'read-only',remoteRoots:[],localReadRoots:[],localWriteRoots:[],connections:0};
+            if (fixture.deferAgentStatus) {
+              fixture.agentStatusStarted = true;
+              return new Promise(resolve => {
+                fixture.finishAgentStatus = () => {
+                  fixture.deferAgentStatus = false;
+                  fixture.finishAgentStatus = null;
+                  resolve(snapshot(status));
+                };
+              });
+            }
+            return status;
+          }
           case 'agent.journal': return {records:[]};
           case 'agent.mcpConfig': return {mcpServers:{'quark-mini':{command:'node',args:['/fixture/agent/adapters/agent-mcp.js']}}};
           case 'chat.status': return {configured:false,hasKey:false,baseUrl:'',model:'',running:false};
@@ -1138,19 +1163,43 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(result.viewMode, 'grid');
 
     const cancelled = await evaluate(`(() => {
+      const nativeSetInterval = window.setInterval;
+      let restartedIntervals = 0;
+      window.setInterval = (callback, delay, ...args) => {
+        if (delay === 60000 || delay === 90000) restartedIntervals += 1;
+        return nativeSetInterval(callback, delay, ...args);
+      };
       const prepared = window.__qdlPrepareBackground(17);
       const before = !!localStorage.getItem('qdl-background-ui-v1');
       window.__qdlCancelBackgroundRelease(16);
       const afterOtherGeneration = !!localStorage.getItem('qdl-background-ui-v1');
+      const intervalsAfterOtherGeneration = restartedIntervals;
       window.__qdlCancelBackgroundRelease(17);
       const afterCurrentGeneration = !!localStorage.getItem('qdl-background-ui-v1');
-      return { prepared, before, afterOtherGeneration, afterCurrentGeneration };
+      const intervalsAfterCurrentGeneration = restartedIntervals;
+      const stalePrepared = window.__qdlPrepareBackground(17);
+      const afterStalePrepare = !!localStorage.getItem('qdl-background-ui-v1');
+      window.setInterval = nativeSetInterval;
+      return {
+        prepared,
+        before,
+        afterOtherGeneration,
+        intervalsAfterOtherGeneration,
+        afterCurrentGeneration,
+        intervalsAfterCurrentGeneration,
+        stalePrepared,
+        afterStalePrepare
+      };
     })()`);
     assert.deepEqual(cancelled, {
       prepared: true,
       before: true,
       afterOtherGeneration: true,
-      afterCurrentGeneration: false
+      intervalsAfterOtherGeneration: 0,
+      afterCurrentGeneration: false,
+      intervalsAfterCurrentGeneration: 2,
+      stalePrepared: false,
+      afterStalePrepare: false
     });
 
     await evaluate(`(() => {
@@ -1244,8 +1293,16 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       await evaluate('QKUI.setView("features")');
       await click('#set-ai-beta');
       await until('QKUI.state.settings.aiBetaEnabled === true && !document.getElementById("agent-card").hidden', 'AI settings become available');
-      await evaluate('QKUI.setView("settings");document.getElementById("settings-search").value="Agent";document.getElementById("settings-search").dispatchEvent(new Event("input",{bubbles:true}))');
-      assert.equal(await evaluate('!document.getElementById("settings-tab-services").hidden && !document.getElementById("agent-card").classList.contains("settings-card-filtered")'), true, 'enabling an Agent card reapplies the current settings search');
+      await evaluate('__fixture.deferAgentStatus=true;QKUI.setView("settings");document.getElementById("settings-search").value="运行诊断";document.getElementById("settings-search").dispatchEvent(new Event("input",{bubbles:true}))');
+      await until(
+        '__fixture.agentStatusStarted && !!document.getElementById("agent-card")',
+        'deferred Agent template mounts after an earlier settings search'
+      );
+      await evaluate('__fixture.finishAgentStatus()');
+      await until(
+        'document.getElementById("settings-tab-services").hidden && document.getElementById("agent-card").classList.contains("settings-card-filtered")',
+        'Agent loads before the pending settings search is reapplied'
+      );
       await evaluate('QKUI.setView("features")');
       await click('#set-ai-beta');
       await until('QKUI.state.settings.aiBetaEnabled === false', 'AI settings restore for later tests');
@@ -2660,11 +2717,27 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     assert.equal(saved.prepared, true);
     assert.ok(saved.scroll > 0);
     assert.equal(await evaluate('!!localStorage.getItem("qdl-background-ui-v1")'), true);
+    assert.equal(await evaluate(`(() => {
+      const key = 'qdl-background-ui-v1';
+      const savedUi = JSON.parse(localStorage.getItem(key));
+      savedUi.view = 'transfers';
+      localStorage.setItem(key, JSON.stringify(savedUi));
+      return savedUi.hasDirectorySnapshot === true;
+    })()`), true, 'the saved directory snapshot accompanies a non-file restored view');
 
     await cdp('Page.navigate', { url: rendererUrl + '?snapshotRestore=1' });
     await until(
-      'performance.getEntriesByName("qdl-ui-ready").length > 0 && typeof __fixture.releasePage === "function"',
-      'snapshot validation request started after scroll restoration'
+      'performance.getEntriesByName("qdl-ui-ready").length > 0 && QKUI.state.view === "transfers"',
+      'non-file view restored with a pending directory snapshot'
+    );
+    assert.equal(
+      await evaluate('!!document.querySelector("#view-transfers:not([hidden])")'),
+      true
+    );
+    await evaluate('QKUI.setView("files")');
+    await until(
+      'typeof __fixture.releasePage === "function"',
+      'first switch to files starts the deferred snapshot validation'
     );
     await evaluate(`__fixture.releasePage({
       list: Array.from({length:100}, (_,i) => ({fid:String(i+1),name:'fixture-'+(i+1)+'.txt',dir:false,size:i+1,updatedAt:1,ext:'txt'})),
@@ -2676,6 +2749,19 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       Math.abs(settledScroll - saved.scroll) <= 2,
       `snapshot validation moved the file list from ${saved.scroll} to ${settledScroll}`
     );
+  });
+
+  await t.test('a new WebView consumes a queued native open-view request once', async () => {
+    await cdp('Page.navigate', { url: rendererUrl + '?pendingOpenView=1' });
+    await until(
+      'performance.getEntriesByName("qdl-ui-ready").length > 0 && QKUI.state.view === "transfers"',
+      'pending open-view request switches the restored renderer to transfers'
+    );
+    assert.equal(
+      await evaluate('__fixtureCalls.filter(call=>call.method==="app.rendererReady").length'),
+      1
+    );
+    assert.equal(await evaluate('__fixture.pendingOpenView'), null);
   });
 
 });

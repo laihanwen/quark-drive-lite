@@ -112,6 +112,27 @@ impl DownloadHandoff {
     }
 }
 
+/// Whether a download handoff or redirect hop is safe to contact.
+///
+/// Remote file servers must use HTTPS. Plain HTTP is accepted only for the
+/// fixed loopback names used by local tests and development services; it is
+/// never inferred from DNS resolution. URLs carrying credentials are rejected
+/// so signed query parameters cannot be confused with URL userinfo.
+#[must_use]
+pub fn download_destination_allowed(url: &Url) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    match url.scheme() {
+        "https" => url.host_str().is_some(),
+        "http" => matches!(
+            url.host_str(),
+            Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+        ),
+        _ => false,
+    }
+}
+
 struct RequestCookieSnapshot {
     header: String,
     jar: Value,
@@ -2220,10 +2241,7 @@ fn parse_download_handoff(envelope: &Value, cookie_snapshot: &Value) -> Result<D
         .filter(|url| !url.is_empty())
         .ok_or_else(|| Error::new("SERVER", "服务端未返回下载地址"))?;
     let parsed = Url::parse(raw).map_err(|_| Error::new("SERVER", "下载地址格式无效"))?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
+    if !download_destination_allowed(&parsed) {
         return Err(Error::new("SERVER", "下载地址格式无效"));
     }
     let size = item["size"]
@@ -3205,8 +3223,15 @@ fn download_handoff_keeps_only_a_validated_url_and_matching_request_headers() {
     );
 
     let insecure = json!({"data":[{"download_url":"http://dl-pc.drive.quark.cn/file"}]});
-    let insecure = parse_download_handoff(&insecure, &snapshot).unwrap();
-    assert!(!insecure.headers.iter().any(|(name, _)| name == "Cookie"));
+    assert_eq!(
+        parse_download_handoff(&insecure, &snapshot)
+            .err()
+            .unwrap()
+            .code,
+        "SERVER"
+    );
+    let loopback = json!({"data":[{"download_url":"http://127.0.0.1:8080/file"}]});
+    assert!(parse_download_handoff(&loopback, &snapshot).is_ok());
 }
 
 #[tokio::test]

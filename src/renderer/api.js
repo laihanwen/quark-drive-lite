@@ -23,6 +23,7 @@
     'transfer.list': 1, 'transfer.upload': 1, 'transfer.download': 1, 'transfer.pause': 1,
     'transfer.resume': 1, 'transfer.retry': 1, 'transfer.cancel': 1, 'transfer.clear': 1, 'transfer.onUpdate': 1,
     'app.backgroundReleaseReady': 1,
+    'app.rendererReady': 1,
     'app.consumeCloseRequest': 1,
     'dialog.pickDirs': 1, 'dialog.pickFiles': 1, 'dialog.saveDir': 1, 'dialog.confirm': 1,
     'dialog.openPath': 1, 'dialog.showInFolder': 1,
@@ -239,6 +240,7 @@
       quit: expose('app', 'quit'),
       closeChoice: expose('app', 'closeChoice'),
       backgroundReleaseReady: expose('app', 'backgroundReleaseReady'),
+      rendererReady: expose('app', 'rendererReady', { silent: true, fallback: null }),
       consumeCloseRequest: expose('app', 'consumeCloseRequest', { silent: true, fallback: null }),
       diagnostics: expose('app', 'diagnostics', { silent: true, fallback: null }),
       info: expose('app', 'info', { silent: true, fallback: null }),
@@ -1210,6 +1212,7 @@
       app: {
         quit: function () { return Promise.resolve(); },
         backgroundReleaseReady: function () { return Promise.resolve(); },
+        rendererReady: function () { return Promise.resolve(null); },
         consumeCloseRequest: function () { return Promise.resolve(null); },
         onCloseRequested: function () { return function () {}; },
         info: function () { return Promise.resolve({ version: '1.0.0', runtime: 'Tauri 2 + Rust (演示)', platform: 'preview', arch: 'mock' }); }

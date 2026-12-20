@@ -335,6 +335,10 @@ async fn run_upload_with_base(
         };
         match prepared {
             UploadPrepareResult::RapidUploaded { fid } => {
+                manager.checkpoint(
+                    id,
+                    checkpoint_with_source_stamp(&task.checkpoint, &stamp_before),
+                )?;
                 manager.check_session()?;
                 complete_upload(manager, id, &fid, hashes.size, true, tel)?;
                 return Ok(());
@@ -593,6 +597,7 @@ mod tests {
         let (manager, id) = fixture(dir.path());
         let source = dir.path().join("rapid.bin");
         std::fs::write(&source, b"abc").unwrap();
+        let account = manager.inner.core.account_key();
         manager
             .update(
                 &id,
@@ -604,6 +609,7 @@ mod tests {
                     task.status = "running".into();
                     task.local_path = Some(source.to_string_lossy().into_owned());
                     task.pdir_fid = Some("parent-fid".into());
+                    task.account_key = account;
                     task.created_at = now();
                     task.updated_at = now();
                 },
@@ -626,6 +632,31 @@ mod tests {
 
         let task = manager.task(&id).unwrap();
         assert_eq!(task.fid.as_deref(), Some("fid-rapid"));
+        assert_eq!(task.checkpoint["size"], 3);
+        assert!(task.checkpoint["modified"].as_u64().is_some());
+        assert!(
+            task.checkpoint
+                .get("identity")
+                .is_some_and(|value| value.is_string()),
+            "rapid uploads must retain a source identity when the platform provides one"
+        );
+        manager
+            .update(
+                &id,
+                |task| {
+                    task.status = "done".into();
+                    task.transferred = task.size;
+                    task.eta = 0;
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            manager
+                .attributable_upload(&source.to_string_lossy(), "parent-fid", "fid-rapid")
+                .as_deref(),
+            Some(id.as_str())
+        );
         assert!(telemetry
             .rapid_upload
             .load(std::sync::atomic::Ordering::Relaxed));

@@ -847,12 +847,17 @@ impl State {
                 let params = validate_staged_upload_paths(&self.uploads, params).await?;
                 quark_app::transfer_call(&self.core, &self.transfers, method, params).await
             }
-            "transfer.download"
-            | "transfer.resume"
+            "transfer.download" => {
+                let _guard = self.account.read().await;
+                quark_app::transfer_call(&self.core, &self.transfers, method, params).await
+            }
+            "transfer.resume"
             | "transfer.retry"
             | "transfer.resumeAll"
             | "transfer.retryFailed" => {
                 let _guard = self.account.read().await;
+                validate_requeue_upload_paths(&self.transfers, &self.uploads, method, &params)
+                    .await?;
                 quark_app::transfer_call(&self.core, &self.transfers, method, params).await
             }
             "transfer.list" | "transfer.sync" | "transfer.activity" | "transfer.pause"
@@ -1210,6 +1215,65 @@ async fn validate_staged_upload_paths(
     Ok(params)
 }
 
+async fn validate_requeue_upload_paths(
+    transfers: &TransferManager,
+    upload_root: &Path,
+    method: &str,
+    params: &Value,
+) -> quark_core::Result<()> {
+    let requested_id = params
+        .as_str()
+        .or_else(|| params.get("id").and_then(Value::as_str));
+    let snapshot = transfers.snapshot();
+    let Some(tasks) = snapshot.as_array() else {
+        return Ok(());
+    };
+    for task in tasks {
+        if task["kind"] != "upload" || task["accountMatch"] != true {
+            continue;
+        }
+        let status = task["status"].as_str().unwrap_or_default();
+        let targeted = if matches!(method, "transfer.resumeAll" | "transfer.retryFailed") {
+            match method {
+                "transfer.resumeAll" => status == "paused",
+                "transfer.retryFailed" => status == "error",
+                _ => false,
+            }
+        } else if requested_id.is_some_and(|id| task["id"].as_str() == Some(id)) {
+            match method {
+                "transfer.resume" => matches!(status, "pending" | "paused"),
+                "transfer.retry" => {
+                    matches!(status, "pending" | "paused" | "error" | "canceled")
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if !targeted {
+            continue;
+        }
+        let raw = task
+            .get("localPath")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                Error::new(
+                    "UPLOAD_PATH_NOT_ALLOWED",
+                    "Web 模式检测到无法授权读取的旧上传任务，请先从任务列表移除",
+                )
+            })?;
+        validate_staged_upload_paths(upload_root, json!({ "localPaths": [raw] }))
+            .await
+            .map_err(|_| {
+                Error::new(
+                    "UPLOAD_PATH_NOT_ALLOWED",
+                    "Web 模式检测到无法授权读取的旧上传任务，请先从任务列表移除",
+                )
+            })?;
+    }
+    Ok(())
+}
+
 async fn validate_staged_upload_entry(
     entry: &Path,
     canonical_root: &Path,
@@ -1338,7 +1402,46 @@ mod tests {
     }
 
     fn test_state(dir: &Path) -> Arc<State> {
+        test_state_with_upload_tasks(dir, &[])
+    }
+
+    fn test_state_with_upload_tasks(dir: &Path, tasks: &[(&str, &str, &Path)]) -> Arc<State> {
         let core = Core::open_no_proxy(dir).unwrap();
+        let uploads = dir.join("uploads");
+        if !tasks.is_empty() {
+            core.replace_cookies(json!([{
+                "name": "fixture",
+                "value": "synthetic",
+                "domain": "quark.cn"
+            }]))
+            .unwrap();
+            let account = core.account_key().unwrap();
+            let records: Vec<Value> = tasks
+                .iter()
+                .map(|(id, status, local_path)| {
+                    json!({
+                        "id": id,
+                        "kind": "upload",
+                        "name": format!("{id}.bin"),
+                        "size": 3,
+                        "transferred": 0,
+                        "status": status,
+                        "attempts": 0,
+                        "createdAt": 1,
+                        "updatedAt": 1,
+                        "localPath": local_path,
+                        "pdirFid": "0",
+                        "accountKey": account,
+                        "checkpoint": {}
+                    })
+                })
+                .collect();
+            std::fs::write(
+                dir.join("transfer-tasks.json"),
+                serde_json::to_vec(&records).unwrap(),
+            )
+            .unwrap();
+        }
         let transfers = TransferManager::open(core.clone()).unwrap();
         #[allow(clippy::default_constructed_unit_structs)]
         let hub = HubClient::new(core.clone(), HubConfig::from_env_or_default()).unwrap();
@@ -1358,7 +1461,7 @@ mod tests {
             features,
             key: "0".repeat(64),
             session: "1".repeat(64),
-            uploads: dir.join("uploads"),
+            uploads,
             events: Mutex::new((0, VecDeque::new())),
             account: tokio::sync::RwLock::new(()),
             _lock: lock,
@@ -1460,6 +1563,75 @@ mod tests {
             .await
             .unwrap_err();
             assert_eq!(error.code, "UPLOAD_PATH_NOT_ALLOWED");
+        }
+    }
+
+    #[tokio::test]
+    async fn web_restore_rechecks_upload_paths_for_single_and_batch_commands() {
+        let dir = TempDir::new();
+        let outside = dir.path().join("legacy-source.bin");
+        std::fs::write(&outside, b"legacy").unwrap();
+        let state = test_state_with_upload_tasks(
+            dir.path(),
+            &[
+                ("legacy-paused", "paused", &outside),
+                ("legacy-error", "error", &outside),
+                ("legacy-pending", "pending", &outside),
+            ],
+        );
+        assert!(state
+            .transfers
+            .snapshot()
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|task| task["accountMatch"] == true));
+
+        for (method, params) in [
+            ("transfer.resume", json!({ "id": "legacy-paused" })),
+            ("transfer.resume", json!({ "id": "legacy-pending" })),
+            ("transfer.retry", json!({ "id": "legacy-error" })),
+            ("transfer.retry", json!({ "id": "legacy-pending" })),
+            ("transfer.resumeAll", json!({})),
+            ("transfer.retryFailed", json!({})),
+        ] {
+            let error = state.clone().call(method, params).await.unwrap_err();
+            assert_eq!(
+                error.code, "UPLOAD_PATH_NOT_ALLOWED",
+                "{method} must reject host paths from restored records"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn web_restore_accepts_service_staged_upload_paths() {
+        let dir = TempDir::new();
+        let uploads = dir.path().join("uploads");
+        let batch = uuid::Uuid::new_v4().to_string();
+        let batch_dir = uploads.join(&batch);
+        std::fs::create_dir_all(&batch_dir).unwrap();
+        let staged = batch_dir.join("staged.bin");
+        std::fs::write(&staged, b"staged").unwrap();
+        let state = test_state_with_upload_tasks(
+            dir.path(),
+            &[
+                ("staged-paused", "paused", &staged),
+                ("staged-error", "error", &staged),
+                ("staged-pending", "pending", &staged),
+            ],
+        );
+
+        for (method, params) in [
+            ("transfer.resume", json!({ "id": "staged-paused" })),
+            ("transfer.resume", json!({ "id": "staged-pending" })),
+            ("transfer.retry", json!({ "id": "staged-error" })),
+            ("transfer.retry", json!({ "id": "staged-pending" })),
+            ("transfer.resumeAll", json!({})),
+            ("transfer.retryFailed", json!({})),
+        ] {
+            validate_requeue_upload_paths(&state.transfers, &state.uploads, method, &params)
+                .await
+                .unwrap_or_else(|error| panic!("{method} rejected staged path: {error}"));
         }
     }
 

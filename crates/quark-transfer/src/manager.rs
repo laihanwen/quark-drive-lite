@@ -1368,6 +1368,9 @@ impl TransferManager {
         let download_limit = settings["downloadConcurrency"].as_u64().unwrap_or(2).max(1) as usize;
         let download_small_limit = small_download_concurrency_limit(download_limit);
         for task in tasks.iter_mut().filter(|t| t.status == "pending") {
+            if self.dispatch_awaits_confirmation(&task.id) {
+                continue;
+            }
             if !task_matches_account(task, account.as_deref(), account_uid.as_deref()) {
                 task.status = "paused".into();
                 task.error_code = Some("ACCOUNT_MISMATCH".into());

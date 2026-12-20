@@ -21,6 +21,12 @@ const remap = new Map([
   [path.resolve(target), '/build'],
 ]);
 const buildEnv = { ...env };
+const releaseLicenses = [
+  'licenses/AGPL-3.0-only.txt',
+  'licenses/LICENSING.md',
+  'licenses/THIRD_PARTY_LICENSES.md',
+  'licenses/libquarkpan/LICENSE',
+];
 if (release) {
   const userFlags = env.CARGO_ENCODED_RUSTFLAGS !== undefined
     ? env.CARGO_ENCODED_RUSTFLAGS.split('\x1f').filter(Boolean)
@@ -78,6 +84,14 @@ child.on('exit', (code, signal) => {
   const config = JSON.parse(fs.readFileSync(path.join(root, 'src-tauri/tauri.conf.json'), 'utf8'));
   const app = path.join(releaseTarget, 'bundle/macos', config.productName + '.app');
   if (!fs.existsSync(app)) return;
+  for (const relative of releaseLicenses) {
+    const license = path.join(app, 'Contents/Resources', relative);
+    if (!fs.existsSync(license) || fs.statSync(license).size === 0) {
+      process.stderr.write(`macOS bundle is missing release license resource: ${relative}\n`);
+      process.exitCode = 1;
+      return;
+    }
+  }
   const verify = () => spawnSync('codesign', ['--verify', '--deep', '--strict', app], { stdio: 'ignore' });
   if (verify().status === 0) return;
   // Some unsigned Tauri bundles retain only the executable's resource seal.

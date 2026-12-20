@@ -51,6 +51,7 @@
       scheduleProfileMove: method('app.scheduleProfileMove'),
       openView: method('app.openView'),
       backgroundReleaseReady: method('app.backgroundReleaseReady'),
+      rendererReady: method('app.rendererReady'),
       consumeCloseRequest: method('app.consumeCloseRequest'),
       unarchiveSession: method('float.unarchiveSession'),
       unarchiveProgress: method('float.unarchiveProgress'),

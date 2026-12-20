@@ -35,6 +35,10 @@ node scripts/tauri.js bundle --bundles nsis --target x86_64-pc-windows-msvc --no
 
 第一条命令生成 MSVC Release EXE 并记录工具链；第二条命令复用已构建二进制生成 NSIS。安装包未配置受信任证书时，SmartScreen 可能显示未知发布者。
 
+两条命令共同使用 `scripts/build-env.js` 解析的 `CARGO_TARGET_DIR`，并显式指定
+`x86_64-pc-windows-msvc`；Release 二进制、NSIS 和交叉编译产物都位于该目录下的
+`x86_64-pc-windows-msvc/release/`，避免 Windows 原生构建与 cargo-xwin 构建各自落到不同位置。
+
 ### Windows 专项验收
 
 - 真实 Windows 会话中的托盘单击、双击、右键、最小化和恢复；

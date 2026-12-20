@@ -545,6 +545,10 @@ async function bootApp(opts = {}) {
       calls.push({ ns: 'app', name: 'backgroundReleaseReady', args });
       return Promise.resolve(null);
     };
+    qk.app.rendererReady = (...args) => {
+      calls.push({ ns: 'app', name: 'rendererReady', args });
+      return Promise.resolve(null);
+    };
     qk.app.consumeCloseRequest = (...args) => {
       calls.push({ ns: 'app', name: 'consumeCloseRequest', args });
       return Promise.resolve(null);

@@ -1,5 +1,16 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+Push-Location -LiteralPath $root
+try {
+  $targetDir = (& node -e "process.stdout.write(require('./scripts/build-env').target)")
+  $targetStatus = $LASTEXITCODE
+} finally {
+  Pop-Location
+}
+if ($targetStatus -ne 0 -or -not $targetDir) {
+  throw 'Unable to resolve the Rust target directory from scripts/build-env.js.'
+}
+$env:CARGO_TARGET_DIR = $targetDir
 
 $hostLine = (& rustc -vV | Select-String -Pattern '^host:' | Select-Object -First 1).Line
 if ($hostLine -notmatch 'x86_64-pc-windows-msvc') {
@@ -22,13 +33,19 @@ if ($vsPath) {
     rustc = $rustcInfo
     cargo = $cargoVersion
     visualStudio = $vsPath.Trim()
+    targetDirectory = $targetDir
   }
   $toolchain | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $toolchainPath -Encoding UTF8
 
   Push-Location $root
   try {
-    & node scripts/tauri.js build --no-bundle -- --locked
+    & node scripts/tauri.js build --no-bundle --target x86_64-pc-windows-msvc -- --locked
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $binary = Join-Path $targetDir 'x86_64-pc-windows-msvc\release\quark-drive-lite-tauri.exe'
+    if (-not (Test-Path -LiteralPath $binary)) {
+      throw "MSVC build completed without the expected binary: $binary"
+    }
+    "MSVC binary: $binary"
     "MSVC toolchain record: $toolchainPath"
   } finally {
     Pop-Location
@@ -91,8 +108,6 @@ $rcWrapper = Join-Path $PSScriptRoot 'llvm-rc-utf8.cmd'
 $env:RC_x86_64_pc_windows_msvc = $rcWrapper
 $env:RC = $rcWrapper
 
-$targetDir = $env:CARGO_TARGET_DIR
-if (-not $targetDir) { $targetDir = Join-Path $root 'target' }
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
 $remapDirs = @(
   @($root, '/src'),

@@ -62,6 +62,12 @@ cargo test --workspace --locked
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows-msvc.ps1
 ```
 
+Windows 构建脚本会从 `scripts/build-env.js` 解析同一个 `CARGO_TARGET_DIR`，并显式传入
+`x86_64-pc-windows-msvc`。因此既不放宽默认目标目录，也不依赖主机上 Cargo 是否自动省略
+target 子目录；二进制与 bundle 都位于
+`<CARGO_TARGET_DIR>/x86_64-pc-windows-msvc/release/`。后续生成 NSIS 时仍使用同一份
+`scripts/build-env.js` 目标目录和显式 target。
+
 脚本优先使用 Visual Studio Build Tools；没有管理员级安装时，可使用用户级 LLVM 与 `cargo-xwin`：
 
 ```powershell

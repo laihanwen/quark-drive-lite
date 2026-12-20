@@ -258,6 +258,84 @@ async fn pending_dispatch_resume_flushes_retries_after_uncertain_persistence() {
     assert!(!manager.dispatch_awaits_confirmation(&id));
 }
 
+#[test]
+fn pending_dispatch_pump_waits_for_persistence_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, id) = fixture(dir.path());
+    let account = manager.inner.core.account_key();
+    manager
+        .update(
+            &id,
+            |task| {
+                task.kind = "upload".into();
+                task.account_key = account;
+                task.status = "pending".into();
+            },
+            false,
+        )
+        .unwrap();
+    let seq = manager.inner.persist_seq.load(Ordering::Acquire);
+    manager.mark_dispatch_pending_confirmation(&id, seq);
+
+    manager.pump();
+
+    assert_eq!(manager.task(&id).unwrap().status, "pending");
+    assert!(
+        manager.inner.active.lock().unwrap().is_empty(),
+        "an unconfirmed pending task must not start a worker"
+    );
+    assert!(manager.dispatch_awaits_confirmation(&id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flush_cannot_snapshot_status_before_update_dirty_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, id) = fixture(dir.path());
+    manager
+        .update(&id, |task| task.name = "dirty-before-race".into(), false)
+        .unwrap();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let update_manager = manager.clone();
+    let update_id = id.clone();
+    let updater = tokio::task::spawn_blocking(move || {
+        update_manager.update_returning_seq(&update_id, |task| {
+            task.status = "done".into();
+            entered_tx.send(()).unwrap();
+            release_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+        })
+    });
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+
+    let flush_manager = manager.clone();
+    let flusher = tokio::task::spawn_blocking(move || flush_manager.flush_dirty_sync());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if manager.inner.disk.try_lock().is_err() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "flush did not reach its persistence barrier"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    release_tx.send(()).unwrap();
+    updater.await.unwrap().unwrap();
+    flusher.await.unwrap().unwrap();
+    let persisted: Vec<Task> =
+        serde_json::from_slice(&std::fs::read(&manager.inner.path).unwrap()).unwrap();
+    assert_eq!(
+        persisted.iter().find(|task| task.id == id).unwrap().status,
+        "done"
+    );
+}
+
 #[tokio::test]
 async fn verification_progress_advances_the_incremental_task_revision() {
     let dir = tempfile::tempdir().unwrap();

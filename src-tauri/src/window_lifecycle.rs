@@ -270,6 +270,9 @@ pub(super) async fn show_or_create_main(app: &tauri::AppHandle) -> Result<()> {
             }
         }
     } else {
+        if let Some(state) = app.try_state::<State>() {
+            state.main_ui_ready.store(false, Ordering::SeqCst);
+        }
         let created = create_main_window(app)
             .or_else(|_| create_fallback_main_window(app))
             .map(|_| ());
@@ -390,6 +393,7 @@ fn schedule_main_release(app: &tauri::AppHandle, delay: Duration, require_minimi
             .expected_background_release_exits
             .fetch_add(1, Ordering::SeqCst)
             + 1;
+        state_handle.main_ui_ready.store(false, Ordering::SeqCst);
         state_handle.main_released.store(true, Ordering::SeqCst);
         if let Ok(mut cached) = state_handle.last_unarchive.lock() {
             if cached
@@ -433,6 +437,7 @@ fn schedule_main_release(app: &tauri::AppHandle, delay: Duration, require_minimi
         };
         state_handle.main_released.store(released, Ordering::SeqCst);
         if !released {
+            state_handle.main_ui_ready.store(true, Ordering::SeqCst);
             let script = format!(
                 "window.__qdlCancelBackgroundRelease && window.__qdlCancelBackgroundRelease({generation})"
             );

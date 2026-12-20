@@ -511,6 +511,8 @@
 
   var restoredFromDirectorySnapshot = false;
   var restoredSnapshotScroll = 0;
+  var backgroundReleasePreparedGeneration = 0;
+  var backgroundReleaseCancelledGeneration = 0;
 
   function clearDirectorySnapshots() {
     window.QDLSnapshotStore.clear(localStorage);
@@ -656,6 +658,10 @@
 
   function prepareBackgroundRelease(releaseGeneration) {
     var generation = Math.max(0, Number(releaseGeneration) || 0);
+    if (generation > 0 && backgroundReleaseCancelledGeneration >= generation) {
+      return false;
+    }
+    if (generation > 0) backgroundReleasePreparedGeneration = generation;
     var prepared = false;
     try {
       disposeOptional('preview');
@@ -681,17 +687,38 @@
 
   function cancelBackgroundRelease(releaseGeneration) {
     var generation = Number(releaseGeneration);
+    var shouldResume = generation > 0
+      && generation >= backgroundReleasePreparedGeneration
+      && !document.hidden;
+    if (generation > 0) {
+      backgroundReleaseCancelledGeneration = Math.max(
+        backgroundReleaseCancelledGeneration,
+        generation
+      );
+    }
+    var clean = true;
     try {
       var raw = localStorage.getItem(BACKGROUND_UI_KEY);
-      if (!raw) return true;
-      var saved = JSON.parse(raw);
-      if (!saved || !saved.releaseGeneration || Number(saved.releaseGeneration) === generation) {
-        localStorage.removeItem(BACKGROUND_UI_KEY);
+      if (raw) {
+        var saved = JSON.parse(raw);
+        if (!saved || !saved.releaseGeneration || Number(saved.releaseGeneration) === generation) {
+          localStorage.removeItem(BACKGROUND_UI_KEY);
+        }
       }
-      return true;
     } catch (_) {
-      return false;
+      clean = false;
+      try { localStorage.removeItem(BACKGROUND_UI_KEY); } catch (_) {}
     }
+    if (generation >= backgroundReleasePreparedGeneration) {
+      backgroundReleasePreparedGeneration = 0;
+    }
+    if (shouldResume) {
+      startAutoRefreshLoop();
+      if (state.account && state.account.loggedIn && !state.account.expired) {
+        silentRefreshAccountAndQuota();
+      }
+    }
+    return clean;
   }
 
   function isArchiveItem(item) {
@@ -5478,7 +5505,12 @@
       pad2, reportError, state, toast, mount: mountOptionalTemplate });
     if (!ai || !state.settings.aiBetaEnabled || state.view !== section) return;
     if (section === 'chat') ai.ensureChat();
-    else ai.ensureAgent();
+    else {
+      await ai.ensureAgent();
+      if (state.settings.aiBetaEnabled && state.view === 'settings') {
+        filterSettingsNavigation(el.settingsSearch ? el.settingsSearch.value : '');
+      }
+    }
   }
 
   function shareUi() {
@@ -6926,6 +6958,36 @@
     return s + ' ' + units[i];
   }
 
+  function applyRestoredDirectorySnapshot() {
+    if (
+      !restoredFromDirectorySnapshot ||
+      state.view !== 'files' ||
+      !state.fid ||
+      !el.listwrap
+    ) {
+      return false;
+    }
+    var fid = state.fid;
+    var scrollTop = restoredSnapshotScroll;
+    restoredFromDirectorySnapshot = false;
+    restoredSnapshotScroll = 0;
+    lastRenderKey = '';
+    // Switching back from a non-file restored view does not guarantee that
+    // the virtual list has been painted yet. Build its scroll extent and
+    // apply the saved offset synchronously, before any pending validation
+    // refresh captures scrollTop.
+    renderRows(listSeq, true);
+    el.listwrap.scrollTop = scrollTop;
+    renderRows(listSeq, true);
+    requestAnimationFrame(function () {
+      if (state.view !== 'files' || state.fid !== fid || !el.listwrap) return;
+      el.listwrap.scrollTop = scrollTop;
+      renderRows(listSeq, true);
+      silentRefreshFiles();
+    });
+    return true;
+  }
+
   function setView(view, options) {
     options = options || {};
     var viewChanged = state.view !== view;
@@ -6970,14 +7032,20 @@
         updateCrumbScrollBtns();
       }
       scheduleRows();
+      var restoredSnapshot = applyRestoredDirectorySnapshot();
       if (pendingFilesRefresh && !options.skipDirectoryRefresh) {
         if (!state.items.length && !needsLoginState() && !state.loading) {
           pendingFilesRefresh = false;
           reloadCurrent();
-        } else {
+        } else if (!restoredSnapshot) {
           silentRefreshFiles();
         }
-      } else if (!state.loadedOnce && !state.loading && !needsLoginState()) {
+      } else if (
+        !restoredSnapshot &&
+        !state.loadedOnce &&
+        !state.loading &&
+        !needsLoginState()
+      ) {
         reloadCurrent();
       }
     }
@@ -8366,11 +8434,7 @@
       }
     }));
     if (API.app && typeof API.app.onOpenView === 'function') {
-      unsubs.push(API.app.onOpenView(function (payload) {
-        var view = payload && payload.view ? String(payload.view) : 'files';
-        if (view === 'transfers' || view === 'files' || view === 'features' || view === 'settings') setView(view);
-        if (payload && payload.fid) navigate(String(payload.fid), '');
-      }));
+      unsubs.push(API.app.onOpenView(applyOpenViewRequest));
     }
     if (API.app && typeof API.app.onSettingsSync === 'function') {
       unsubs.push(API.app.onSettingsSync(function (saved) {
@@ -8399,6 +8463,14 @@
     }));
 
     unsubs.push(API.onNeedLogin(function () { showExpiredBanner(); }));
+  }
+
+  function applyOpenViewRequest(payload) {
+    var view = payload && payload.view ? String(payload.view) : 'files';
+    if (view === 'transfers' || view === 'files' || view === 'features' || view === 'settings') {
+      setView(view);
+    }
+    if (payload && payload.fid) navigate(String(payload.fid), '');
   }
 
   var closeRequestPending = false;
@@ -8575,6 +8647,7 @@
     }
     await settingsTask;
     var restoredUi = loggedIn && restoreBackgroundUiState();
+    var restoredDirectorySnapshot = restoredUi && restoredFromDirectorySnapshot;
     if (restoredUi) {
       // A restored snapshot must reach its saved scroll position before its
       // background validation starts; otherwise that validation captures 0
@@ -8586,6 +8659,13 @@
       updateFilterPills();
       applyViewMode(state.viewMode, false);
       renderCrumbs();
+    }
+    // Registering readiness after the listeners and restored view are in place
+    // lets a newly created WebView consume an openView request exactly once.
+    if (API.app && typeof API.app.rendererReady === 'function') {
+      API.app.rendererReady().then(function (pending) {
+        if (pending) applyOpenViewRequest(pending);
+      }).catch(function () {});
     }
     // Confirm an installed replacement after the local account and settings have
     // loaded. First cloud-folder access and onboarding run after this handshake.
@@ -8599,20 +8679,10 @@
     if (loggedIn) {
       refreshQuota();
       var listStartedAt = performance.now();
-      if (restoredUi && restoredFromDirectorySnapshot) {
-        restoredFromDirectorySnapshot = false;
+      if (restoredUi && restoredDirectorySnapshot) {
         bootPhases.snapshotRestored = true;
         bootPhases.firstListOk = true;
         bootPhases.firstListMs = 0;
-        if (state.view === 'files' && state.fid && el.listwrap) {
-          requestAnimationFrame(function () {
-            el.listwrap.scrollTop = restoredSnapshotScroll;
-            renderRows(listSeq, true);
-            silentRefreshFiles();
-          });
-        } else {
-          silentRefreshFiles();
-        }
         renderStatusBar();
         banner(
           'directory-snapshot',

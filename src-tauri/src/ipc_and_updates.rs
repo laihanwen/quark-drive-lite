@@ -215,9 +215,18 @@ async fn qk_call_inner(
         return Ok(json!({ "text": text }));
     }
     if method == "app.openView" {
+        queue_pending_open_view(&state.pending_open_view, params);
         super::window_lifecycle::show_or_create_main(app).await?;
-        let _ = app.emit_to("main", "qk:open-view", params);
+        if let Some(payload) =
+            take_pending_open_view_if_ready(&state.main_ui_ready, &state.pending_open_view)
+        {
+            let _ = app.emit_to("main", "qk:open-view", payload);
+        }
         return Ok(json!({ "ok": true }));
+    }
+    if method == "app.rendererReady" {
+        state.main_ui_ready.store(true, Ordering::SeqCst);
+        return Ok(take_pending_open_view(&state.pending_open_view));
     }
     if method == "app.backgroundReleaseReady" {
         let generation = params["generation"]
@@ -723,6 +732,30 @@ async fn qk_call_inner(
         }
     }
     result
+}
+
+fn queue_pending_open_view(pending: &Mutex<Option<Value>>, payload: Value) {
+    *pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(payload);
+}
+
+fn take_pending_open_view(pending: &Mutex<Option<Value>>) -> Value {
+    pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .unwrap_or(Value::Null)
+}
+
+fn take_pending_open_view_if_ready(
+    ready: &AtomicBool,
+    pending: &Mutex<Option<Value>>,
+) -> Option<Value> {
+    ready
+        .load(Ordering::SeqCst)
+        .then(|| take_pending_open_view(pending))
+        .filter(|payload| !payload.is_null())
 }
 
 fn collect_active_transfer_hints(transfers: &TransferManager) -> Vec<Value> {
@@ -1673,5 +1706,35 @@ pub(super) fn show_startup_notice(title: &str, message: &str, is_error: bool) {
             .arg(title)
             .arg(message)
             .status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_open_view_is_consumed_only_after_the_renderer_is_ready() {
+        let ready = AtomicBool::new(false);
+        let pending = Mutex::new(None);
+        let request = json!({ "view": "transfers" });
+
+        queue_pending_open_view(&pending, request.clone());
+        assert_eq!(
+            take_pending_open_view_if_ready(&ready, &pending),
+            None,
+            "a request must stay queued while the WebView is loading"
+        );
+
+        ready.store(true, Ordering::SeqCst);
+        assert_eq!(
+            take_pending_open_view_if_ready(&ready, &pending),
+            Some(request)
+        );
+        assert_eq!(
+            take_pending_open_view(&pending),
+            Value::Null,
+            "a queued request must be delivered at most once"
+        );
     }
 }

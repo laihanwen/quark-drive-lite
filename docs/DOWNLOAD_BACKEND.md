@@ -133,7 +133,10 @@ Signed URLs and the Cookie snapshot are held only in memory. They are not
 written to the task queue, checkpoint, telemetry or logs. Redirect handling is
 manual and bounded to five hops. For every hop, Cookies are selected again by
 HTTPS scheme, host and path; plain HTTP requests and untrusted destinations
-never receive Cookies. Handoff headers are allow-listed to Referer and
+never receive Cookies. Remote handoffs and redirects must use HTTPS. Plain HTTP
+is accepted only for `localhost`, `127.0.0.1` and `::1`, and an HTTPS hop is
+never allowed to downgrade to a non-loopback HTTP destination. URLs carrying
+userinfo are rejected. Handoff headers are allow-listed to Referer and
 User-Agent because Cookie headers are constructed per request, and responses
 are requested with `Accept-Encoding: identity` so byte counts match the wire
 body.

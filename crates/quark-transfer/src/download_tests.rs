@@ -1420,6 +1420,49 @@ async fn insecure_download_never_forwards_an_injected_cookie() {
 }
 
 #[tokio::test]
+async fn remote_plaintext_handoff_and_redirect_are_rejected_before_contact() {
+    let temp = tempfile::tempdir().unwrap();
+    let (manager, _) = crate::manager::fixture(temp.path());
+    let client = make_client(true).unwrap();
+    let token = CancellationToken::new();
+
+    let initial = send_with_redirects(
+        &manager,
+        &client,
+        &handoff("http://example.invalid/file".into()),
+        &[],
+        None,
+        None,
+        &token,
+    )
+    .await;
+    match initial {
+        FetchResult::Retry(error) => assert_eq!(error.code, "DOWNLOAD_HANDSHAKE"),
+        _ => panic!("remote plaintext handoff must be rejected"),
+    }
+
+    let source = MockServer::start(1, |_, _| {
+        Reply::status(302).header("Location", "http://example.invalid/file")
+    })
+    .await;
+    let redirect = send_with_redirects(
+        &manager,
+        &client,
+        &handoff(source.url.clone()),
+        &[],
+        None,
+        None,
+        &token,
+    )
+    .await;
+    match redirect {
+        FetchResult::Retry(error) => assert_eq!(error.code, "DOWNLOAD_REDIRECT"),
+        _ => panic!("remote plaintext redirect must be rejected"),
+    }
+    source.finish().await;
+}
+
+#[tokio::test]
 async fn real_manager_worker_completes_the_core_handoff_flow() {
     let temp = tempfile::tempdir().unwrap();
     let save_dir = temp.path().join("downloads");
