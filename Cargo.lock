@@ -3213,7 +3213,7 @@ dependencies = [
 
 [[package]]
 name = "quark-core"
-version = "1.5.0-beta.7"
+version = "1.5.0-beta.8"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -3236,7 +3236,7 @@ dependencies = [
 
 [[package]]
 name = "quark-drive-lite-tauri"
-version = "1.5.0-beta.7"
+version = "1.5.0-beta.8"
 dependencies = [
  "base64 0.22.1",
  "fs2",
@@ -3292,7 +3292,7 @@ dependencies = [
 
 [[package]]
 name = "quark-web"
-version = "1.5.0-beta.7"
+version = "1.5.0-beta.8"
 dependencies = [
  "fs2",
  "futures-util",
