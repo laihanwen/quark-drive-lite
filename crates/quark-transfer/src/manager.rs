@@ -2202,7 +2202,15 @@ impl TransferManager {
                     return Ok::<_, Error>(());
                 }
                 let seq = manager.mark_dirty();
-                atomic_json(&manager.inner.path, &candidate)?;
+                if let Err(error) = atomic_json(&manager.inner.path, &candidate) {
+                    if error.code == "PERSIST_REPLACED_UNCERTAIN" {
+                        // The rename already installed the removal marker in
+                        // the queue file. Keep the matching in-memory intent so
+                        // a later resume cannot race ahead of the next reopen.
+                        *tasks = candidate;
+                    }
+                    return Err(error);
+                }
                 manager.mark_persisted(seq);
                 *tasks = candidate;
                 for task in tasks.iter_mut() {
@@ -2228,8 +2236,7 @@ impl TransferManager {
                     !active.contains_key(&task.id)
                         && eligible_task(task, &requested, all_finished, include_paused)
                         && task.kind == "download"
-                        && task.status != "done"
-                        && task.removal_cleanup_pending
+                        && (task.status == "done" || task.removal_cleanup_pending)
                 })
                 .cloned()
                 .collect()

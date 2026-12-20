@@ -29,7 +29,7 @@ $newPrivateKeys = @($imported | Where-Object {
 $codeSigningOid = '1.3.6.1.5.5.7.3.3'
 $eligible = @($imported | Where-Object {
   if (-not $_.HasPrivateKey) { return $false }
-  $oids = @($_.EnhancedKeyUsageList | ForEach-Object { $_.ObjectId.Value })
+  $oids = @($_.EnhancedKeyUsageList | ForEach-Object { $_.ObjectId })
   return $oids.Count -eq 0 -or $oids -contains $codeSigningOid
 })
 if ($eligible.Count -ne 1) {

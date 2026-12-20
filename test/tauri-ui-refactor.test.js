@@ -17,6 +17,8 @@ const rendererModules = [app, dialogComponents, transferCenter, settingsCenter].
 const webMain = fs.readFileSync(path.join(root, 'crates', 'quark-web', 'src', 'main.rs'), 'utf8');
 const snapshotStore = fs.readFileSync(path.join(renderer, 'snapshot-store.js'), 'utf8');
 const preview = fs.readFileSync(path.join(renderer, 'feature-preview.js'), 'utf8');
+const hotUi = fs.readFileSync(path.join(root, 'crates', 'quark-core', 'src', 'hot_ui.rs'), 'utf8');
+const hotUiPublisher = fs.readFileSync(path.join(root, 'scripts', 'publish-ui-hotfix.mjs'), 'utf8');
 const nativeMain = ['main.rs', 'window_lifecycle.rs', 'ipc_and_updates.rs', 'windows_session.rs']
   .map(name => fs.readFileSync(path.join(root, 'src-tauri', 'src', name), 'utf8'))
   .join('\n');
@@ -55,6 +57,24 @@ test('settings, transfer and dialog modules are local dependencies served by bot
     [dialogComponents, transferCenter, settingsCenter].join('\n'),
     /\.innerHTML\s*=|fetch\s*\(|XMLHttpRequest|window\.qk\b/
   );
+});
+
+test('hot UI publisher and installer allowlists include the required renderer modules', () => {
+  const required = [
+    'theme-init.js',
+    'api.js',
+    'virtual-list.js',
+    'snapshot-store.js',
+    'dialog-components.js',
+    'transfer-center.js',
+    'settings-center.js',
+    'app.js',
+    'ui-refactor.css'
+  ];
+  for (const name of required) {
+    assert.ok(hotUi.includes(`"${name}"`), `${name} is missing from the native hot UI allowlist`);
+    assert.ok(hotUiPublisher.includes(`'${name}'`), `${name} is missing from the publisher allowlist`);
+  }
 });
 
 test('light and dark semantic text tokens meet normal-text contrast', () => {

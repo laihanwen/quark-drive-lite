@@ -6926,7 +6926,8 @@
     return s + ' ' + units[i];
   }
 
-  function setView(view) {
+  function setView(view, options) {
+    options = options || {};
     var viewChanged = state.view !== view;
     if (state.view === 'recycle' && view !== 'recycle') clearExpiry();
     if (state.view === 'files' && view !== 'files') dirPrefetchQueue.length = 0;
@@ -6969,7 +6970,7 @@
         updateCrumbScrollBtns();
       }
       scheduleRows();
-      if (pendingFilesRefresh) {
+      if (pendingFilesRefresh && !options.skipDirectoryRefresh) {
         if (!state.items.length && !needsLoginState() && !state.loading) {
           pendingFilesRefresh = false;
           reloadCurrent();
@@ -8575,7 +8576,12 @@
     await settingsTask;
     var restoredUi = loggedIn && restoreBackgroundUiState();
     if (restoredUi) {
-      setView(state.view);
+      // A restored snapshot must reach its saved scroll position before its
+      // background validation starts; otherwise that validation captures 0
+      // and snaps the list back to the top when its response arrives.
+      setView(state.view, {
+        skipDirectoryRefresh: restoredFromDirectorySnapshot && state.view === 'files'
+      });
       updateSortIndicators();
       updateFilterPills();
       applyViewMode(state.viewMode, false);

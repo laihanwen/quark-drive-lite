@@ -1,4 +1,4 @@
-param(
+﻿param(
   [string]$Installer,
   [switch]$DisposableEnvironment
 )
@@ -7,6 +7,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $runId = [Guid]::NewGuid().ToString('N')
 $stage = Join-Path $root ".work\qdl-update-replacement-$runId"
+$oldStage = $env:QDL_REPLACEMENT_STAGE
 
 try {
   if ($Installer -and -not $DisposableEnvironment) {
@@ -29,7 +30,6 @@ try {
     }
   }
   New-Item -ItemType Directory -Force -Path $stage | Out-Null
-  $oldStage = $env:QDL_REPLACEMENT_STAGE
   $env:QDL_REPLACEMENT_STAGE = $stage
   & node scripts/native-smoke.js
   if ($LASTEXITCODE -ne 0) {

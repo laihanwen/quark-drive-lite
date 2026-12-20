@@ -212,7 +212,7 @@ pub(super) fn request_show_or_create_main(app: &tauri::AppHandle) {
             state
                 .window_restore_scheduled
                 .store(false, Ordering::SeqCst);
-            if state.window_restore_requested.swap(false, Ordering::SeqCst)
+            if state.window_restore_requested.load(Ordering::SeqCst)
                 && state
                     .window_restore_scheduled
                     .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)

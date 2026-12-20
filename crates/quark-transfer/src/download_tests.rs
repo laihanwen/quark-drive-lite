@@ -53,6 +53,8 @@ impl Reply {
     }
 
     fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers
+            .retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
         self.headers.push((name.to_owned(), value.to_owned()));
         self
     }
@@ -64,6 +66,11 @@ impl Reply {
 
     fn paused(mut self, at: usize, duration: Duration) -> Self {
         self.pause_after = Some((at, duration));
+        self
+    }
+
+    fn declare_length(mut self, length: u64) -> Self {
+        self.declared_length = Some(length);
         self
     }
 }
@@ -218,6 +225,7 @@ fn ranged_reply(body: &Arc<Vec<u8>>, request: &str) -> Reply {
             "Content-Range",
             &format!("bytes {start}-{end}/{}", body.len()),
         )
+        .header("ETag", "\"fixture-v1\"")
 }
 
 #[test]
@@ -476,6 +484,45 @@ async fn a_full_response_rebuilds_the_digest_instead_of_merging_the_stale_prefix
     let task = manager.task(&id).unwrap();
     assert_eq!(std::fs::read(task.local_path.unwrap()).unwrap(), body);
     assert_eq!(server.requests.lock().unwrap().len(), 1);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn a_failed_full_response_invalidates_the_previous_prefix_scan() {
+    let temp = tempfile::tempdir().unwrap();
+    let save_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&save_dir).unwrap();
+    let server = MockServer::start(2, move |index, _| {
+        if index == 0 {
+            Reply::ok(b"new".to_vec())
+                .header("ETag", "\"fixture-v1\"")
+                .declare_length(7)
+        } else {
+            Reply::ok(b"data".to_vec())
+                .with_status(206)
+                .header("Content-Range", "bytes 3-6/7")
+                .header("ETag", "\"fixture-v1\"")
+        }
+    })
+    .await;
+    let (manager, id) = crate::manager::fixture(temp.path());
+    let checkpoint = resume_checkpoint(&id, "replaced-prefix.bin", None);
+    prepare_task(&manager, &id, &save_dir, "replaced-prefix.bin", checkpoint);
+    std::fs::write(save_dir.join(part_file_for(&id)), b"old").unwrap();
+    let url = server.url.clone();
+    let md5 = md5_hex(b"newdata");
+    let tel = RunTelemetry::new(1, 1, false);
+    run_download_with_handoff(&manager, &id, &CancellationToken::new(), &tel, move || {
+        let url = url.clone();
+        let md5 = md5.clone();
+        async move { Ok(DownloadHandoff::new(url, Vec::new(), Some(7), Some(md5))) }
+    })
+    .await
+    .unwrap();
+
+    let task = manager.task(&id).unwrap();
+    assert_eq!(std::fs::read(task.local_path.unwrap()).unwrap(), b"newdata");
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
     server.finish().await;
 }
 
@@ -908,6 +955,49 @@ async fn automatic_segments_collect_a_bounded_trial_after_the_single_stream_base
 }
 
 #[tokio::test]
+async fn segmentation_without_a_strong_validator_uses_a_single_stream() {
+    let temp = tempfile::tempdir().unwrap();
+    let save_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&save_dir).unwrap();
+    let body = Arc::new(vec![b'v'; 16 * 1024 * 1024]);
+    let content = body.clone();
+    let server = MockServer::start(2, move |index, request| {
+        if index == 0 {
+            let mut reply = ranged_reply(&content, request);
+            reply
+                .headers
+                .retain(|(name, _)| !name.eq_ignore_ascii_case("etag"));
+            reply
+        } else {
+            Reply::shared(content.clone())
+        }
+    })
+    .await;
+    let (manager, id) = crate::manager::fixture(temp.path());
+    manager
+        .inner
+        .core
+        .call("settings.set", json!({"downloadSegments": 4}))
+        .await
+        .unwrap();
+    prepare_task(&manager, &id, &save_dir, "no-validator.bin", json!({}));
+    let url = server.url.clone();
+    let size = body.len() as u64;
+    let tel = RunTelemetry::new(1, 4, false);
+    run_download_with_handoff(&manager, &id, &CancellationToken::new(), &tel, move || {
+        let url = url.clone();
+        async move { Ok(DownloadHandoff::new(url, Vec::new(), Some(size), None)) }
+    })
+    .await
+    .unwrap();
+
+    let task = manager.task(&id).unwrap();
+    assert_eq!(std::fs::read(task.local_path.unwrap()).unwrap(), *body);
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    server.finish().await;
+}
+
+#[tokio::test]
 async fn a_small_file_probe_does_not_poison_the_host_range_cache() {
     let temp = tempfile::tempdir().unwrap();
     let save_dir = temp.path().join("downloads");
@@ -950,6 +1040,71 @@ async fn a_small_file_probe_does_not_poison_the_host_range_cache() {
         manager.inner.download_scheduler.range_support(&host),
         Some(false)
     );
+    server.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_small_file_discards_incompatible_segment_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let save_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&save_dir).unwrap();
+    let old_total = 16 * 1024 * 1024u64;
+    let body = b"small".to_vec();
+    let content = body.clone();
+    let server = MockServer::start(2, move |index, _| {
+        if index == 0 {
+            Reply::ok(vec![content[0]])
+                .with_status(206)
+                .header("Content-Range", "bytes 0-0/5")
+                .header("ETag", "\"fixture-v1\"")
+        } else {
+            Reply::ok(content.clone()).header("ETag", "\"fixture-v1\"")
+        }
+    })
+    .await;
+    let (manager, id) = crate::manager::fixture(temp.path());
+    manager
+        .inner
+        .core
+        .call("settings.set", json!({"downloadSegments": 4}))
+        .await
+        .unwrap();
+    let mut checkpoint = resume_checkpoint(&id, "shrunk.bin", Some(old_total));
+    checkpoint[CHECKPOINT_KEY]["segments"] = Value::Array(
+        make_segments(old_total, 4)
+            .iter()
+            .map(|segment| {
+                json!({
+                    "start": segment.start,
+                    "end": segment.end,
+                    "written": segment.written,
+                    "done": segment.done
+                })
+            })
+            .collect(),
+    );
+    prepare_task(&manager, &id, &save_dir, "shrunk.bin", checkpoint);
+    let part = save_dir.join(part_file_for(&id));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&part)
+        .unwrap();
+    file.set_len(old_total).unwrap();
+    drop(file);
+
+    let url = server.url.clone();
+    let tel = RunTelemetry::new(1, 4, false);
+    run_download_with_handoff(&manager, &id, &CancellationToken::new(), &tel, move || {
+        let url = url.clone();
+        async move { Ok(DownloadHandoff::new(url, Vec::new(), Some(5), None)) }
+    })
+    .await
+    .unwrap();
+
+    let task = manager.task(&id).unwrap();
+    assert_eq!(std::fs::read(task.local_path.unwrap()).unwrap(), body);
     server.finish().await;
 }
 
@@ -1575,6 +1730,43 @@ async fn publishing_recovery_recognizes_the_committed_hard_link() {
     );
     assert!(part.exists());
     assert!(same_file::is_same_file(&part, &final_path).unwrap());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn publishing_recovery_rejects_a_symlink_at_the_final_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let save_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&save_dir).unwrap();
+    let (manager, id) = crate::manager::fixture(temp.path());
+    let body = b"already published";
+    let part = save_dir.join(part_file_for(&id));
+    let final_path = save_dir.join("recovered.bin");
+    std::fs::write(&part, body).unwrap();
+    std::os::unix::fs::symlink(&part, &final_path).unwrap();
+    let mut checkpoint = resume_checkpoint(&id, "recovered.bin", Some(body.len() as u64));
+    checkpoint[CHECKPOINT_KEY]["publishing"] = json!(true);
+    prepare_task(&manager, &id, &save_dir, "recovered.bin", checkpoint);
+    let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = called.clone();
+    let tel = RunTelemetry::new(1, 1, false);
+
+    run_download_with_handoff(&manager, &id, &CancellationToken::new(), &tel, move || {
+        seen.store(true, Ordering::SeqCst);
+        async { Ok(handoff("http://127.0.0.1:9/file".into())) }
+    })
+    .await
+    .unwrap();
+
+    assert!(!called.load(Ordering::SeqCst));
+    assert_eq!(
+        std::fs::read(manager.task(&id).unwrap().local_path.unwrap()).unwrap(),
+        body
+    );
+    assert!(std::fs::symlink_metadata(&final_path)
+        .unwrap()
+        .file_type()
+        .is_symlink());
 }
 
 #[tokio::test]

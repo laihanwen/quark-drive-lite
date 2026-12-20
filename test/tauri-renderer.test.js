@@ -256,6 +256,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     window.__fixtureListeners = {};
     const hubBeforeAuth = new URLSearchParams(location.search).has('hubBeforeAuth');
     const deltaTransfersOnBoot = new URLSearchParams(location.search).has('deltaTransfers');
+    const holdRestoredSnapshotList = new URLSearchParams(location.search).has('snapshotRestore');
     if (hubBeforeAuth) {
       window.__hubPollIntervals = new Map();
       const now = Date.now.bind(Date);
@@ -275,6 +276,7 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       account:{loggedIn:true,expired:false,nickname:'Fixture',userId:'fixture-user'},
       settings:{downloadDir:'/fixture',askDownloadDir:false,uploadConcurrency:2,downloadConcurrency:2,downloadSegments:1,releaseWebViewInBackground:false,closeAction:'ask',uploadPartConcurrency:3,theme:'light',aiBetaEnabled:false,serverOptIn:hubBeforeAuth,serverPrompted:true,tutorialSeen:true},
       tasks:[], names:{}, serial:0, customSaveDir:null, deltaTransfers: deltaTransfersOnBoot,
+      holdPage: holdRestoredSnapshotList,
       hubLatest:{
         ok:true,hasUpdate:true,currentVersion:'1.0.0',latestVersion:'1.0.1',
         channel:'stable',releaseDate:'2026-11-23',
@@ -1237,6 +1239,16 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       await evaluate('document.getElementById("settings-search").value="";document.getElementById("settings-search").dispatchEvent(new Event("input",{bubbles:true}))');
       assert.equal(await evaluate('Array.from(document.querySelectorAll("#settings-nav-list [data-settings-section]")).filter(b=>!b.hidden).length'), 5);
 
+      await evaluate('QKUI.setView("features")');
+      await click('#set-ai-beta');
+      await until('QKUI.state.settings.aiBetaEnabled === true && !document.getElementById("agent-card").hidden', 'AI settings become available');
+      await evaluate('QKUI.setView("settings");document.getElementById("settings-search").value="Agent";document.getElementById("settings-search").dispatchEvent(new Event("input",{bubbles:true}))');
+      assert.equal(await evaluate('!document.getElementById("settings-tab-services").hidden && !document.getElementById("agent-card").classList.contains("settings-card-filtered")'), true, 'enabling an Agent card reapplies the current settings search');
+      await evaluate('QKUI.setView("features")');
+      await click('#set-ai-beta');
+      await until('QKUI.state.settings.aiBetaEnabled === false', 'AI settings restore for later tests');
+      await evaluate('QKUI.setView("settings");document.getElementById("settings-search").value="";document.getElementById("settings-search").dispatchEvent(new Event("input",{bubbles:true}))');
+
       await evaluate('document.getElementById("settings-tab-storage").focus();document.getElementById("settings-tab-storage").dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowDown",bubbles:true}))');
       assert.equal(await evaluate('document.getElementById("settings-tab-transfer").classList.contains("active")'), true);
       assert.equal(await evaluate('document.activeElement.id'), 'settings-tab-transfer');
@@ -2131,6 +2143,11 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await click('#btn-notifications');
     await until('!document.getElementById("notif-popover").hidden && !document.getElementById("notif-count").hidden', 'notification center exposes update notice');
     assert.ok(await evaluate('document.getElementById("notif-popover").textContent.includes("查看更新")'));
+    assert.equal(await evaluate('document.activeElement.closest("#notif-popover") !== null'), true, 'notification center focuses its first control');
+    await evaluate('document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}))');
+    assert.equal(await evaluate('document.getElementById("notif-popover").hidden && document.activeElement.id==="btn-notifications"'), true, 'Escape closes the notification center and restores focus');
+    await click('#btn-notifications');
+    await until('!document.getElementById("notif-popover").hidden', 'notification center reopened');
     if (process.env.QCK_AUDIT_SCREENSHOTS) {
       await new Promise(r => setTimeout(r, 160));
       fs.mkdirSync(process.env.QCK_AUDIT_SCREENSHOTS, { recursive: true });
@@ -2484,6 +2501,11 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
     await until('document.body.textContent.includes("未确认加速生效")','no false success');
     assert.equal(await evaluate('QKUI.state.betaMetrics.couponConsumes'), redeemed);
     await evaluate('delete __fixture.couponReply');
+    await click('.row[data-fid="' + fileFid + '"] [data-op="download"]');
+    await until('!!document.querySelector("[data-banner=coupon]")', 'coupon offered for completing task');
+    const couponTask = await evaluate('__fixture.tasks.at(-1).id');
+    await evaluate('__fixture.tasks.find(t=>t.id===' + JSON.stringify(couponTask) + ').status="done";__fixtureEmit("qk:transfer-update",__fixture.tasks)');
+    await until('!document.querySelector("[data-banner=coupon]")', 'coupon invitation clears when its download completes');
 
     // 5) Zero-PII betaMetrics propagate into hub.sendTelemetry
     await evaluate(`
@@ -2619,6 +2641,39 @@ test('renderer DOM: virtual paging, file operations, transfers, settings and acc
       assert.equal(await evaluate('window.switchRun'), 1);
     }
     assert.equal(await evaluate('__fixtureCalls.some(c=>["auth.login","auth.qrStart","transfer.download","transfer.upload"].includes(c.method))'), false);
+  });
+
+  await t.test('snapshot validation keeps the restored file-list scroll position', async () => {
+    await cdp('Page.navigate', { url: rendererUrl + '?snapshotSource=1' });
+    await until('performance.getEntriesByName("qdl-ui-ready").length > 0 && !QKUI.state.loading', 'snapshot source ready');
+    await evaluate('localStorage.removeItem("qdl-background-ui-v1")');
+    const saved = await evaluate(`(() => {
+      QKUI.setView('files');
+      const list = document.getElementById('listwrap');
+      list.scrollTop = Math.min(3200, Math.max(1, list.scrollHeight - list.clientHeight));
+      list.dispatchEvent(new Event('scroll'));
+      const prepared = window.__qdlPrepareBackground(29);
+      return {prepared, scroll: list.scrollTop};
+    })()`);
+    assert.equal(saved.prepared, true);
+    assert.ok(saved.scroll > 0);
+    assert.equal(await evaluate('!!localStorage.getItem("qdl-background-ui-v1")'), true);
+
+    await cdp('Page.navigate', { url: rendererUrl + '?snapshotRestore=1' });
+    await until(
+      'performance.getEntriesByName("qdl-ui-ready").length > 0 && typeof __fixture.releasePage === "function"',
+      'snapshot validation request started after scroll restoration'
+    );
+    await evaluate(`__fixture.releasePage({
+      list: Array.from({length:100}, (_,i) => ({fid:String(i+1),name:'fixture-'+(i+1)+'.txt',dir:false,size:i+1,updatedAt:1,ext:'txt'})),
+      total:5100,page:1,size:100,hasMore:true
+    }); __fixture.releasePage = null`);
+    await until('!QKUI.state.silentLoading && !QKUI.state.loading', 'snapshot validation settled');
+    const settledScroll = await evaluate('document.getElementById("listwrap").scrollTop');
+    assert.ok(
+      Math.abs(settledScroll - saved.scroll) <= 2,
+      `snapshot validation moved the file list from ${saved.scroll} to ${settledScroll}`
+    );
   });
 
 });

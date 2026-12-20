@@ -73,9 +73,11 @@ segment progress. Segments are at least 4 MiB, persisted as
 start/end/written/done entries in the sidecar, and written at their own file
 offsets into a preallocated task-owned `.qdlpart`. Every refreshed handoff,
 probe and segment response is bound to the same size, MD5 when present and
-strong ETag/Last-Modified validator. A detected source change discards all
-segments and restarts from a clean slate. Segment progress is checkpointed at
-least every two seconds. After every segment completes, the whole file is
+strong ETag. A weak or missing ETag is not sufficient evidence that independent
+Range responses belong to one version, even when `Last-Modified` matches, so
+segmented transfer falls back to one stream. A detected source change discards
+all segments and restarts from a clean slate. Segment progress is checkpointed
+at least every two seconds. After every segment completes, the whole file is
 MD5-verified when the service supplied MD5.
 
 The manager owns a global 16-connection budget across active downloads. Range

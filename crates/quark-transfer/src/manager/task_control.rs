@@ -339,6 +339,9 @@ impl TransferManager {
                     if t.status != from_status {
                         continue;
                     }
+                    if t.removal_cleanup_pending {
+                        continue;
+                    }
                     if !task_matches_account(t, account.as_deref(), account_uid.as_deref()) {
                         skipped += 1;
                         continue;
@@ -452,6 +455,7 @@ impl TransferManager {
                 for t in candidate.iter_mut() {
                     if target_set.contains(&t.id)
                         && t.status == "paused"
+                        && !t.removal_cleanup_pending
                         && task_matches_account(t, account.as_deref(), account_uid.as_deref())
                         && !(t.was_share && t.share_context.is_none())
                     {

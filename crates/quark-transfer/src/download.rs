@@ -713,6 +713,11 @@ async fn send_with_redirects(
             }
             _ => return FetchResult::Retry(err("DOWNLOAD_REDIRECT", "下载重定向地址无效")),
         };
+        // The redirect response is complete. Release the current hop before
+        // waiting for the destination host's connection budget; the permit
+        // returned with the final response belongs to the host actually
+        // serving its body.
+        drop(permit);
         current = next;
     }
     unreachable!("redirect loop returns on its final iteration")
@@ -1815,7 +1820,16 @@ where
                 "下载服务器不再支持 Range 分片",
             ))
         }
-        RangeProbe::NotEligible => return Ok(false),
+        RangeProbe::NotEligible => {
+            if state.segments.is_empty() {
+                return Ok(false);
+            }
+            // A resumed representation can shrink below the segmentation
+            // threshold. Its preallocated partial still reflects the old
+            // layout, so it cannot be reused by the single-stream path.
+            discard_partial_and_reset(manager, task, state, part).await?;
+            return Ok(false);
+        }
         RangeProbe::VersionChanged => {
             discard_partial_and_reset(manager, task, state, part).await?;
             return Ok(false);
@@ -1845,20 +1859,19 @@ where
         discard_partial_and_reset(manager, task, state, part).await?;
         return Ok(false);
     }
-    if probed_etag.is_none()
-        && probed_last_modified.is_none()
-        && state.etag.is_none()
-        && state.last_modified.is_none()
-        && initial_handoff.md5.is_none()
-    {
-        discard_partial_and_reset(manager, task, state, part).await?;
-        return Ok(false);
-    }
     if probed_etag.is_some() {
         state.etag = probed_etag.clone();
         state.last_modified = probed_last_modified.clone();
     } else if state.etag.is_none() && probed_last_modified.is_some() {
         state.last_modified = probed_last_modified.clone();
+    }
+    // Independent Range responses may only be assembled when every response
+    // can be checked against the same strong representation validator.
+    // Last-Modified is retained for single-stream resume but is not strong
+    // enough to prove that separately fetched segments belong to one version.
+    if state.etag.is_none() {
+        discard_partial_and_reset(manager, task, state, part).await?;
+        return Ok(false);
     }
 
     let initial_md5 = initial_handoff
@@ -2378,7 +2391,10 @@ where
         Some(mut state) => {
             let final_path = save_dir.join(&state.final_file);
             if final_path.exists() {
-                if state.publishing && same_file::is_same_file(&final_path, &part).unwrap_or(false)
+                if state.publishing
+                    && std::fs::symlink_metadata(&final_path)
+                        .is_ok_and(|metadata| !metadata.file_type().is_symlink())
+                    && same_file::is_same_file(&final_path, &part).unwrap_or(false)
                 {
                     // A crash after the no-clobber hard-link commit can leave
                     // both names pointing at the same inode. That is positive
@@ -2730,6 +2746,11 @@ where
                 reset_partial,
                 retry_after: next_retry_after,
             } => {
+                // A failed attempt may have truncated and replaced the partial
+                // with a full 200 response before disconnecting. Never reuse a
+                // scan of the previous representation; the next attempt starts
+                // a scan from the bytes that are present then.
+                let _ = prefix_scan.take();
                 retry_epoch = stream_epoch;
                 let representation_changed = error.code == "DOWNLOAD_SIZE_MISMATCH";
                 last_error = Some(error);
@@ -2744,7 +2765,6 @@ where
                 tel.inc_retry();
                 manager.note_download_retry(&task.id)?;
                 if reset_partial {
-                    let _ = prefix_scan.take();
                     match tokio::fs::remove_file(&part).await {
                         Ok(()) => {}
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

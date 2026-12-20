@@ -79,6 +79,61 @@ async fn task_removal_retains_the_record_until_the_owned_partial_can_be_cleaned(
 }
 
 #[tokio::test]
+async fn clearing_a_completed_download_retries_failed_partial_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, id) = fixture(dir.path());
+    manager
+        .update(
+            &id,
+            |task| {
+                task.account_key = manager.inner.core.account_key();
+                task.status = "done".into();
+            },
+            true,
+        )
+        .unwrap();
+    let partial = dir.path().join(crate::download::part_file_for(&id));
+    std::fs::create_dir(&partial).unwrap();
+
+    let blocked = manager
+        .call("transfer.clear", json!({"ids": [id]}))
+        .await
+        .unwrap();
+    assert_eq!(blocked["cleanupFailed"], 1);
+    assert_eq!(blocked["removed"], 0);
+    assert_eq!(manager.task(&id).unwrap().status, "done");
+
+    std::fs::remove_dir(&partial).unwrap();
+    let removed = manager
+        .call("transfer.clear", json!({"ids": [id]}))
+        .await
+        .unwrap();
+    assert_eq!(removed["cleanupFailed"], 0);
+    assert_eq!(removed["removed"], 1);
+    assert!(manager.task(&id).is_err());
+}
+
+#[tokio::test]
+async fn batch_requeue_operations_skip_tasks_awaiting_removal_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, id) = fixture(dir.path());
+    manager
+        .update(&id, |task| task.removal_cleanup_pending = true, true)
+        .unwrap();
+
+    let (count, skipped) = manager.requeue_batch("paused").await.unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(skipped, 0);
+    assert_eq!(
+        manager.resume_ids(std::slice::from_ref(&id)).await.unwrap(),
+        0
+    );
+    let task = manager.task(&id).unwrap();
+    assert_eq!(task.status, "paused");
+    assert!(task.removal_cleanup_pending);
+}
+
+#[tokio::test]
 async fn verification_progress_advances_the_incremental_task_revision() {
     let dir = tempfile::tempdir().unwrap();
     let (manager, id) = fixture(dir.path());

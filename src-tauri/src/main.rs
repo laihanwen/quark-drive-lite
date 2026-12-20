@@ -801,7 +801,15 @@ fn main() {
             attach_main_window_handlers(&main_window, app.handle());
             app.manage(state.clone());
             #[cfg(target_os = "windows")]
-            windows_session::install(&main_window, app.handle());
+            {
+                windows_session::install_anchor(app.handle()).unwrap_or_else(|_| {
+                    exit_startup_gracefully(app, false, native_text("desktop_init"))
+                });
+                // While the main window exists it should intercept session
+                // messages before tao can call process::exit. The hidden anchor
+                // continues doing that after background WebView release.
+                windows_session::install(&main_window, app.handle());
+            }
             if setup_tray(app.handle()).is_ok() {
                 state.tray_available.store(true, Ordering::SeqCst);
             }
