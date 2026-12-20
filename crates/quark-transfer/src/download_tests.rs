@@ -1775,6 +1775,43 @@ async fn publishing_recovery_recognizes_the_committed_hard_link() {
     assert!(same_file::is_same_file(&part, &final_path).unwrap());
 }
 
+#[tokio::test]
+async fn publishing_recovery_does_not_override_cancellation() {
+    let temp = tempfile::tempdir().unwrap();
+    let save_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&save_dir).unwrap();
+    let (manager, id) = crate::manager::fixture(temp.path());
+    let body = b"already published";
+    let part = save_dir.join(part_file_for(&id));
+    let final_path = save_dir.join("recovered.bin");
+    std::fs::write(&part, body).unwrap();
+    std::fs::hard_link(&part, &final_path).unwrap();
+    let mut checkpoint = resume_checkpoint(&id, "recovered.bin", Some(body.len() as u64));
+    checkpoint[CHECKPOINT_KEY]["publishing"] = json!(true);
+    prepare_task(&manager, &id, &save_dir, "recovered.bin", checkpoint);
+    manager
+        .update(&id, |task| task.status = "canceled".into(), true)
+        .unwrap();
+    let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = called.clone();
+    let tel = RunTelemetry::new(1, 1, false);
+
+    let error =
+        run_download_with_handoff(&manager, &id, &CancellationToken::new(), &tel, move || {
+            seen.store(true, Ordering::SeqCst);
+            async { Ok(handoff("http://127.0.0.1:9/file".into())) }
+        })
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code, "ABORTED");
+    assert!(!called.load(Ordering::SeqCst));
+    let task = manager.task(&id).unwrap();
+    assert_eq!(task.status, "canceled");
+    assert!(task.local_path.is_none());
+    assert!(same_file::is_same_file(&part, &final_path).unwrap());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn publishing_recovery_rejects_a_symlink_at_the_final_name() {

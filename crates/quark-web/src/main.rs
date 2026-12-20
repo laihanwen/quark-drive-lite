@@ -44,6 +44,7 @@ struct State {
     key: String,
     session: String,
     uploads: PathBuf,
+    downloads: PathBuf,
     events: Mutex<(u64, VecDeque<(u64, Value)>)>,
     account: tokio::sync::RwLock<()>,
     _lock: std::fs::File,
@@ -273,6 +274,24 @@ async fn main() -> HostResult<()> {
     }
     #[cfg(not(unix))]
     std::fs::create_dir_all(&uploads)?;
+    let downloads = profile.join("web-downloads");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        if let Ok(meta) = std::fs::symlink_metadata(&downloads) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("下载目录路径无效".into());
+            }
+        } else {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&downloads)?;
+        }
+        enforce_dir_0700(&downloads)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&downloads)?;
     let lock = private_options()
         .read(true)
         .write(true)
@@ -296,14 +315,12 @@ async fn main() -> HostResult<()> {
     }));
     tokio::spawn(hub.clone().run_telemetry_flusher_loop(VERSION));
     transfers.call("transfer.list", Value::Null).await?;
-    {
-        let uploads_gc = uploads.clone();
-        let referenced = transfers.referenced_upload_paths();
-        let _ = tokio::task::spawn_blocking(move || {
-            cleanup_orphan_web_uploads_sync(&uploads_gc, &referenced, Duration::from_secs(0));
+    let uploads_gc = uploads.clone();
+    let _ = transfers
+        .with_confirmed_upload_references(move |referenced| {
+            cleanup_orphan_web_uploads_sync(&uploads_gc, referenced, Duration::from_secs(0));
         })
         .await;
-    }
     {
         let uploads_gc = uploads.clone();
         let transfers_gc = transfers.clone();
@@ -314,15 +331,15 @@ async fn main() -> HostResult<()> {
             loop {
                 interval.tick().await;
                 let dir = uploads_gc.clone();
-                let referenced = transfers_gc.referenced_upload_paths();
-                let _ = tokio::task::spawn_blocking(move || {
-                    cleanup_orphan_web_uploads_sync(
-                        &dir,
-                        &referenced,
-                        Duration::from_secs(6 * 3600),
-                    );
-                })
-                .await;
+                let _ = transfers_gc
+                    .with_confirmed_upload_references(move |referenced| {
+                        cleanup_orphan_web_uploads_sync(
+                            &dir,
+                            referenced,
+                            Duration::from_secs(6 * 3600),
+                        );
+                    })
+                    .await;
             }
         });
     }
@@ -343,6 +360,7 @@ async fn main() -> HostResult<()> {
         key,
         session: new_secret()?,
         uploads,
+        downloads,
         events: Mutex::new((0, VecDeque::new())),
         account: tokio::sync::RwLock::new(()),
         _lock: lock,
@@ -683,10 +701,17 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> Reply {
                 .await
                 .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
             {
-                let referenced = state.transfers.referenced_upload_paths();
-                if !referenced.iter().any(|p| p.starts_with(&batch_dir)) {
-                    removed = tokio::fs::remove_dir_all(&batch_dir).await.is_ok();
-                }
+                let target = batch_dir.clone();
+                removed = state
+                    .transfers
+                    .with_confirmed_upload_references(move |referenced| {
+                        if referenced.iter().any(|path| path.starts_with(&target)) {
+                            return false;
+                        }
+                        std::fs::remove_dir_all(&target).is_ok()
+                    })
+                    .await
+                    .unwrap_or(false);
             }
             reply(StatusCode::OK, json!({ "ok": true, "removed": removed }))
         }
@@ -791,6 +816,10 @@ impl State {
                     "warning": Value::Null,
                 }))
             }
+            "dialog.saveDir" => {
+                validate_download_root(&self.downloads).await?;
+                Ok(json!(self.downloads.to_string_lossy()))
+            }
             "auth.qrPoll" => {
                 let result = self.core.call(method, params).await?;
                 if result["state"].as_str() == Some("ok") {
@@ -849,6 +878,7 @@ impl State {
             }
             "transfer.download" => {
                 let _guard = self.account.read().await;
+                validate_download_local_dir(&self.downloads, &params).await?;
                 quark_app::transfer_call(&self.core, &self.transfers, method, params).await
             }
             "transfer.resume"
@@ -857,6 +887,8 @@ impl State {
             | "transfer.retryFailed" => {
                 let _guard = self.account.read().await;
                 validate_requeue_upload_paths(&self.transfers, &self.uploads, method, &params)
+                    .await?;
+                validate_requeue_download_paths(&self.transfers, &self.downloads, method, &params)
                     .await?;
                 quark_app::transfer_call(&self.core, &self.transfers, method, params).await
             }
@@ -1010,7 +1042,14 @@ impl State {
                 || method.starts_with("share.") =>
             {
                 let _guard = self.account.read().await;
-                let res = self.core.call(method, params).await?;
+                let mut res = self.core.call(method, params).await?;
+                if method == "settings.get" {
+                    // The browser cannot safely choose an arbitrary host path.
+                    // Present the service-owned directory on every load so old
+                    // settings from an earlier Web build cannot keep routing a
+                    // download at a rejected location.
+                    res["downloadDir"] = json!(self.downloads.to_string_lossy());
+                }
                 if method == "coupon.consume" && res["effective"] == true {
                     let ratio = res["accelRatio"]
                         .as_f64()
@@ -1215,6 +1254,46 @@ async fn validate_staged_upload_paths(
     Ok(params)
 }
 
+async fn validate_download_root(download_root: &Path) -> quark_core::Result<()> {
+    if !download_root.is_absolute() {
+        return Err(Error::new(
+            "DOWNLOAD_PATH_NOT_ALLOWED",
+            "Web 下载目录不可用",
+        ));
+    }
+    let metadata = tokio::fs::symlink_metadata(download_root)
+        .await
+        .map_err(|_| Error::new("DOWNLOAD_PATH_NOT_ALLOWED", "Web 下载目录不可用"))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(Error::new(
+            "DOWNLOAD_PATH_NOT_ALLOWED",
+            "Web 下载目录不可用",
+        ));
+    }
+    Ok(())
+}
+
+async fn validate_download_local_dir(
+    download_root: &Path,
+    params: &Value,
+) -> quark_core::Result<()> {
+    validate_download_root(download_root).await?;
+    let raw = params
+        .get("localDir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| Error::new("INVALID_ARG", "缺少下载目录"))?;
+    let requested = Path::new(raw);
+    if !requested.is_absolute() || requested != download_root {
+        return Err(Error::new(
+            "DOWNLOAD_PATH_NOT_ALLOWED",
+            "Web 下载只能写入本服务创建的专用目录",
+        ));
+    }
+    Ok(())
+}
+
 async fn validate_requeue_upload_paths(
     transfers: &TransferManager,
     upload_root: &Path,
@@ -1270,6 +1349,67 @@ async fn validate_requeue_upload_paths(
                     "Web 模式检测到无法授权读取的旧上传任务，请先从任务列表移除",
                 )
             })?;
+    }
+    Ok(())
+}
+
+async fn validate_requeue_download_paths(
+    transfers: &TransferManager,
+    download_root: &Path,
+    method: &str,
+    params: &Value,
+) -> quark_core::Result<()> {
+    let requested_id = params
+        .as_str()
+        .or_else(|| params.get("id").and_then(Value::as_str));
+    let snapshot = transfers.snapshot();
+    let Some(tasks) = snapshot.as_array() else {
+        return Ok(());
+    };
+    for task in tasks {
+        if task["kind"] != "download" {
+            continue;
+        }
+        let status = task["status"].as_str().unwrap_or_default();
+        let targeted = if matches!(method, "transfer.resumeAll" | "transfer.retryFailed") {
+            match method {
+                "transfer.resumeAll" => status == "paused",
+                "transfer.retryFailed" => status == "error",
+                _ => false,
+            }
+        } else if requested_id.is_some_and(|id| task["id"].as_str() == Some(id)) {
+            match method {
+                "transfer.resume" => matches!(status, "pending" | "paused"),
+                "transfer.retry" => {
+                    matches!(status, "pending" | "paused" | "error" | "canceled")
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if !targeted {
+            continue;
+        }
+        let raw = task
+            .get("localDir")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                Error::new(
+                    "DOWNLOAD_PATH_NOT_ALLOWED",
+                    "Web 模式检测到不在专用下载目录内的旧任务，请移除后重新下载",
+                )
+            })?;
+        let requested = json!({ "localDir": raw });
+        if validate_download_local_dir(download_root, &requested)
+            .await
+            .is_err()
+        {
+            return Err(Error::new(
+                "DOWNLOAD_PATH_NOT_ALLOWED",
+                "Web 模式检测到不在专用下载目录内的旧任务，请移除后重新下载",
+            ));
+        }
     }
     Ok(())
 }
@@ -1408,6 +1548,8 @@ mod tests {
     fn test_state_with_upload_tasks(dir: &Path, tasks: &[(&str, &str, &Path)]) -> Arc<State> {
         let core = Core::open_no_proxy(dir).unwrap();
         let uploads = dir.join("uploads");
+        let downloads = dir.join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
         if !tasks.is_empty() {
             core.replace_cookies(json!([{
                 "name": "fixture",
@@ -1462,6 +1604,7 @@ mod tests {
             key: "0".repeat(64),
             session: "1".repeat(64),
             uploads,
+            downloads,
             events: Mutex::new((0, VecDeque::new())),
             account: tokio::sync::RwLock::new(()),
             _lock: lock,
@@ -1472,10 +1615,54 @@ mod tests {
     async fn web_rpc_exposes_dec13_settings_defaults() {
         let dir = TempDir::new();
         let state = test_state(dir.path());
-        let s = state.call("settings.get", Value::Null).await.unwrap();
+        let s = state
+            .clone()
+            .call("settings.get", Value::Null)
+            .await
+            .unwrap();
         assert!(s.get("downloadChannel").is_none());
         assert_eq!(s["uploadConcurrency"], 3);
         assert_eq!(s["uploadPartConcurrency"], 4);
+        assert_eq!(
+            s["downloadDir"].as_str().unwrap(),
+            state.downloads.to_string_lossy().as_ref()
+        );
+    }
+
+    #[tokio::test]
+    async fn web_downloads_are_restricted_to_the_service_owned_directory() {
+        let dir = TempDir::new();
+        let state = test_state(dir.path());
+        let selected = state
+            .clone()
+            .call("dialog.saveDir", Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(
+            selected.as_str().unwrap(),
+            state.downloads.to_string_lossy().as_ref()
+        );
+
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let error = state
+            .clone()
+            .call(
+                "transfer.download",
+                json!({
+                    "fids": ["fixture"],
+                    "localDir": outside,
+                    "names": ["fixture.bin"],
+                    "sizes": [1]
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "DOWNLOAD_PATH_NOT_ALLOWED");
+
+        validate_download_local_dir(&state.downloads, &json!({ "localDir": state.downloads }))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

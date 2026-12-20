@@ -428,16 +428,18 @@ fn open_private_new_file(path: &std::path::Path) -> std::io::Result<std::fs::Fil
     opts.open(path)
 }
 
-fn is_transfer_task_in_local_scope(task: &Value, local_roots: &[LocalRoot]) -> bool {
-    let lp = task
-        .get("localPath")
+fn transfer_task_local_path(task: &Value) -> Option<&str> {
+    task.get("localPath")
         .or_else(|| task.get("local_path"))
         .or_else(|| task.get("localDir"))
         .or_else(|| task.get("local_dir"))
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let Some(path) = lp else {
+        .filter(|s| !s.is_empty())
+}
+
+fn is_transfer_task_in_local_scope(task: &Value, local_roots: &[LocalRoot]) -> bool {
+    let Some(path) = transfer_task_local_path(task) else {
         return false;
     };
     crate::policy::assert_local_path(path, local_roots, false, "localPath").is_ok()
@@ -1770,14 +1772,22 @@ impl QuarkTools {
                     continue;
                 }
             }
-            // S01：fail-closed 范围核验——有远端 fid/pdirFid 必须命中 remote_roots；无远端引用时必须命中 local_roots
-            if let Some(rfid) = extract_remote_ref(&t) {
+            // S01：fail-closed 范围核验。一条任务可能同时保存远端引用与本地
+            // 路径；两部分都存在时必须分别通过授权，不能用其中一项掩盖另
+            // 一项越界。完全没有任何来源引用的记录也不可见。
+            let remote_ref = extract_remote_ref(&t);
+            let has_local_path = transfer_task_local_path(&t).is_some();
+            if remote_ref.is_none() && !has_local_path {
+                continue;
+            }
+            if let Some(rfid) = remote_ref {
                 if env.scope.remote_roots.is_empty()
                     || env.assert_remote_in_scope(rfid).await.is_err()
                 {
                     continue;
                 }
-            } else if !is_transfer_task_in_local_scope(&t, &local_roots) {
+            }
+            if has_local_path && !is_transfer_task_in_local_scope(&t, &local_roots) {
                 continue;
             }
             filtered.push(ToolEnv::serialize_task(&t));
@@ -2852,8 +2862,17 @@ impl QuarkTools {
             .ok_or_else(|| AgentToolError::new(AgentError::NotFound, "未找到该传输任务"))?;
         // 四种动作全部要求写权限：cancel 会删临时文件、中断用户自己的上传。
         env.assert_writable("控制传输任务")?;
-        // S01：fail-closed 范围核验——有远端引用核验 remote_roots；否则核验 local_roots
-        if let Some(rfid) = extract_remote_ref(&before) {
+        // S01：远端引用和本地路径同时存在时必须分别授权；没有任何来源
+        // 引用的记录拒绝控制，避免恢复未知的宿主文件访问。
+        let remote_ref = extract_remote_ref(&before);
+        let has_local_path = transfer_task_local_path(&before).is_some();
+        if remote_ref.is_none() && !has_local_path {
+            return Err(AgentToolError::new(
+                AgentError::OutOfScope,
+                "该传输任务不在授权目录范围内",
+            ));
+        }
+        if let Some(rfid) = remote_ref {
             if env.scope.remote_roots.is_empty() {
                 return Err(AgentToolError::new(
                     AgentError::OutOfScope,
@@ -2861,7 +2880,8 @@ impl QuarkTools {
                 ));
             }
             env.assert_remote_in_scope(rfid).await?;
-        } else if !is_transfer_task_in_local_scope(&before, &env.local_roots()) {
+        }
+        if has_local_path && !is_transfer_task_in_local_scope(&before, &env.local_roots()) {
             return Err(AgentToolError::new(
                 AgentError::OutOfScope,
                 "该传输任务不在授权目录范围内",
@@ -5173,6 +5193,8 @@ mod fake_tests {
             json!({"id":"no-ref","kind":"download","name":"share.bin","status":"done"}),
             json!({"id":"out-local","kind":"download","name":"x.bin","status":"done","localPath": outside.path().join("x.bin").to_string_lossy()}),
             json!({"id":"in-local","kind":"download","name":"ok.bin","status":"done","localPath": work.path().join("ok.bin").to_string_lossy()}),
+            json!({"id":"mixed-out","kind":"download","name":"mixed-out.bin","status":"paused","fid":"root","localPath": outside.path().join("mixed-out.bin").to_string_lossy()}),
+            json!({"id":"mixed-in","kind":"download","name":"mixed-in.bin","status":"done","fid":"root","localPath": work.path().join("mixed-in.bin").to_string_lossy()}),
         ]);
         let listed = run(&h, &ctx, "list_transfers", json!({})).await;
         let ids: Vec<&str> = listed["tasks"]
@@ -5181,7 +5203,7 @@ mod fake_tests {
             .iter()
             .filter_map(|t| t["id"].as_str())
             .collect();
-        assert_eq!(ids, vec!["in-local"]);
+        assert_eq!(ids, vec!["in-local", "mixed-in"]);
 
         let denied = run(
             &h,
@@ -5191,6 +5213,15 @@ mod fake_tests {
         )
         .await;
         assert_eq!(denied["error"]["code"], "AGENT_OUT_OF_SCOPE");
+
+        let mixed_denied = run(
+            &h,
+            &ctx,
+            "transfer_control",
+            json!({"task_id": "mixed-out", "action": "pause"}),
+        )
+        .await;
+        assert_eq!(mixed_denied["error"]["code"], "AGENT_OUT_OF_SCOPE");
     }
 
     #[tokio::test]

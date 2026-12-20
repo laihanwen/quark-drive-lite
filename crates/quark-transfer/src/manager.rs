@@ -2181,7 +2181,6 @@ impl TransferManager {
                         && eligible_task(task, &requested, all_finished, include_paused)
                         && task.kind == "download"
                         && task.status != "done"
-                        && !task.removal_cleanup_pending
                 })
                 .map(|task| task.id.clone())
                 .collect()
@@ -2193,19 +2192,21 @@ impl TransferManager {
                 let active = manager.inner.active.lock().unwrap();
                 let mut tasks = manager.inner.tasks.lock().unwrap();
                 let mut candidate = tasks.clone();
-                let mut changed = Vec::new();
+                let mut changed = HashSet::new();
                 for task in &mut candidate {
-                    if !active.contains_key(&task.id)
-                        && !task.removal_cleanup_pending
-                        && cleanup_ids.contains(&task.id)
-                    {
+                    if !active.contains_key(&task.id) && cleanup_ids.contains(&task.id) {
+                        if !task.removal_cleanup_pending {
+                            changed.insert(task.id.clone());
+                        }
                         task.removal_cleanup_pending = true;
-                        changed.push(task.id.clone());
                     }
                 }
-                if changed.is_empty() {
-                    return Ok::<_, Error>(());
-                }
+                // Always install the current marker state before cleanup.
+                // A previous PERSIST_REPLACED_UNCERTAIN result can leave the
+                // marker visible in memory (and perhaps on disk) without a
+                // durable persistence sequence. Reusing that boolean to skip
+                // this write would let the next remove call delete the partial
+                // without ever confirming the non-resumable intent.
                 let seq = manager.mark_dirty();
                 if let Err(error) = atomic_json(&manager.inner.path, &candidate) {
                     if error.code == "PERSIST_REPLACED_UNCERTAIN" {
@@ -2219,7 +2220,7 @@ impl TransferManager {
                 manager.mark_persisted(seq);
                 *tasks = candidate;
                 for task in tasks.iter_mut() {
-                    if changed.contains(&task.id) {
+                    if changed.contains(task.id.as_str()) {
                         task.view_revision = manager.next_revision();
                     }
                 }

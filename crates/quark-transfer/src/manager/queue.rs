@@ -362,14 +362,37 @@ impl TransferManager {
     /// All local upload source paths still referenced by tasks in the queue (W02 GC guard).
     pub fn referenced_upload_paths(&self) -> HashSet<PathBuf> {
         let tasks = self.inner.tasks.lock().unwrap();
+        // Until the current in-memory state is durably installed, a visible
+        // `done` record must not retire its retry source: a crash could restore
+        // the previous resumable record. Retaining every upload path while any
+        // task update is dirty is a deliberately conservative GC barrier.
+        let state_is_durable = self.inner.persisted_seq.load(Ordering::Acquire)
+            >= self.inner.persist_seq.load(Ordering::Acquire);
         tasks
             .iter()
             // Completed Web uploads no longer need the staged source. Retain
             // paused, failed and canceled tasks because they support retry.
-            .filter(|t| t.kind == "upload" && t.status != "done")
+            .filter(|t| t.kind == "upload" && (t.status != "done" || !state_is_durable))
             .filter_map(|t| t.local_path.as_deref())
             .map(PathBuf::from)
             .collect()
+    }
+    /// Run an orphan-staging cleanup against a fixed, durably confirmed
+    /// reference snapshot. Holding the control lock prevents a task from being
+    /// enqueued or requeued after the snapshot but before deletion, while a
+    /// worker completing during cleanup was already represented by its source
+    /// path in the snapshot.
+    pub async fn with_confirmed_upload_references<T, F>(&self, cleanup: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&HashSet<PathBuf>) -> T + Send + 'static,
+    {
+        let _control = self.inner.controls.lock().await;
+        self.flush_pending().await?;
+        let referenced = self.referenced_upload_paths();
+        tokio::task::spawn_blocking(move || cleanup(&referenced))
+            .await
+            .map_err(|_| err("LOCAL_IO", "清理 Web 上传暂存目录失败"))
     }
     pub fn resumable_upload(&self, path: &str, parent: &str) -> Option<String> {
         let account = self.inner.core.account_key();

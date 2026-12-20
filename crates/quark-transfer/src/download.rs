@@ -180,6 +180,34 @@ fn owned_download_part(task: &crate::manager::Task) -> Option<PathBuf> {
     valid_owned_path(&save_dir, &task.id, &name)
 }
 
+/// Positive proof that this task's no-clobber hard-link commit already
+/// installed a final name. A publishing checkpoint alone is only intent and
+/// never grants ownership of an unrelated file at that name.
+pub(crate) fn committed_download_path(task: &crate::manager::Task) -> Option<(PathBuf, u64)> {
+    let state = state_from_task(task)?;
+    if !state.publishing {
+        return None;
+    }
+    let save_dir = task
+        .local_dir
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())?;
+    let part = save_dir.join(part_file_for(&task.id));
+    let final_path = save_dir.join(&state.final_file);
+    let final_meta = std::fs::symlink_metadata(&final_path).ok()?;
+    let part_meta = std::fs::symlink_metadata(&part).ok()?;
+    if final_meta.file_type().is_symlink()
+        || part_meta.file_type().is_symlink()
+        || !final_meta.is_file()
+        || !part_meta.is_file()
+        || !same_file::is_same_file(&part, &final_path).ok()?
+    {
+        return None;
+    }
+    Some((final_path, final_meta.len()))
+}
+
 /// Synchronous cleanup used by the persistence worker after the completed task
 /// is durable. It applies the same deterministic ownership rule as cancel.
 pub(crate) fn cleanup_download_sync(task: &crate::manager::Task) -> Result<()> {
@@ -2232,11 +2260,24 @@ fn ensure_noclobber_publish_supported(save_dir: &Path) -> Result<()> {
 async fn finish_download(
     manager: &TransferManager,
     task: &crate::manager::Task,
+    token: &CancellationToken,
     state: &mut ResumeState,
     final_path: &Path,
     total: u64,
     tel: &std::sync::Arc<RunTelemetry>,
 ) -> Result<()> {
+    let status = manager.task(&task.id)?.status;
+    if status != "running" || token.is_cancelled() {
+        return Err(err(
+            "ABORTED",
+            if status == "canceled" {
+                "下载已取消"
+            } else {
+                "下载已暂停"
+            },
+        ));
+    }
+    manager.check_session()?;
     manager.set_download_phase(&task.id, "publishing")?;
     manager.progress_with_telemetry(&task.id, total, total, Some(tel))?;
     manager.update(
@@ -2301,7 +2342,7 @@ async fn publish_completed(
         manager.check_session()?;
         match publish_exact_noclobber(part, &final_path)? {
             PublishResult::Published => {
-                finish_download(manager, task, state, &final_path, total, tel).await?;
+                finish_download(manager, task, token, state, &final_path, total, tel).await?;
                 return Ok(final_path);
             }
             PublishResult::Collision => {
@@ -2379,23 +2420,35 @@ where
         Some(mut state) => {
             let final_path = save_dir.join(&state.final_file);
             if final_path.exists() {
-                if state.publishing
-                    && std::fs::symlink_metadata(&final_path)
-                        .is_ok_and(|metadata| !metadata.file_type().is_symlink())
-                    && same_file::is_same_file(&final_path, &part).unwrap_or(false)
-                {
+                if let Some((committed_path, total)) = committed_download_path(&task) {
                     // A crash after the no-clobber hard-link commit can leave
                     // both names pointing at the same inode. That is positive
                     // proof of ownership; finish from the committed file. The
                     // durability worker removes the redundant name only after
                     // the completed queue record is persisted.
-                    let total = state.total.unwrap_or_else(|| {
-                        std::fs::metadata(&final_path)
-                            .map(|metadata| metadata.len())
-                            .unwrap_or_default()
-                    });
+                    let _control = manager.inner.controls.lock().await;
+                    let current = manager.task(&task.id)?;
+                    if current.status != "running" || token.is_cancelled() {
+                        return Err(err(
+                            "ABORTED",
+                            if current.status == "canceled" {
+                                "下载已取消"
+                            } else {
+                                "下载已暂停"
+                            },
+                        ));
+                    }
                     manager.check_session()?;
-                    finish_download(manager, &task, &mut state, &final_path, total, tel).await?;
+                    finish_download(
+                        manager,
+                        &current,
+                        token,
+                        &mut state,
+                        &committed_path,
+                        total,
+                        tel,
+                    )
+                    .await?;
                     return Ok(());
                 }
                 // A publishing marker alone records intent, not ownership.

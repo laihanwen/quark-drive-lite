@@ -68,6 +68,29 @@ async fn task_removal_retains_the_record_until_the_owned_partial_can_be_cleaned(
         .find(|task| task.id == id)
         .is_some_and(|task| task.removal_cleanup_pending));
 
+    // Model a directory-sync uncertainty after the replacement succeeded:
+    // the marker may be visible in memory and in the named file, but the
+    // persistence generation is still unconfirmed. A repeated removal must
+    // establish a new persistence barrier before trying cleanup again.
+    let stale_seq = manager
+        .inner
+        .persisted_seq
+        .load(Ordering::Acquire)
+        .saturating_sub(1);
+    manager
+        .inner
+        .persisted_seq
+        .store(stale_seq, Ordering::Release);
+    let retried = manager
+        .call("transfer.clear", json!({"ids": [id]}))
+        .await
+        .unwrap();
+    assert_eq!(retried["cleanupFailed"], 1);
+    assert!(
+        manager.inner.persisted_seq.load(Ordering::Acquire)
+            >= manager.inner.persist_seq.load(Ordering::Acquire)
+    );
+
     std::fs::remove_dir(&partial).unwrap();
     let removed = manager
         .call("transfer.clear", json!({"ids": [id]}))
@@ -451,6 +474,88 @@ async fn requeue_rechecks_cancel_cleanup_after_waiting_for_the_worker() {
     let task = manager.task(&id).unwrap();
     assert_eq!(task.status, "canceled");
     assert!(task.cancel_cleanup_pending);
+}
+
+#[tokio::test]
+async fn cancel_claims_a_committed_download_before_cleaning_its_partial_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let save_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&save_dir).unwrap();
+    let (manager, id) = fixture(dir.path());
+    let part = save_dir.join(crate::download::part_file_for(&id));
+    let final_path = save_dir.join("recovered.bin");
+    let body = b"committed download";
+    std::fs::write(&part, body).unwrap();
+    std::fs::hard_link(&part, &final_path).unwrap();
+    manager
+        .update(
+            &id,
+            |task| {
+                task.status = "paused".into();
+                task.fid = Some("fixture-fid".into());
+                task.local_dir = Some(save_dir.to_string_lossy().into_owned());
+                task.checkpoint = json!({
+                    "nativeDownload": {
+                        "version": 1,
+                        "fid": "fixture-fid",
+                        "partFile": crate::download::part_file_for(&task.id),
+                        "finalFile": "recovered.bin",
+                        "total": body.len(),
+                        "publishing": true
+                    }
+                });
+            },
+            true,
+        )
+        .unwrap();
+
+    manager
+        .call("transfer.cancel", json!({ "id": id }))
+        .await
+        .unwrap();
+
+    let task = manager.task(&id).unwrap();
+    assert_eq!(task.status, "done");
+    assert_eq!(
+        task.local_path.as_deref(),
+        Some(final_path.to_string_lossy().as_ref())
+    );
+    assert_eq!(task.transferred, body.len() as u64);
+    assert!(same_file::is_same_file(&part, &final_path).unwrap());
+    let persisted: Vec<crate::manager::Task> =
+        serde_json::from_slice(&std::fs::read(&manager.inner.path).unwrap()).unwrap();
+    assert_eq!(
+        persisted.iter().find(|task| task.id == id).unwrap().status,
+        "done"
+    );
+}
+
+#[tokio::test]
+async fn cancel_waits_for_a_visible_completion_to_become_durable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, id) = fixture(dir.path());
+    manager
+        .update_returning_seq(&id, |task| task.status = "done".into())
+        .unwrap();
+    let disk: Vec<crate::manager::Task> =
+        serde_json::from_slice(&std::fs::read(&manager.inner.path).unwrap()).unwrap();
+    assert_ne!(
+        disk.iter().find(|task| task.id == id).unwrap().status,
+        "done"
+    );
+
+    manager
+        .call("transfer.cancel", json!({ "id": id }))
+        .await
+        .unwrap();
+
+    assert_eq!(manager.task(&id).unwrap().status, "done");
+    let disk: Vec<crate::manager::Task> =
+        serde_json::from_slice(&std::fs::read(&manager.inner.path).unwrap()).unwrap();
+    assert_eq!(
+        disk.iter().find(|task| task.id == id).unwrap().status,
+        "done"
+    );
 }
 
 #[tokio::test]
@@ -903,6 +1008,22 @@ async fn batch_transfer_controls_and_change_notifications() {
     let refs = manager.referenced_upload_paths();
     assert_eq!(refs.len(), 4);
     assert!(!refs.contains(&temp.path().join("done")));
+    manager
+        .update_returning_seq("done", |task| task.status = "done".into())
+        .unwrap();
+    assert!(
+        manager
+            .referenced_upload_paths()
+            .contains(&temp.path().join("done")),
+        "a visible but non-durable completion must retain its retry source"
+    );
+    manager.flush_pending().await.unwrap();
+    assert!(
+        !manager
+            .referenced_upload_paths()
+            .contains(&temp.path().join("done")),
+        "a durably completed upload no longer needs its staged source"
+    );
 
     // wait_change returns immediately when seen revision is behind current revision
     assert_eq!(manager.wait_change(rev0).await, manager.revision());

@@ -78,37 +78,78 @@ impl TransferManager {
     }
     pub(super) async fn stop_task(&self, id: &str, cancel: bool) -> Result<()> {
         let control = self.inner.controls.lock().await;
-        let (kind, should_stop_worker) = {
+        let (kind, should_stop_worker, return_after_persist) = {
             let mut tasks = self.inner.tasks.lock().unwrap();
             let Some(t) = tasks.iter_mut().find(|t| t.id == id) else {
                 return Ok(());
             };
-            let target = if cancel { "canceled" } else { "paused" };
-            if t.status == "done"
-                || (!cancel && t.status == "canceled")
-                || (cancel && t.status == "canceled" && !t.cancel_cleanup_pending)
-            {
-                return Ok(());
-            }
-            if !cancel
-                && t.status == "paused"
-                && self.inner.persisted_seq.load(Ordering::Acquire)
+            if t.status == "done" {
+                if self.inner.persisted_seq.load(Ordering::Acquire)
                     >= self.inner.persist_seq.load(Ordering::Acquire)
-            {
-                return Ok(());
+                {
+                    return Ok(());
+                }
+                // `done` won the publication race but its queue update may
+                // still be only in memory. A repeated cancel must act as a
+                // durability barrier instead of returning success and then
+                // allowing cleanup based on an unconfirmed completion.
+                (t.kind.clone(), false, true)
+            } else {
+                let committed = if cancel && t.kind == "download" {
+                    crate::download::committed_download_path(t)
+                } else {
+                    None
+                };
+                if let Some((final_path, total)) = committed {
+                    // The hard-link commit won before a crash, but the `done`
+                    // record was not durable yet. Claim the positively identified
+                    // result instead of deleting the task-owned name and leaving
+                    // an unexportable orphan final file.
+                    t.status = "done".into();
+                    t.local_path = Some(final_path.to_string_lossy().into_owned());
+                    t.size = total;
+                    t.size_known = true;
+                    t.transferred = total;
+                    t.speed = 0;
+                    t.eta = 0;
+                    t.error = None;
+                    t.error_code = None;
+                    t.phase = None;
+                    t.cancel_cleanup_pending = false;
+                    t.updated_at = now();
+                    t.view_revision = self.next_revision();
+                    (t.kind.clone(), false, true)
+                } else {
+                    let target = if cancel { "canceled" } else { "paused" };
+                    if (!cancel && t.status == "canceled")
+                        || (cancel && t.status == "canceled" && !t.cancel_cleanup_pending)
+                    {
+                        return Ok(());
+                    }
+                    if !cancel
+                        && t.status == "paused"
+                        && self.inner.persisted_seq.load(Ordering::Acquire)
+                            >= self.inner.persist_seq.load(Ordering::Acquire)
+                    {
+                        return Ok(());
+                    }
+                    t.status = target.into();
+                    if cancel {
+                        t.share_context = None;
+                        t.cancel_cleanup_pending = true;
+                    }
+                    t.speed = 0;
+                    t.eta = -1;
+                    t.phase = None;
+                    t.updated_at = now();
+                    t.view_revision = self.next_revision();
+                    (t.kind.clone(), true, false)
+                }
             }
-            t.status = target.into();
-            if cancel {
-                t.share_context = None;
-                t.cancel_cleanup_pending = true;
-            }
-            t.speed = 0;
-            t.eta = -1;
-            t.phase = None;
-            t.updated_at = now();
-            t.view_revision = self.next_revision();
-            (t.kind.clone(), true)
         };
+        if return_after_persist {
+            return self.flush_control_change().await;
+        }
         let worker = if should_stop_worker {
             self.cancel_worker(id)
         } else {
